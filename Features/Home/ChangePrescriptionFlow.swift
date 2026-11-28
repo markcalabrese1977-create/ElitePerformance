@@ -146,8 +146,11 @@ struct ChangePrescriptionModel {
     var repLow: Int, repHigh: Int
     var changeRIR = false
     var rirLow: Int, rirHigh: Int
-    /// The note under the exercise: text replaces it, "Clear note" removes it, both empty leaves it alone.
+    /// The note field. It opens showing the current note (`prefilledNote`); until the lifter edits it, the note is left exactly as it is.
+    /// Editing the text replaces the note, deleting all of it removes the note. When the copies in the scope show different notes the field opens
+    /// empty ("Notes differ across sessions"), each copy keeps its own unless a note is typed, and `clearNote` removes every one.
     var noteText = ""
+    var noteTouched = false
     var clearNote = false
 
     enum TopSetMode: Hashable { case noChange, set, remove }
@@ -209,7 +212,7 @@ struct ChangePrescriptionModel {
             setDelta: setDelta == 0 ? nil : setDelta,
             repRange: changeReps ? repLow...max(repLow, repHigh) : nil,
             rirRange: changeRIR ? rirLow...max(rirLow, rirHigh) : nil,
-            note: clearNote ? "" : (noteText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : noteText),
+            note: noteChange,
             topSet: {
                 switch topMode {
                 case .noChange: return nil
@@ -218,6 +221,43 @@ struct ChangePrescriptionModel {
                 }
             }()
         )
+    }
+
+    // MARK: The note
+
+    private var scopeLetters: Set<String>? { (showsLetters && scope == .weekType) ? Set(letter.map { [$0] } ?? []) : nil }
+
+    /// The notes the scope's copies show now, one per copy ("" = none).
+    var notesInScope: [String] {
+        guard scope != .thisSession, let meso = session.meso else { return [item.executionNoteText ?? ""] }
+        return SessionItemEditService.notesInScope(meso: meso, dayLabel: session.dayLabel, exerciseId: item.exerciseId,
+                                                   letters: scopeLetters, scope: .allRemaining, now: now)
+    }
+
+    /// More than one scope session, and they do not all show the same note.
+    var notesDiffer: Bool { scope != .thisSession && Set(notesInScope).count > 1 }
+
+    /// What the field starts from: this session's note, or the one note every copy in the scope shows; empty when they differ.
+    var prefilledNote: String {
+        if scope == .thisSession { return item.executionNoteText ?? "" }
+        let notes = notesInScope
+        return Set(notes).count == 1 ? (notes.first ?? "") : ""
+    }
+
+    /// The field's text: the lifter's edit once there is one, else the current note.
+    var noteFieldText: String { noteTouched ? noteText : prefilledNote }
+
+    mutating func setNoteFieldText(_ text: String) { noteText = text; noteTouched = true }
+
+    /// What the note part of the change is: nil leaves every note alone.
+    var noteChange: String? {
+        if notesDiffer && clearNote { return "" }
+        guard noteTouched else { return nil }
+        let typed = noteText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let baseline = prefilledNote.trimmingCharacters(in: .whitespacesAndNewlines)
+        if typed == baseline { return nil }
+        if typed.isEmpty { return baseline.isEmpty ? nil : "" }   // deleting the text removes the note
+        return typed
     }
 
     func plan(scope override: PrescriptionScope? = nil) -> SessionItemEditService.ChangePlan? {
@@ -285,7 +325,7 @@ struct ChangePrescriptionModel {
         case .remove?: parts.append(("top set", "removed"))
         case nil: break
         }
-        if change.note != nil { parts.append(("note", "changed")) }
+        if let note = change.note { parts.append(("note", note.isEmpty ? "removed" : "changed")) }
         if parts.count == 1, parts[0].label == "reps" || parts[0].label == "RIR" || parts[0].label == "effort" { return parts[0].text }
         return parts.map { "\($0.label) \($0.text)" }.joined(separator: "; ")
     }
@@ -312,6 +352,14 @@ struct ChangePrescriptionModel {
         var note: String? = nil
     }
 
+    /// The preview line for a note change: "Note removed", "Note changed: "old" -> "new"", "Note added: "new"".
+    static func noteLine(before: String?, after: String?) -> String {
+        let had = !(before ?? "").isEmpty, has = !(after ?? "").isEmpty
+        if had && !has { return "Note removed (was \(shortNote(before)))" }
+        if !had && has { return "Note added: \(shortNote(after))" }
+        return "Note changed: \(shortNote(before)) -> \(shortNote(after))"
+    }
+
     /// A note shortened for the preview; empty reads "none".
     static func shortNote(_ text: String?, limit: Int = 36) -> String {
         guard let text, !text.isEmpty else { return "none" }
@@ -321,7 +369,7 @@ struct ChangePrescriptionModel {
     static func rows(_ plan: SessionItemEditService.ChangePlan) -> [Row] {
         plan.targets.map {
             Row(date: $0.date, wave: ReplaceExerciseModel.letter($0.waveRaw), before: $0.before.text, after: $0.after.text,
-                note: !$0.changesNote ? nil : "Note: \(shortNote($0.beforeNote)) -> \(shortNote($0.afterNote))")
+                note: !$0.changesNote ? nil : noteLine(before: $0.beforeNote, after: $0.afterNote))
         }
     }
 
@@ -489,14 +537,19 @@ private struct ChangePrescriptionForm: View {
                 }
 
                 Section {
-                    TextField("Note shown under the exercise", text: $model.noteText, axis: .vertical)
-                        .lineLimit(1...3)
-                        .disabled(model.clearNote)
-                    Toggle("Clear note", isOn: $model.clearNote)
+                    TextField(model.notesDiffer ? "Notes differ across sessions" : "Note shown under the exercise",
+                              text: Binding(get: { model.noteFieldText }, set: { model.setNoteFieldText($0) }), axis: .vertical)
+                        .lineLimit(1...8)   // a prefilled note shows in full, not cut at three lines
+                        .disabled(model.notesDiffer && model.clearNote)
+                    if model.notesDiffer {
+                        Toggle("Remove the note from every session", isOn: $model.clearNote)
+                    }
                 } header: {
                     Text("Note")
                 } footer: {
-                    Text("Replaces the line shown under the exercise name in the sessions above. Leave empty to keep it.")
+                    Text(model.notesDiffer
+                         ? "Notes differ across sessions. Each keeps its own note unless you type a new one for all of them or remove them."
+                         : "The line shown under the exercise name. Edit it to change it; delete the text to remove it. Left as it is, it stays.")
                 }
 
                 if let errorMessage {

@@ -152,6 +152,8 @@ extension SessionItemEditService {
         let refusals: [NextMesoRefusal]
         /// The lifter's unit, for the preview text only (the seeds themselves are stored lb).
         var unit: LoadUnit = .lb
+        /// Notes the lifter removed in the preview, as `NextMesoNoteKey.key(dayLabel:exerciseId:)`: those items start the new block with no note.
+        var droppedNotes: Set<String> = []
 
         var isApplicable: Bool { refusals.isEmpty && !sessions.isEmpty }
         var isMaintenance: Bool { oldMeso.isMaintenance }
@@ -196,6 +198,9 @@ extension SessionItemEditService {
             return out
         }
     }
+
+    /// The note a next-meso item carries (what the preview shows and the new block stores).
+    static func carriedNote(_ i: NextMesoItem) -> String? { noteText(i) }
 
     fileprivate static func noteText(_ i: NextMesoItem) -> String? {
         NoteFields(intensifier: i.intensifierNotes, prescription: i.prescriptionNotes).displayed
@@ -245,6 +250,7 @@ extension SessionItemEditService {
         peakFactor: Double = nextMesoPeakFactor,
         verdictGated: Bool = true,
         keepWeeksTheSame: Bool = false,
+        droppedNotes: Set<String> = [],
         context: ModelContext,
         now: Date = Date(),
         calendar cal: Calendar = .current,
@@ -265,6 +271,7 @@ extension SessionItemEditService {
                                      refusals: refusals)
             built.verdictGated = verdictGated
             built.keepWeeksTheSame = keepWeeksTheSame
+            built.droppedNotes = droppedNotes
             built.unit = (try? context.fetch(FetchDescriptor<UserProfile>()).first)?.loadUnit ?? .lb
             return built
         }
@@ -436,7 +443,8 @@ extension SessionItemEditService {
                     if let raw = t.waveRaw?.trimmingCharacters(in: .whitespaces), !raw.isEmpty { return t.waveRaw }
                     return waveBased && !row.letter.isEmpty ? row.letter : nil
                 }()
-                let shown = NoteFields(t).displayed
+                // The note this item would carry; one the lifter removed in the preview starts the new block with none.
+                let shown = droppedNotes.contains(NextMesoNoteKey.key(dayLabel: row.tpl.dayLabel, exerciseId: t.exerciseId)) ? nil : NoteFields(t).displayed
                 let showsIntensifier = !(t.intensifierNotes?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
                 let r = seed(t.exerciseId, reps: t.targetReps, rir: t.targetRIR)
                 // The latest week of this lift decides whether it carries a top set; else the template.
@@ -547,7 +555,8 @@ extension SessionItemEditService {
 
         // The plan is a preview; trust only live state.
         let live = planNextMeso(meso: old, name: plan.name, startDate: plan.startDate, endOldMesoNow: plan.endOldMesoNow,
-                                peakFactor: plan.peakFactor, verdictGated: plan.verdictGated, keepWeeksTheSame: plan.keepWeeksTheSame, context: context, now: plan.now)
+                                peakFactor: plan.peakFactor, verdictGated: plan.verdictGated, keepWeeksTheSame: plan.keepWeeksTheSame,
+                                droppedNotes: plan.droppedNotes, context: context, now: plan.now)
         guard live.refusals.isEmpty, live.isApplicable else { throw NextMesoError.refused(live.refusals.isEmpty ? [.nothingToCopy] : live.refusals) }
         guard signature(live) == signature(plan) else { throw NextMesoError.planStale }
 
@@ -739,5 +748,13 @@ extension SessionItemEditService {
         }
         summary.forEach { print($0) }
         return NextMesoResult(meso: block, sessionsCreated: created.count, sessionsDeleted: live.sessionsToDelete.count, summary: summary)
+    }
+}
+
+
+/// The key of one note in the next-meso preview: the day type and the exercise (the same lift on two days keeps two notes).
+enum NextMesoNoteKey {
+    static func key(dayLabel: String?, exerciseId: String) -> String {
+        "\(DaySlot.normalized(dayLabel))|\(ExerciseCatalog.canonicalExerciseId(for: exerciseId))"
     }
 }

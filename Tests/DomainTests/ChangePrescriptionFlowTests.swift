@@ -566,7 +566,7 @@ final class NoteChangeTests: XCTestCase {
         let rows = ChangePrescriptionModel.rows(p)
         XCTAssertEqual(rows.count, p.targets.count)
         let note = try XCTUnwrap(rows[0].note)
-        XCTAssertTrue(note.hasPrefix("Note: "), note)
+        XCTAssertTrue(note.hasPrefix("Note changed: "), note)
         XCTAssertTrue(note.contains("…\""), "long notes are shortened: \(note)")
         XCTAssertTrue(note.contains(" -> "))
         XCTAssertEqual(ChangePrescriptionModel.shortNote(nil), "none")
@@ -603,11 +603,11 @@ final class NoteChangeTests: XCTestCase {
         let first = try XCTUnwrap(block.sessions.sorted { $0.date < $1.date }.first)
         let item = try XCTUnwrap(first.items.first)
         var model = ChangePrescriptionModel(session: first, item: item, context: ctx, scope: .everyRemaining, now: longAgo)
-        XCTAssertNil(model.change.note)
-        model.noteText = "Hello"
+        XCTAssertNil(model.change.note, "untouched: the note stays")
+        model.setNoteFieldText("Hello")
         XCTAssertEqual(model.change.note, "Hello")
-        model.clearNote = true
-        XCTAssertEqual(model.change.note, "", "Clear note wins over the text")
+        model.setNoteFieldText("")
+        XCTAssertEqual(model.change.note, model.prefilledNote.isEmpty ? nil : "", "deleting the text removes the note (nothing to remove when there was none)")
     }
 
 }
@@ -870,7 +870,7 @@ final class MultiSessionSafetyTests: XCTestCase {
         m.setDelta = 1
         m.changeReps = true; m.repLow = 12; m.repHigh = 15
         m.changeRIR = true; m.rirLow = 1; m.rirHigh = 2
-        m.noteText = "Controlled tempo"
+        m.setNoteFieldText("Controlled tempo")
         m.topMode = .set; m.topLow = 4; m.topHigh = 6; m.topRIR = 2
         let before = snapshot(block)
         let plan = try XCTUnwrap(m.plan())
@@ -1066,5 +1066,180 @@ final class WaveLabelsTests: XCTestCase {
             XCTAssertFalse(labels.isEmpty, t.name)
         }
         XCTAssertEqual(WaveLabels.labels(template: DUP10WeekTemplate.template), ["a": "Heavy", "b": "Moderate", "c": "Light"])
+    }
+}
+
+// MARK: - Prescription notes: the field is prefilled, an untouched save leaves notes alone, a clear reaches every remaining copy
+
+final class PrescriptionNoteTests: XCTestCase {
+
+    private typealias Model = ChangePrescriptionModel
+    private typealias Service = SessionItemEditService
+    private var container: ModelContainer!
+    private let longAgo = Date(timeIntervalSince1970: 0)
+    private let note = "Capped at 2 sets."
+
+    private func makeBlock() throws -> (ModelContext, MesoBlock) {
+        let schema = Schema([Session.self, SessionItem.self, SetLog.self, MesoBlock.self, UserProfile.self, User.self, CustomExercise.self])
+        container = try ModelContainer(for: schema, configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none))
+        let ctx = ModelContext(container)
+        ctx.insert(User(units: .lb, progressionEnabled: true))
+        let cal = Calendar(identifier: .gregorian)
+        try DUPProgramSeeder.seed(startDate: cal.date(from: DateComponents(year: 2026, month: 9, day: 25))!, trainingWeekdays: [1, 2, 3, 4, 6, 7], context: ctx,
+                                  template: DUP10WeekTemplate.template, calendar: cal, mesoName: "10-Week DUP Meso", mesoStatus: .active)
+        try ctx.save()
+        return (ctx, try XCTUnwrap(try ctx.fetch(FetchDescriptor<MesoBlock>()).first))
+    }
+
+    /// The first session, a loaded exercise on it, and every copy of that exercise on that day type (date order).
+    private func pick(_ block: MesoBlock) throws -> (Session, SessionItem, [(Session, SessionItem)]) {
+        let sessions = block.sessions.sorted { $0.date < $1.date }
+        let first = try XCTUnwrap(sessions.first)
+        let item = try XCTUnwrap(first.items.sorted { $0.order < $1.order }.first { !ExerciseCatalog.isBodyweight(exerciseId: $0.exerciseId) })
+        let canonical = ExerciseCatalog.canonicalExerciseId(for: item.exerciseId)
+        let copies: [(Session, SessionItem)] = sessions.compactMap { s in
+            guard SessionDayLabelMatcher.matches(s.dayLabel, first.dayLabel),
+                  let i = s.items.first(where: { ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) == canonical }) else { return nil }
+            return (s, i)
+        }
+        XCTAssertGreaterThan(copies.count, 3)
+        return (first, item, copies)
+    }
+
+    private func model(_ ctx: ModelContext, _ session: Session, _ item: SessionItem, _ scope: PrescriptionScope) -> Model {
+        Model(session: session, item: item, context: ctx, scope: scope, now: longAgo)
+    }
+
+    private func setAll(_ copies: [(Session, SessionItem)], _ text: String?) { for (_, i) in copies { i.prescriptionNotes = text; i.intensifierNotes = nil } }
+    private func notes(_ copies: [(Session, SessionItem)]) -> [String?] { copies.map { $0.1.executionNoteText } }
+
+    func test_theNoteFieldOpensPrefilledWithTheCurrentNote() throws {
+        let (ctx, block) = try makeBlock(); let (first, item, copies) = try pick(block)
+        setAll(copies, note)
+        for scope in [PrescriptionScope.thisSession, .everyRemaining] {
+            let m = model(ctx, first, item, scope)
+            XCTAssertEqual(m.prefilledNote, note, "\(scope)")
+            XCTAssertEqual(m.noteFieldText, note, "\(scope)")
+            XCTAssertFalse(m.notesDiffer)
+        }
+        setAll(copies, nil)
+        XCTAssertEqual(model(ctx, first, item, .thisSession).noteFieldText, "", "no note: an empty field")
+    }
+
+    func test_savingWithoutTouchingTheNote_leavesItAlone_evenWhenSetsAndRepsChange() throws {
+        let (ctx, block) = try makeBlock(); let (first, item, copies) = try pick(block)
+        setAll(copies, note)
+        var m = model(ctx, first, item, .everyRemaining)
+        XCTAssertNil(m.change.note, "untouched")
+        m.setDelta = 1; m.changeReps = true; m.repLow = 10; m.repHigh = 12
+        XCTAssertNil(m.change.note, "a sets/reps edit carries no note part")
+        let plan = try XCTUnwrap(m.plan())
+        XCTAssertGreaterThan(plan.targets.count, 1)
+        XCTAssertTrue(plan.targets.allSatisfy { !$0.changesNote })
+        guard case .success = m.apply(plan) else { return XCTFail("apply failed") }
+        XCTAssertEqual(notes(copies), Array(repeating: note, count: copies.count), "every copy still has its note")
+        // Typing the same text back is also no change; this session alone behaves the same.
+        var t = model(ctx, first, item, .thisSession)
+        t.setNoteFieldText(note)
+        XCTAssertNil(t.change.note)
+        t.setDelta = -1
+        guard case .success = t.apply(try XCTUnwrap(t.plan())) else { return XCTFail("apply failed") }
+        XCTAssertEqual(item.executionNoteText, note)
+    }
+
+    func test_deletingTheText_onEveryRemaining_clearsEveryRemainingCopy_andNoCompletedOne() throws {
+        let (ctx, block) = try makeBlock(); let (first, item, copies) = try pick(block)
+        setAll(copies, note)
+        // The first copy was done in the past and is history; one remaining copy has a hand-edited plan.
+        let done = copies[0]; done.0.status = .completed; done.0.completedAt = done.0.date
+        copies[2].1.planEdited = true
+        try ctx.save()
+        var m = model(ctx, copies[1].0, copies[1].1, .everyRemaining)
+        m.setNoteFieldText("")
+        XCTAssertEqual(m.change.note, "", "deleting all the text removes the note")
+        let plan = try XCTUnwrap(m.plan())
+        let remaining = copies.dropFirst()
+        XCTAssertEqual(plan.targets.count, remaining.count, "every remaining planned copy, the hand-edited one included (a note is not part of the plan)")
+        XCTAssertTrue(plan.targets.allSatisfy { $0.session !== done.0 })
+        let rows = ChangePrescriptionModel.rows(plan)
+        XCTAssertEqual(rows.count, remaining.count)
+        XCTAssertTrue(rows.allSatisfy { ($0.note ?? "").hasPrefix("Note removed") }, "the preview says so for each session: \(rows.map { $0.note ?? "-" })")
+        XCTAssertTrue(ChangePrescriptionModel.confirmationMessage(plan).contains("note removed"), ChangePrescriptionModel.confirmationMessage(plan))
+        guard case .success = m.apply(plan) else { return XCTFail("apply failed") }
+        XCTAssertEqual(notes(Array(remaining)), Array(repeating: nil, count: remaining.count), "cleared on every remaining copy")
+        XCTAssertEqual(done.1.executionNoteText, note, "the completed copy keeps its note")
+        XCTAssertTrue(copies[2].1.planEdited, "and the hand-edited plan is still hand-edited")
+        _ = first; _ = item
+    }
+
+    func test_editingTheNote_onEveryRemaining_changesEveryRemainingCopy() throws {
+        let (ctx, block) = try makeBlock(); let (first, item, copies) = try pick(block)
+        setAll(copies, note)
+        var m = model(ctx, first, item, .everyRemaining)
+        m.setNoteFieldText("Stop at RIR 2.")
+        let plan = try XCTUnwrap(m.plan())
+        XCTAssertTrue(ChangePrescriptionModel.rows(plan).allSatisfy { ($0.note ?? "").hasPrefix("Note changed") })
+        guard case .success = m.apply(plan) else { return XCTFail("apply failed") }
+        XCTAssertEqual(notes(copies), Array(repeating: "Stop at RIR 2.", count: copies.count))
+    }
+
+    func test_copiesWithDifferentNotes_areLeftAlone_unlessTheLifterTypesOrClears() throws {
+        let (ctx, block) = try makeBlock(); let (first, item, copies) = try pick(block)
+        for (n, c) in copies.enumerated() { c.1.prescriptionNotes = n % 2 == 0 ? "Note A" : "Note B"; c.1.intensifierNotes = nil }
+        let before = notes(copies)
+        var m = model(ctx, first, item, .everyRemaining)
+        XCTAssertTrue(m.notesDiffer, "Notes differ across sessions")
+        XCTAssertEqual(m.noteFieldText, "", "the field opens empty")
+        XCTAssertNil(m.change.note)
+        m.setDelta = 1
+        guard case .success = m.apply(try XCTUnwrap(m.plan())) else { return XCTFail("apply failed") }
+        XCTAssertEqual(notes(copies), before, "an untouched save changes no note")
+        // Touching the field and leaving it empty is not a clear when the notes differ.
+        var t = model(ctx, first, item, .everyRemaining)
+        t.setNoteFieldText("")
+        XCTAssertNil(t.change.note)
+        // Typing a note sets it on every copy.
+        var typed = model(ctx, first, item, .everyRemaining)
+        typed.setNoteFieldText("One note for all.")
+        XCTAssertEqual(typed.change.note, "One note for all.")
+        // The explicit toggle clears them all.
+        var cleared = model(ctx, first, item, .everyRemaining)
+        cleared.clearNote = true
+        XCTAssertEqual(cleared.change.note, "")
+        guard case .success = cleared.apply(try XCTUnwrap(cleared.plan())) else { return XCTFail("apply failed") }
+        XCTAssertEqual(notes(copies), Array(repeating: nil, count: copies.count))
+    }
+
+    func test_startNextMeso_carriesNotesIntoTheNewBlock_andARemovedNoteIsLeftBehind() throws {
+        let (ctx, block) = try makeBlock(); let (first, item, copies) = try pick(block)
+        setAll(copies, note)
+        let before = Date(timeIntervalSince1970: 1_790_000_000)   // before the block starts
+        let key = NextMesoNoteKey.key(dayLabel: first.dayLabel, exerciseId: item.exerciseId)
+        let plan = Service.planNextMeso(meso: block, name: "Next", startDate: nil, endOldMesoNow: true, context: ctx, now: before)
+        XCTAssertTrue(plan.isApplicable, "\(plan.refusals)")
+        let carriers = plan.sessions.flatMap { s in s.items.filter { NextMesoNoteKey.key(dayLabel: s.dayLabel, exerciseId: $0.exerciseId) == key } }
+        XCTAssertFalse(carriers.isEmpty)
+        XCTAssertTrue(carriers.allSatisfy { Service.carriedNote($0) == note }, "the note carries into every week of the new block")
+        let rows = StartNextMesoModel.firstWeekRows(plan).flatMap(\.items).filter { $0.noteKey == key }
+        XCTAssertFalse(rows.isEmpty); XCTAssertTrue(rows.allSatisfy { $0.note == note && !$0.noteRemoved }, "the preview shows it, with the key to remove it")
+
+        let dropped = Service.planNextMeso(meso: block, name: "Next", startDate: nil, endOldMesoNow: true, droppedNotes: [key], context: ctx, now: before)
+        let droppedCarriers = dropped.sessions.flatMap { s in s.items.filter { NextMesoNoteKey.key(dayLabel: s.dayLabel, exerciseId: $0.exerciseId) == key } }
+        XCTAssertTrue(droppedCarriers.allSatisfy { Service.carriedNote($0) == nil }, "removed: the new block starts without it")
+        let canonical0 = ExerciseCatalog.canonicalExerciseId(for: item.exerciseId)
+        func others(_ p: Service.NextMesoPlan) -> [String] {
+            p.sessions.flatMap(\.items).filter { ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) != canonical0 }.map { Service.carriedNote($0) ?? "-" }
+        }
+        XCTAssertEqual(others(plan), others(dropped), "no other item's note was touched")
+        XCTAssertTrue(StartNextMesoModel.firstWeekRows(dropped).flatMap(\.items).filter { $0.noteKey == key }.allSatisfy { $0.note == nil && $0.noteRemoved })
+
+        // And through the real start: the new block's items.
+        let result = try Service.startNextMeso(dropped, in: ctx)
+        let newMeso = try XCTUnwrap(ctx.fetch(FetchDescriptor<MesoBlock>()).first { $0.persistentModelID != block.persistentModelID && $0.status == .active })
+        let canonical = ExerciseCatalog.canonicalExerciseId(for: item.exerciseId)
+        let newCopies = newMeso.sessions.filter { SessionDayLabelMatcher.matches($0.dayLabel, first.dayLabel) }
+            .flatMap { $0.items.filter { ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) == canonical } }
+        XCTAssertFalse(newCopies.isEmpty); XCTAssertTrue(newCopies.allSatisfy { $0.executionNoteText == nil })
+        _ = result
     }
 }

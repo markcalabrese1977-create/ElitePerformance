@@ -506,6 +506,9 @@ struct PrescriptionChange: Equatable {
         self.topSet = topSet
     }
 
+    /// The change carries a note and nothing about the plan (sets, reps, effort, top set).
+    var isNoteOnly: Bool { note != nil && setDelta == nil && repRange == nil && rirRange == nil && topSet == nil }
+
     /// At least one part, and every part inside its bounds.
     var isValid: Bool {
         guard setDelta != nil || repRange != nil || rirRange != nil || note != nil || topSet != nil else { return false }
@@ -645,6 +648,20 @@ extension SessionItemEditService {
         var editedSkipped: Int { refusals.filter { $0.reason == .planEdited }.count }
     }
 
+    /// The notes the scope's copies show now ("" = none), in date order: what the note field starts from. Same selection as the plan,
+    /// before any change (every copy counts, hand-edited and deload ones too, since a note-only change reaches them).
+    static func notesInScope(meso: MesoBlock, dayLabel: String?, exerciseId: String, letters: Set<String>? = nil,
+                             scope: ReplaceScope = .allRemaining, now: Date = Date()) -> [String] {
+        let exercise = ExerciseCatalog.canonicalExerciseId(for: exerciseId)
+        let normalizedLetters = letters.map { Set($0.map { $0.lowercased() }) }
+        let selected = selectCandidates(meso: meso, dayLabel: dayLabel, exercise: exercise, scope: scope,
+                                        startOfToday: Calendar.current.startOfDay(for: now))
+        return selected.candidates.sorted { $0.0.date < $1.0.date }.compactMap { session, item in
+            if let normalizedLetters, !normalizedLetters.contains(letterKey(item)) { return nil }
+            return item.executionNoteText ?? ""
+        }
+    }
+
     // MARK: Plan (no writes)
 
     /// Same target selection and safety as `planReplace`, plus the letter filter and the deload rule.
@@ -672,11 +689,13 @@ extension SessionItemEditService {
         for (session, item) in selected.candidates where change.isValid {
             let key = letterKey(item)
             if let normalizedLetters, !normalizedLetters.contains(key) { continue }
-            if key == "deload", !includeDeload, !meso.isMaintenance {
+            // A deload week's prescription is not changed by "every remaining"; a note is not part of it, so a note-only change still reaches it.
+            if key == "deload", !includeDeload, !meso.isMaintenance, !change.isNoteOnly {
                 refusals.append(Refusal(session: session, reason: .deload)); continue
             }
             // A hand-edited plan is the lifter's: "all remaining" leaves it and says so (this-session is an explicit edit).
-            if case .allRemaining = scope, item.planEdited {
+            // A note is not part of the plan the lifter edited: a change that carries ONLY a note still reaches it.
+            if case .allRemaining = scope, item.planEdited, !change.isNoteOnly {
                 refusals.append(Refusal(session: session, reason: .planEdited)); continue
             }
             if let reason = safetyRefusal(meso: meso, session: session) {

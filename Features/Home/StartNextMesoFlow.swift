@@ -28,9 +28,12 @@ struct StartNextMesoModel {
     var endOldMesoNow: Bool = false
     /// "Keep weeks the same": no A/B/C weeks in the next meso (offered only when this one has them).
     var keepWeeksTheSame: Bool = false
+    /// Notes the lifter removed in the preview (`NextMesoNoteKey`): those items start the new block with no note.
+    var droppedNotes: Set<String> = []
 
     init(meso: MesoBlock, context: ModelContext, now: Date = Date(), name: String? = nil, startDate: Date? = nil, endOldMesoNow: Bool = false,
-         keepWeeksTheSame: Bool = false) {
+         keepWeeksTheSame: Bool = false, droppedNotes: Set<String> = []) {
+        self.droppedNotes = droppedNotes
         self.meso = meso
         self.context = context
         self.now = now
@@ -62,7 +65,7 @@ struct StartNextMesoModel {
     func plan() -> Service.NextMesoPlan {
         Service.planNextMeso(meso: meso, name: name.trimmingCharacters(in: .whitespacesAndNewlines),
                              startDate: startDate, endOldMesoNow: effectiveEndNow,
-                             keepWeeksTheSame: keepWeeksTheSame && offersKeepWeeksTheSame, context: context, now: now)
+                             keepWeeksTheSame: keepWeeksTheSame && offersKeepWeeksTheSame, droppedNotes: droppedNotes, context: context, now: now)
     }
 
     var canCreate: Bool { !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -113,6 +116,11 @@ struct StartNextMesoModel {
         let prescription: String
         let load: String
         let source: String
+        /// The note this item carries into the new block (nil = none, or removed), and the key that removes it.
+        var note: String? = nil
+        var noteKey: String = ""
+        /// The lifter removed this item's note in the preview.
+        var noteRemoved: Bool = false
     }
 
     struct SessionRow: Equatable {
@@ -143,8 +151,10 @@ struct StartNextMesoModel {
             SessionRow(
                 date: s.date, dayLabel: s.dayLabel ?? "Session", letter: s.letter.isEmpty ? "" : s.letter.uppercased(),
                 items: s.items.map {
-                    ItemRow(name: ExerciseCatalog.displayName(for: $0.exerciseId), prescription: $0.prescription,
-                            load: loadText($0, unit: plan.unit), source: sourceText($0, factor: plan.peakFactor))
+                    let key = NextMesoNoteKey.key(dayLabel: s.dayLabel, exerciseId: $0.exerciseId)
+                    return ItemRow(name: ExerciseCatalog.displayName(for: $0.exerciseId), prescription: $0.prescription,
+                                   load: loadText($0, unit: plan.unit), source: sourceText($0, factor: plan.peakFactor),
+                                   note: Service.carriedNote($0), noteKey: key, noteRemoved: plan.droppedNotes.contains(key))
                 }
             )
         }
@@ -188,6 +198,7 @@ struct StartNextMesoFlow: View {
     @State private var startDate: Date
     @State private var endOldMesoNow = false
     @State private var keepWeeksTheSame = false
+    @State private var droppedNotes: Set<String> = []
     @State private var errorMessage: String?
     @State private var refreshToken = 0
 
@@ -200,7 +211,7 @@ struct StartNextMesoFlow: View {
 
     var body: some View {
         let model = StartNextMesoModel(meso: meso, context: modelContext, name: name, startDate: startDate, endOldMesoNow: endOldMesoNow,
-                                       keepWeeksTheSame: keepWeeksTheSame)
+                                       keepWeeksTheSame: keepWeeksTheSame, droppedNotes: droppedNotes)
         let plan = model.plan()
         let remaining = model.remainingSessions
         NavigationStack {
@@ -283,6 +294,16 @@ struct StartNextMesoFlow: View {
                                     Text(item.name)
                                     Text([EffortTracking.localize(item.prescription), item.load, item.source].filter { !$0.isEmpty }.joined(separator: " · "))
                                         .font(.caption).foregroundStyle(.secondary)
+                                    if let note = item.note {
+                                        // The note travels into the new block; one tap leaves it behind.
+                                        Text("Note: \(note)").font(.caption).foregroundStyle(.secondary)
+                                        Button("Remove note") { droppedNotes.insert(item.noteKey) }
+                                            .font(.caption)
+                                    } else if item.noteRemoved {
+                                        Text("Note removed").font(.caption).foregroundStyle(.secondary)
+                                        Button("Keep note") { droppedNotes.remove(item.noteKey) }
+                                            .font(.caption)
+                                    }
                                 }
                             }
                         } header: {
