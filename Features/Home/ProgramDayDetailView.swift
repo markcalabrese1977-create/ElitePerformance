@@ -596,6 +596,7 @@ private struct SwapTarget: Identifiable {
 // MARK: - Per-exercise plan row
 
 private struct ProgramExercisePlanRow: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.loadUnit) private var unit
     @Environment(\.modelContext) private var modelContext
     @Bindable var item: SessionItem
@@ -647,8 +648,26 @@ private struct ProgramExercisePlanRow: View {
 
     // MARK: - Subviews
 
-    private var headerRow: some View {
-        HStack(alignment: .firstTextBaseline) {
+    /// Accessibility text sizes: the name block gets the full width, the action buttons sit on a row of their own below it, and the sets / reps /
+    /// effort summary reads as one line each (a value scales to 0.8 before it wraps). Default sizes are unchanged.
+    private var isAccessibilityLayout: Bool { typeSize.isAccessibilitySize }
+
+    @ViewBuilder private var headerRow: some View {
+        if isAccessibilityLayout {
+            VStack(alignment: .leading, spacing: 8) {
+                headerTitleBlock
+                headerActionButtons
+            }
+        } else {
+            HStack(alignment: .firstTextBaseline) {
+                headerTitleBlock
+                Spacer()
+                headerActionButtons
+            }
+        }
+    }
+
+    private var headerTitleBlock: some View {
             VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 6) {
                                 Text(displayName)
@@ -665,9 +684,17 @@ private struct ProgramExercisePlanRow: View {
                                 }
                             }
 
-                            Text(detailLine)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                            if isAccessibilityLayout {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    ForEach(Array(detailParts.enumerated()), id: \.offset) { _, part in
+                                        Text(part).font(.caption).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.8)
+                                    }
+                                }
+                            } else {
+                                Text(detailLine)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
 
                             if let note = CoachNoteHygiene.visibleNote(of: item, unit: unit) {
                                 Text(note)
@@ -682,9 +709,9 @@ private struct ProgramExercisePlanRow: View {
                                     .foregroundStyle(.secondary)
                             }
                         }
+    }
 
-            Spacer()
-
+    private var headerActionButtons: some View {
             HStack(spacing: 4) {
                 Button {
                     onHistoryTapped(item.exerciseId, displayName)
@@ -717,31 +744,49 @@ private struct ProgramExercisePlanRow: View {
                 }
                 .buttonStyle(.borderless)
             }
-        }
     }
 
     private var noteIconName: String {
         ExerciseNoteLookup.hasNote(exerciseId: item.exerciseId, in: modelContext) ? "note.text" : "note"
     }
     
-    private var prescriptionSummaryRow: some View {
-        HStack(spacing: 6) {
-            Text("Range:")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
+    @ViewBuilder private var prescriptionSummaryRow: some View {
+        if isAccessibilityLayout {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Range")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                ForEach(Array(prescriptionSummaryParts.enumerated()), id: \.offset) { _, part in
+                    Text(part)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            HStack(spacing: 6) {
+                Text("Range:")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
 
-            Text(prescriptionSummaryText)
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(Color.black.opacity(0.05))
-                .clipShape(RoundedRectangle(cornerRadius: 8))
+                Text(prescriptionSummaryText)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.black.opacity(0.05))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
         }
     }
 
-    private var prescriptionSummaryText: String {
+    private var prescriptionSummaryText: String { EffortTracking.joined(prescriptionSummaryParts.map { Optional($0) }) }
+
+    /// The range as separate parts: sets, reps, effort (the last absent in Off).
+    private var prescriptionSummaryParts: [String] {
         let setsText: String = {
             if let min = item.setMin, let max = item.setMax {
                 return min == max ? "\(min) sets" : "\(min)–\(max) sets"
@@ -767,7 +812,7 @@ private struct ProgramExercisePlanRow: View {
             }
         }()
 
-        return EffortTracking.joined([setsText, repsText, rirText])
+        return [setsText, repsText, rirText].compactMap { $0 }.filter { !$0.isEmpty }
     }
     
     private var repsRangeText: String {
@@ -776,7 +821,7 @@ private struct ProgramExercisePlanRow: View {
     }
 
     private var planRow: some View {
-        HStack(alignment: .top, spacing: 12) {
+        (isAccessibilityLayout ? AnyLayout(VStackLayout(alignment: .leading, spacing: 12)) : AnyLayout(HStackLayout(alignment: .top, spacing: 12))) {
 
             // Sets
             VStack(alignment: .leading, spacing: 4) {
@@ -965,6 +1010,11 @@ private struct ProgramExercisePlanRow: View {
         // The reps shown are the per-set plan's (what the per-set editor below and Today use), not the flattened default.
         let repsText = ProgramDayDetailView.planRepsText(for: item)
         return EffortTracking.joined([muscle, setsText, repsText, EffortTracking.plannedText(item.targetRIR)])
+    }
+
+    /// The same line as separate parts (accessibility sizes show one per line).
+    private var detailParts: [String] {
+        detailLine.components(separatedBy: " · ").filter { !$0.isEmpty }
     }
 
     private var intensifierLine: String? {
