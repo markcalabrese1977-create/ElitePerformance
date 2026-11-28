@@ -19,17 +19,20 @@ struct SettingsView: View {
     private var restoreScreen: some View {
         List {
             Section {
+                if let restorePreparing {
+                    HStack(spacing: 12) { ProgressView(); Text(restorePreparing) }
+                }
                 if backupFiles.isEmpty {
                     Text("No automatic backups found on this device or in iCloud.").foregroundStyle(.secondary)
                 }
                 ForEach(backupFiles.prefix(10)) { file in
                     Button {
-                        try? FileManager.default.startDownloadingUbiquitousItem(at: file.url)
-                        pendingRestore = PendingRestore(url: file.url, isTemporaryCopy: false)
+                        prepareRestore(from: file.url)
                     } label: {
                         Text("Restore from \(file.date.formatted(date: .abbreviated, time: .shortened))")
                     }
                     .foregroundStyle(.red)
+                    .disabled(restorePreparing != nil)
                 }
             } header: {
                 Text("Automatic backups")
@@ -137,6 +140,8 @@ struct SettingsView: View {
     @State private var showImportAlert = false
     /// A file chosen for restore (from the picker, or a pre-import snapshot), waiting for the user's confirmation.
     @State private var pendingRestore: PendingRestore? = nil
+    /// Set while a chosen backup is being downloaded from iCloud and copied to a local temp file (what the Restore list shows as progress).
+    @State private var restorePreparing: String? = nil
 
     struct PendingRestore: Identifiable {
         let id = UUID()
@@ -456,6 +461,23 @@ struct SettingsView: View {
     }
 
     // MARK: - Restore
+
+    /// A backup from the Restore list: an iCloud file is downloaded first (progress, 60 s limit), and every file is copied to a local temp file, as
+    /// the picker path does, BEFORE the confirmation reads it or an import starts. A failed download changes nothing and says so.
+    private func prepareRestore(from url: URL) {
+        guard restorePreparing == nil else { return }
+        restorePreparing = "Preparing the backup…"
+        Task { @MainActor in
+            defer { restorePreparing = nil }
+            do {
+                let copy = try await BackupFileMaterializer().materialize(url, status: { restorePreparing = $0 })
+                pendingRestore = PendingRestore(url: copy, isTemporaryCopy: true)
+            } catch {
+                importMessage = error.localizedDescription
+                showImportAlert = true
+            }
+        }
+    }
 
     private func cancelPendingRestore() {
         if let p = pendingRestore, p.isTemporaryCopy { try? FileManager.default.removeItem(at: p.url) }
