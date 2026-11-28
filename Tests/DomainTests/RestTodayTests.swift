@@ -771,7 +771,7 @@ final class SameEveryWeekTests: XCTestCase {
             if w == 3 { XCTAssertEqual([l.targetSets, l.repMin, l.repMax, l.targetRIR], [4, 12, 15, 1]); XCTAssertEqual(l.suggestedLoad, 202.5); continue }
             XCTAssertEqual([p.targetSets, p.repMin, p.repMax, p.targetRIR], [3, 12, 15, 0], "week \(w) Push takes the A prescription")
             XCTAssertEqual([l.targetSets, l.repMin, l.repMax, l.targetRIR], [4, 12, 15, 1], "week \(w) Legs takes the A prescription")
-            XCTAssertEqual(p.prescriptionNotes, "note a")
+            XCTAssertEqual(p.prescriptionNotes, w == 2 ? "note b" : "note a", "week \(w) Push keeps its OWN note (notes are not plan)")
             XCTAssertEqual(p.plannedRepsBySet.count, 3); XCTAssertEqual(l.plannedLoadsBySet.count, 4)
             XCTAssertEqual(l.suggestedLoad, 202.5, "the coach decision of the finished Legs session (top of range at 200, one 2.5 step)")
         }
@@ -1312,6 +1312,29 @@ final class SameEveryWeekReferenceTests: XCTestCase {
         }
         XCTAssertEqual(divergentGroups(b, plan: plan), [])
         XCTAssertEqual(items(b, "combination_curl").first?.item.waveRaw, "a", "the completed week-1 item is history")
+    }
+
+    func test_theConversionLeavesNotesAlone_anItemWhoseNoteDiffersFromTheReferenceKeepsItsOwn() throws {
+        let c = try ctx(); let b = try hammerBlock(c)
+        for (w, i) in items(b, "hammer_curl") { i.prescriptionNotes = "my note W\(w)"; i.intensifierNotes = w % 2 == 0 ? "cue W\(w)" : nil }
+        let reference = items(b, "bench_press").first { $0.week == 1 }
+        reference?.item.prescriptionNotes = "reference note"
+        try c.save()
+        let before = Dictionary(uniqueKeysWithValues: b.sessions.flatMap { $0.items }.map { ($0.persistentModelID, ($0.prescriptionNotes, $0.intensifierNotes)) })
+        let plan = Service.planSameEveryWeek(meso: b, keep: "a", context: c)
+        XCTAssertNil(plan.refusal)
+        XCTAssertFalse(SameWeekText.footer.contains("and notes"), "the preview no longer promises notes")
+        XCTAssertTrue(plan.changes.allSatisfy { $0.notes.isEmpty })
+        try Service.applySameEveryWeek(plan, backupTaken: true, in: c, undoDirectory: undoDir)
+        for (w, i) in items(b, "hammer_curl") {
+            XCTAssertEqual(i.prescriptionNotes, "my note W\(w)", "W\(w) keeps its own note"); XCTAssertEqual(i.intensifierNotes, w % 2 == 0 ? "cue W\(w)" : nil)
+            XCTAssertNil(i.waveRaw, "and the conversion still happened")
+        }
+        for s in b.sessions { for i in s.items {
+            let was = try XCTUnwrap(before[i.persistentModelID])
+            XCTAssertEqual(i.prescriptionNotes, was.0); XCTAssertEqual(i.intensifierNotes, was.1)
+        } }
+        XCTAssertTrue(items(b, "bench_press").filter { $0.week != 1 }.allSatisfy { $0.item.prescriptionNotes == nil }, "other weeks never received the reference note")
     }
 
     func test_anExerciseWithNoKeptWeekVersion_isNamed_andLeftExactlyAsItIs() throws {

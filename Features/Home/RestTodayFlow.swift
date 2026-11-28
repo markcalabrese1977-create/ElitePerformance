@@ -179,7 +179,7 @@ enum SameWeekText {
     static let menuTitle = "Make every week the same"
     static let sheetTitle = "Same every week"
     static let undoTitle = "Undo \"Make every week the same\""
-    static let footer = "Every unstarted exercise that has a version in the chosen week takes that week's sets, reps, effort target and notes, and its A/B/C week label goes. Each load becomes your last coach decision for that exercise on that day. Exercises whose plan you edited yourself keep their prescription and load. An exercise that can't be converted (no version in the chosen week, or a different top-set layout) is left exactly as it is, label included, and listed here. From then on each day carries forward to the same day. Deload weeks stay deloads. Finished and started sessions don't change."
+    static let footer = "Every unstarted exercise that has a version in the chosen week takes that week's sets, reps and effort target, and its A/B/C week label goes. Notes stay as they are. Each load becomes your last coach decision for that exercise on that day. Exercises whose plan you edited yourself keep their prescription and load. An exercise that can't be converted (no version in the chosen week, or a different top-set layout) is left exactly as it is, label included, and listed here. From then on each day carries forward to the same day. Deload weeks stay deloads. Finished and started sessions don't change."
 
     static func day(_ d: Date) -> String { d.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day()) }
 

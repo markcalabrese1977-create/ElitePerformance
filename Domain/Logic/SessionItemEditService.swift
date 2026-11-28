@@ -2458,7 +2458,7 @@ extension SessionItemEditService {
 // MARK: - "Make every week the same" (wave block -> wave-less)
 
 /// A lifter whose program does not change its rep ranges week to week can turn an active wave block into a wave-less one. Every remaining
-/// UNSTARTED session takes ONE prescription per slot (sets, reps, RIR target, notes) from the week type the lifter keeps (default: the one trained
+/// UNSTARTED session takes ONE prescription per slot (sets, reps, RIR target, top-set layout; never notes) from the week type the lifter keeps (default: the one trained
 /// most recently), its wave letter is cleared, and its planned load becomes the coach decision from the most recent completed session of that
 /// day for that exercise. From then on carry-forward chains by day label, as in "Use my own program". Scheduled deload items are left alone
 /// (DeloadRule / the refresh still fill them). No completed or started session is touched. The plan is a dry apply that is rolled back, so the
@@ -2728,8 +2728,8 @@ extension SessionItemEditService {
                 item.setMin = ref.setMin; item.setMax = ref.setMax
                 item.repMin = ref.repMin; item.repMax = ref.repMax; item.targetReps = ref.targetReps
                 item.targetRIR = ref.targetRIR; item.targetRIRMin = ref.targetRIRMin; item.targetRIRMax = ref.targetRIRMax
-                item.intensifierRaw = ref.intensifierRaw; item.intensifierNotes = ref.intensifierNotes
-                item.prescriptionNotes = ref.prescriptionNotes; item.priorityRaw = ref.priorityRaw ?? item.priorityRaw
+                // Notes are not plan (same rule as the Change prescription note): the item keeps its own `prescriptionNotes` and `intensifierNotes`.
+                item.intensifierRaw = ref.intensifierRaw; item.priorityRaw = ref.priorityRaw ?? item.priorityRaw
                 if ref.hasTopSet {
                     item.plannedRepsBySet = ref.plannedRepsBySet; item.plannedRIRsBySet = ref.plannedRIRsBySet
                     item.setRolesBySet = ref.setRolesBySet
