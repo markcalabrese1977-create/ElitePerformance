@@ -18,25 +18,36 @@ enum SessionReadiness: String, Codable {
     case compromised  // joint/injury issue — reduce load, shift reps up
 }
 
-/// Why the lifter said today may be off, from the one-tap prompt before a session. Only these two: the plan does not change for them.
+/// Why the lifter said today may be off, from the one-tap prompt before a session. The plan does not change for any of them.
 /// "Normal" is not a reason (it is the empty answer) and "short on time" is a constraint (`Session.shortOnTime`), not a readiness state.
 enum ReadinessReason: String, Codable, CaseIterable {
     case stressed
     case poorSleep
+    case runDown
 
     var label: String {
         switch self {
         case .stressed: return "Stressed"
         case .poorSleep: return "Poor sleep"
+        case .runDown: return "Run down"
+        }
+    }
+
+    /// How the recap line says it, after "You flagged".
+    var phrase: String {
+        switch self {
+        case .stressed: return "stress"
+        case .poorSleep: return "poor sleep"
+        case .runDown: return "feeling run down"
         }
     }
 }
 
 /// The wording for what the lifter flagged. Pure, so the recap, History and the tests read the same strings. It never implies a load change.
 enum ReadinessText {
-    /// "stress", "poor sleep", "short on time" in the order flagged.
+    /// "stress", "poor sleep", "feeling run down", "short on time" in the order flagged.
     private static func phrases(_ reasons: [ReadinessReason], shortOnTime: Bool) -> [String] {
-        reasons.map { $0 == .stressed ? "stress" : "poor sleep" } + (shortOnTime ? ["short on time"] : [])
+        reasons.map(\.phrase) + (shortOnTime ? ["short on time"] : [])
     }
 
     private static func list(_ items: [String]) -> String {
@@ -129,7 +140,8 @@ final class Session {
     /// "Short on time" from the same prompt: a constraint on today, stored apart from the readiness reasons. Informational only.
     var shortOnTime: Bool?
 
-    /// The reasons as the enum, in stored order; unknown raw values are dropped.
+    /// The reasons as the enum, in stored order. An unknown raw value (a reason written by a newer build) is ignored here and kept in `readinessReasonsRaw`,
+    /// so it never crashes a read, fails a restore, or is lost on the next export.
     var readinessReasons: [ReadinessReason] { (readinessReasonsRaw ?? []).compactMap(ReadinessReason.init(rawValue:)) }
 
     /// When the first working set of this session was logged. Stamped once (`stampStartIfNeeded`) and never overwritten,

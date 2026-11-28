@@ -1469,7 +1469,7 @@ final class SessionScreenViewModel: ObservableObject {
 
     // MARK: Readiness prompt ("How are you today?") — informational; nothing here changes a load, a set count or a decision.
 
-    /// What the row shows before anything is saved. Stressed / Poor sleep / Short on time toggle here; they are saved when the first set is logged.
+    /// What the row shows before anything is saved. Stressed / Poor sleep / Run down / Short on time toggle here; they are saved when the first set is logged.
     @Published var pendingReasons: Set<ReadinessReason> = []
     @Published var pendingShortOnTime = false
     /// The row was dismissed (x) or answered: it stays collapsed while this screen is open.
@@ -1483,7 +1483,7 @@ final class SessionScreenViewModel: ObservableObject {
             && session.status == .planned && session.startedAt == nil && session.skippedAt == nil && session.readinessReasonsRaw == nil
     }
 
-    /// Normal: saved at once as the empty answer; clears Stressed / Poor sleep, leaves Short on time as it is.
+    /// Normal: saved at once as the empty answer; clears Stressed / Poor sleep / Run down, leaves Short on time as it is.
     func answerNormal(using context: ModelContext) {
         pendingReasons = []
         session.readinessReasonsRaw = []
@@ -3340,6 +3340,7 @@ private struct ReadinessRow: View {
                 chip("Normal", on: false) { viewModel.answerNormal(using: context) }
                 chip(ReadinessReason.stressed.label, on: viewModel.pendingReasons.contains(.stressed)) { viewModel.toggle(.stressed) }
                 chip(ReadinessReason.poorSleep.label, on: viewModel.pendingReasons.contains(.poorSleep)) { viewModel.toggle(.poorSleep) }
+                chip(ReadinessReason.runDown.label, on: viewModel.pendingReasons.contains(.runDown)) { viewModel.toggle(.runDown) }
                 chip("Short on time", on: viewModel.pendingShortOnTime) { viewModel.pendingShortOnTime.toggle() }
             }
             Text("Just a note on today: the plan doesn't change for it.")

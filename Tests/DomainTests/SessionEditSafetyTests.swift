@@ -183,6 +183,64 @@ final class ReadinessPromptTests: XCTestCase {
         XCTAssertEqual(ReadinessText.historySuffix(reasons: [.poorSleep], shortOnTime: true), "· Poor sleep · Short on time")
     }
 
+    func test_runDown_chipToggles_isClearedByNormal_andStoresItsRawValue() throws {
+        XCTAssertEqual(ReadinessReason.allCases, [.stressed, .poorSleep, .runDown], "Run down comes after Poor sleep")
+        XCTAssertEqual(ReadinessReason.runDown.label, "Run down")
+        XCTAssertEqual(ReadinessReason.runDown.rawValue, "runDown")
+        let (vm, s, ctx) = try make()
+        vm.toggle(.runDown)
+        XCTAssertTrue(vm.pendingReasons.contains(.runDown))
+        vm.toggle(.runDown)
+        XCTAssertFalse(vm.pendingReasons.contains(.runDown), "a second tap clears it")
+        vm.toggle(.runDown); vm.toggle(.poorSleep)
+        vm.commitPendingReadiness()
+        XCTAssertEqual(s.readinessReasonsRaw, ["poorSleep", "runDown"], "multi-select, stored in the chip order")
+        let (vm2, s2, ctx2) = try make()
+        vm2.toggle(.runDown); vm2.toggle(.stressed); vm2.pendingShortOnTime = true
+        vm2.answerNormal(using: ctx2)
+        XCTAssertTrue(vm2.pendingReasons.isEmpty, "Normal clears Run down like the other reasons")
+        XCTAssertEqual(s2.readinessReasonsRaw, []); XCTAssertEqual(s2.shortOnTime, true, "Short on time unchanged")
+        _ = ctx
+    }
+
+    func test_runDown_recapAndHistoryText() {
+        XCTAssertEqual(ReadinessText.recapLine(reasons: [.runDown], shortOnTime: false), "You flagged feeling run down — the plan didn't change for it.")
+        XCTAssertEqual(ReadinessText.recapLine(reasons: [.poorSleep, .runDown], shortOnTime: false), "You flagged poor sleep and feeling run down — the plan didn't change for them.")
+        XCTAssertEqual(ReadinessText.historySuffix(reasons: [.runDown], shortOnTime: false), "· Run down")
+        XCTAssertEqual(ReadinessText.historySuffix(reasons: [.poorSleep, .runDown], shortOnTime: true), "· Poor sleep · Run down · Short on time")
+    }
+
+    /// A reason written by a newer build is ignored, never a crash or a failed restore, and survives the next export unchanged.
+    /// Decode path: `readinessReasonsRaw` is `[String]` end to end (BackupSnapshotV1.swift SessionBackupDTO, BackupSnapshotImporter.swift, exporter); the enum is
+    /// built only by `Session.readinessReasons` (Session.swift), which compactMaps `ReadinessReason.init(rawValue:)`, so an unknown string is dropped there.
+    func test_anUnknownReasonFromANewerBuild_isIgnored_neverCrashes_andIsKeptThroughARestore() throws {
+        let s = Session(date: Date(), status: .completed, weekIndex: 1, items: [])
+        s.readinessReasonsRaw = ["poorSleep", "someReasonFromTheFuture", "runDown"]; s.shortOnTime = true
+        XCTAssertEqual(s.readinessReasons, [.poorSleep, .runDown], "the unknown one is ignored")
+        XCTAssertEqual(ReadinessText.recapLine(reasons: s.readinessReasons, shortOnTime: true), "You flagged poor sleep, feeling run down and short on time — the plan didn't change for them.")
+        XCTAssertEqual(ReadinessText.historySuffix(reasons: s.readinessReasons, shortOnTime: true), "· Poor sleep · Run down · Short on time")
+        let onlyUnknown = Session(date: Date(), status: .completed, weekIndex: 1, items: [])
+        onlyUnknown.readinessReasonsRaw = ["someReasonFromTheFuture"]
+        XCTAssertTrue(onlyUnknown.readinessReasons.isEmpty)
+        XCTAssertNil(ReadinessText.recapLine(reasons: onlyUnknown.readinessReasons, shortOnTime: false), "nothing known to say")
+
+        // A 1.4 (37) build reading "runDown" is the same case: its enum lacks it, its raw string is untouched. Here: a restore of a backup carrying an unknown value.
+        let src = ModelContext(try BackupTestSupport.makeContainer())
+        src.insert(s); try src.save()
+        let fresh = try BackupTestSupport.makeContainer()
+        try BackupTestSupport.restore(from: src, into: fresh)
+        let back = try XCTUnwrap(ModelContext(fresh).fetch(FetchDescriptor<Session>()).first)
+        XCTAssertEqual(back.readinessReasonsRaw, ["poorSleep", "someReasonFromTheFuture", "runDown"], "restored, and still there for the build that knows it")
+        XCTAssertEqual(back.readinessReasons, [.poorSleep, .runDown])
+
+        // The DTO decodes the raw strings as they are.
+        let json = try BackupTestSupport.exportJSON(src)
+        let sessions = try XCTUnwrap(json["sessions"] as? [[String: Any]])
+        let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
+        let dto = try dec.decode(SessionBackupDTO.self, from: try JSONSerialization.data(withJSONObject: sessions[0]))
+        XCTAssertEqual(dto.readinessReasonsRaw, ["poorSleep", "someReasonFromTheFuture", "runDown"])
+    }
+
     func test_backup_roundTripsTheNewFields_andOldBackupsDecodeToNil() throws {
         let src = ModelContext(try BackupTestSupport.makeContainer())
         let s = Session(date: Date(), status: .planned, weekIndex: 1, items: [])
