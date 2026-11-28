@@ -9,12 +9,57 @@ struct BackupSnapshotImportResult {
     let customExerciseCount: Int
 }
 
+/// Set by the importer the moment its one save has committed: before it, an error leaves the store exactly as it was.
+final class ImportProgress {
+    var committed = false
+}
+
+/// The device-side projections of restored data, kept OUTSIDE the store (UserDefaults, the App Group). They are written after the importer's
+/// one commit, so a kill can land between the commit and them; every function here is idempotent, and the launch re-runs them when the marker
+/// shows a committed import.
+enum RestoreSideEffects {
+    /// The app-state bridge, the App Group mechanical-load totals (rebuilt from SessionHistory, which also clears totals left by the replaced
+    /// data) and the UserDefaults mirror of the custom exercises (always rewritten, an empty list included, so a backup with no customs clears a
+    /// stale mirror). Reads the restored rows from `context`.
+    static func applyProjections(in context: ModelContext) throws {
+        if let restoredAppState = try context.fetch(FetchDescriptor<AppState>()).first {
+            AppStateBridge.syncToUserDefaults(from: restoredAppState)
+        }
+        MechanicalLoadProjector.projectAll(in: context)
+        ExerciseCatalog.rebuildCustomMirror(from: context)
+    }
+
+    /// The one-time migration completion flags (`*.completed`, device-local; PersistedKeyRegistry) are cleared so every startup step runs on the
+    /// restored data, as on a fresh install. Returns how many were set.
+    @discardableResult
+    static func clearCompletionFlags(in defaults: UserDefaults = .standard) -> Int {
+        let keys = defaults.dictionaryRepresentation().keys.filter { $0.hasSuffix(".completed") }
+        for k in keys { defaults.removeObject(forKey: k) }
+        return keys.count
+    }
+
+    /// What a finished restore leaves behind, whether it ran in the restoring process or at the next launch.
+    static func finish(in context: ModelContext, defaults: UserDefaults = .standard) throws {
+        try applyProjections(in: context)
+        clearCompletionFlags(in: defaults)
+    }
+}
+
 enum BackupSnapshotImporter {
     /// `applyingDeviceSideEffects: false` is for verifying a backup in a scratch container: the model data is imported exactly
     /// as in a real restore, but the UserDefaults / App Group projections of the restored data are NOT written, so a scratch
     /// import cannot overwrite the live device's state.
-    static func importFullBackupJSON(from url: URL, modelContainer: ModelContainer, applyingDeviceSideEffects: Bool = true) throws -> BackupSnapshotImportResult {
+    ///
+    /// ONE TRANSACTION: the wipe and every insert are committed by a single `save()` (below). Nothing is written to the store before it, and an
+    /// error anywhere earlier (decode, a failing insert, `beforeCommit`) drops the context (never rolls it back, see below), so the store is exactly as it was. Autosave is off
+    /// on this context for the same reason: the half-built state must never be committed by anything but that one save.
+    /// `beforeCommit` / `afterCommit` are test seams (forced faults after the wipe and the inserts and before the save, and right after it); nil in the app.
+    static func importFullBackupJSON(from url: URL, modelContainer: ModelContainer, applyingDeviceSideEffects: Bool = true,
+                                     progress: ImportProgress? = nil,
+                                     beforeCommit: (() throws -> Void)? = nil,
+                                     afterCommit: (() throws -> Void)? = nil) throws -> BackupSnapshotImportResult {
         let modelContext = ModelContext(modelContainer)
+        modelContext.autosaveEnabled = false
         let data = try Data(contentsOf: url)
 
         let decoder = JSONDecoder()
@@ -22,6 +67,9 @@ enum BackupSnapshotImporter {
 
         let snapshot = try decoder.decode(BackupSnapshotV1.self, from: data)
 
+        // No `rollback()` on a failure: SwiftData traps ("Unexpected backing data for snapshot creation") when it rolls back a context that holds
+        // pending inserts with relationships. The context is local and autosave is off, so on any error before the save it is simply dropped and
+        // its pending deletes and inserts never reach the store.
         try clearExistingBackupManagedData(in: modelContext)
 
         // MARK: - UserProfile
@@ -330,20 +378,14 @@ enum BackupSnapshotImporter {
             if let progressionEnabled = userDTO.progressionEnabled { targetUser.progressionEnabled = progressionEnabled }
         }
 
+        try beforeCommit?()
         try modelContext.save()
+        progress?.committed = true
+        try afterCommit?()
 
-        if applyingDeviceSideEffects, let restoredAppState = try modelContext.fetch(FetchDescriptor<AppState>()).first {
-            AppStateBridge.syncToUserDefaults(from: restoredAppState)
-        }
-
-        // The App Group mechanicalLoad.* day totals are a projection of SessionHistory, which was just restored:
-        // rebuild them (this also clears totals left behind by the data that was replaced).
-        if applyingDeviceSideEffects { MechanicalLoadProjector.projectAll(in: modelContext) }
-
-        // Rebuild the UserDefaults mirror of the custom exercises from the restored rows so
-        // ExerciseCatalog.all can resolve their names (and isBodyweight) without a ModelContext.
-        // Always rewritten, an empty list included: a backup with no customs must clear a stale mirror.
-        if applyingDeviceSideEffects { ExerciseCatalog.rebuildCustomMirror(from: modelContext) }
+        // Past this line the store holds the restored data. What follows rewrites the device's projections of it (see `RestoreSideEffects`):
+        // idempotent, and re-run at launch when the interrupted-import marker shows a committed import.
+        if applyingDeviceSideEffects { try RestoreSideEffects.applyProjections(in: modelContext) }
 
         return BackupSnapshotImportResult(
             mesoBlockCount: snapshot.mesoBlocks.count,
@@ -370,7 +412,6 @@ enum BackupSnapshotImporter {
         for object in mesoBlocks { modelContext.delete(object) }
         for object in customExercises { modelContext.delete(object) }
         for object in userProfiles { modelContext.delete(object) }
-
-        try modelContext.save()
+        // No save here: the deletions are committed together with the inserts by the importer's one save.
     }
 }
