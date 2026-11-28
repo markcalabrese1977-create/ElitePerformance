@@ -1,6 +1,7 @@
 import Foundation
 import SwiftData
 import Combine
+import CryptoKit
 
 /// What a backup (a file, or the live store) holds, for the import confirmation and for verifying a pre-import snapshot.
 struct BackupContentSummary: Equatable {
@@ -87,12 +88,12 @@ enum PreImportSnapshots {
         return base.appendingPathComponent("Backups", isDirectory: true)
     }
 
-    private static let prefix = "pre-import-"
+    private static let stem = "pre-import-"
 
     private static func fileName(for date: Date) -> String {
         let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         // ':' is not filename-safe everywhere
-        return prefix + f.string(from: date).replacingOccurrences(of: ":", with: "-") + ".json"
+        return stem + f.string(from: date).replacingOccurrences(of: ":", with: "-") + ".json"
     }
 
     /// Exports the live store into `directory`, decodes it back and compares session / sessionHistory / customExercise /
@@ -146,7 +147,7 @@ enum PreImportSnapshots {
 
     static func removeStalePartials(in directory: URL) {
         let urls = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
-        for u in urls where u.lastPathComponent.hasPrefix(prefix) && u.lastPathComponent.hasSuffix(partialSuffix) { try? FileManager.default.removeItem(at: u) }
+        for u in urls where u.lastPathComponent.hasPrefix(stem) && u.lastPathComponent.hasSuffix(partialSuffix) { try? FileManager.default.removeItem(at: u) }
     }
 
     /// A cheap whole-file check: a JSON export ends with its closing brace, so a truncated copy (a kill during an older build's non-atomic copy)
@@ -166,8 +167,8 @@ enum PreImportSnapshots {
         let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         return urls.compactMap { u -> PreImportSnapshot? in
             let n = u.lastPathComponent
-            guard n.hasPrefix(prefix), n.hasSuffix(".json") else { return nil }
-            var stamp = String(n.dropFirst(prefix.count).dropLast(5))
+            guard n.hasPrefix(stem), n.hasSuffix(".json") else { return nil }
+            var stamp = String(n.dropFirst(stem.count).dropLast(5))
             // restore the time colons: ...THH-mm-ss.SSSZ -> ...THH:mm:ss.SSSZ
             if let t = stamp.firstIndex(of: "T") {
                 let head = stamp[..<t], tail = stamp[t...].replacingOccurrences(of: "-", with: ":")
@@ -196,15 +197,18 @@ enum PreImportSnapshots {
 struct InterruptedImportMarker: Codable, Equatable {
     var snapshotPath: String
     var startedAt: Date
+    /// What the store holds once this import has committed (`RestoreFingerprint`): the backup file's SHA-256, its four counts, and a digest of the
+    /// content a scratch import of it produces. nil in a marker written by an older build (or by a test importer): the launch then always asks.
+    var expected: RestoreFingerprint.Expected? = nil
 
     static let fileName = "import-in-progress.json"
 
     private static func fileURL(in directory: URL) -> URL { directory.appendingPathComponent(fileName) }
 
-    static func write(snapshot: URL, startedAt: Date, in directory: URL) throws {
+    static func write(snapshot: URL, startedAt: Date, expected: RestoreFingerprint.Expected? = nil, in directory: URL) throws {
         let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        try enc.encode(InterruptedImportMarker(snapshotPath: snapshot.path, startedAt: startedAt)).write(to: fileURL(in: directory), options: .atomic)
+        try enc.encode(InterruptedImportMarker(snapshotPath: snapshot.path, startedAt: startedAt, expected: expected)).write(to: fileURL(in: directory), options: .atomic)
     }
 
     static func read(in directory: URL = PreImportSnapshots.defaultDirectory()) -> InterruptedImportMarker? {
@@ -230,6 +234,115 @@ struct InterruptedImportMarker: Codable, Equatable {
     }
 }
 
+/// What a restore of a backup file must leave in the store, computed BEFORE the live store is touched, by importing the file into a scratch
+/// in-memory store with the real importer. The digest is over the exported content with the volatile parts left out (export time and build
+/// identity, and the `user` record: the importer overwrites it in place and a backup without one leaves the device's own), so a store that
+/// holds exactly this data digests to the same value whichever way it got there.
+enum RestoreFingerprint {
+    struct Expected: Codable, Equatable {
+        var fileSHA256: String
+        var counts: [Int]
+        var digest: String
+    }
+
+    static func sha256(of url: URL) throws -> String {
+        SHA256.hash(data: try Data(contentsOf: url)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func digest(of context: ModelContext) throws -> String {
+        // A directory of its own: the exporter names files by the second, so a scratch export beside the file being restored could overwrite it.
+        let scratchDirectory = FileManager.default.temporaryDirectory.appendingPathComponent("ep_digest_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: scratchDirectory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: scratchDirectory) }
+        let export = try BackupSnapshotExporter.exportFullBackupJSON(modelContext: context, directory: scratchDirectory)
+        guard var root = try JSONSerialization.jsonObject(with: Data(contentsOf: export.url)) as? [String: Any] else {
+            throw ImportSafetyError.snapshotFailed("the export was not a JSON object")
+        }
+        for key in ["exportedAt", "metadata", "user"] { root.removeValue(forKey: key) }
+        let canonical = try JSONSerialization.data(withJSONObject: root, options: [.sortedKeys])
+        return SHA256.hash(data: canonical).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Throws when the file cannot be imported or the import does not reproduce the file's own counts: the live store is never touched then.
+    static func expected(forFile url: URL) throws -> Expected {
+        let file = try BackupContentSummary.of(file: url)
+        let scratch = try ModelContainer(for: AppSchema.makeSchema(),
+                                         configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none))
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: url, modelContainer: scratch, applyingDeviceSideEffects: false)
+        let context = ModelContext(scratch)
+        let imported = try BackupContentSummary.of(store: context)
+        guard imported.verifiedCounts == file.verifiedCounts else {
+            throw ImportSafetyError.snapshotMismatch("the file holds \(file.verifiedCounts) (sessions, history, custom exercises, blocks) but importing it gives \(imported.verifiedCounts)")
+        }
+        return Expected(fileSHA256: try sha256(of: url), counts: file.verifiedCounts, digest: try digest(of: context))
+    }
+}
+
+/// Gets a backup into a LOCAL temporary file before anything is imported: an iCloud file is downloaded first (with a timeout), and every file is
+/// read under file coordination and copied. A failure changes nothing (no store access happens here) and leaves no temp file behind.
+struct BackupFileMaterializer {
+    enum Failure: LocalizedError {
+        case timedOut(String)
+        case failed(String)
+        var errorDescription: String? {
+            switch self {
+            case .timedOut(let name): return "\(name) did not finish downloading from iCloud in time. Check your connection and try again. Nothing was changed."
+            case .failed(let why): return "Couldn't get the backup file (\(why)). Nothing was changed."
+            }
+        }
+    }
+
+    var isUbiquitous: (URL) -> Bool = { FileManager.default.isUbiquitousItem(at: $0) }
+    var startDownload: (URL) throws -> Void = { try FileManager.default.startDownloadingUbiquitousItem(at: $0) }
+    /// A coordinated READ copy: for an iCloud item that is not on the device yet, the coordinated read is what waits for the download.
+    var coordinatedCopy: (URL, URL) throws -> Void = { source, destination in
+        var coordinationError: NSError?
+        var copyError: Error?
+        NSFileCoordinator(filePresenter: nil).coordinate(readingItemAt: source, options: [], error: &coordinationError) { readable in
+            do { try FileManager.default.copyItem(at: readable, to: destination) } catch { copyError = error }
+        }
+        if let e = coordinationError ?? copyError { throw e }
+    }
+    var timeout: TimeInterval = 60
+    var temporaryDirectory: URL = FileManager.default.temporaryDirectory
+
+    /// The local temp copy (the caller owns and removes it). `status` is told what is happening ("Downloading from iCloud…").
+    /// The copy runs off the main thread and is abandoned after `timeout`: a late finish removes its own temp file, so a timed-out attempt leaves nothing.
+    func materialize(_ url: URL, status: @MainActor (String) -> Void = { _ in }) async throws -> URL {
+        let name = url.lastPathComponent
+        if isUbiquitous(url) {
+            await status("Downloading from iCloud…")
+            do { try startDownload(url) } catch { throw Failure.failed(error.localizedDescription) }
+        } else {
+            await status("Preparing the backup…")
+        }
+        let copy = temporaryDirectory.appendingPathComponent("restore_\(UUID().uuidString).json")
+        let copier = coordinatedCopy, limit = timeout
+        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<URL, Error>) in
+            let gate = OneShot()
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    try copier(url, copy)
+                    if gate.claim() { continuation.resume(returning: copy) } else { try? FileManager.default.removeItem(at: copy) }   // abandoned: clean up after itself
+                } catch {
+                    try? FileManager.default.removeItem(at: copy)
+                    if gate.claim() { continuation.resume(throwing: Failure.failed(error.localizedDescription)) }
+                }
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + limit) {
+                if gate.claim() { continuation.resume(throwing: Failure.timedOut(name)) }
+            }
+        }
+    }
+
+    /// Lets exactly one of the copy and the timeout answer.
+    private final class OneShot {
+        private let lock = NSLock()
+        private var taken = false
+        func claim() -> Bool { lock.lock(); defer { lock.unlock() }; if taken { return false }; taken = true; return true }
+    }
+}
+
 /// THE import path. Settings' import and "Restore pre-import state" both go through it, so both snapshot first.
 enum BackupRestoreCoordinator {
     private static func recordSentinel(_ sentinel: DataSentinelStore, _ container: ModelContainer) {
@@ -238,30 +351,71 @@ enum BackupRestoreCoordinator {
 
     typealias Importer = (URL, ModelContainer) throws -> BackupSnapshotImportResult
 
-    /// `importer` is the real importer; tests substitute one that fails after it has changed the store.
+    /// `importer` substitutes the real importer (tests whose importer fails AFTER changing the store; the old recovery path serves those).
+    /// With the real importer the restore is one transaction (see `BackupSnapshotImporter`), so:
+    ///  - the file is imported into a scratch store FIRST (`RestoreFingerprint.expected`): a file that cannot be restored fails here, before a
+    ///    snapshot, a marker or the live store exist;
+    ///  - a failure before the importer's one save leaves the live store exactly as it was, and no recovery re-import is run;
+    ///  - a failure after it leaves the restored data in place and the marker (with what the store should hold) for the launch to finish.
+    /// `beforeCommit` / `afterCommit` are test seams for a forced fault between the wipe-and-inserts and the one save, and right after it.
     @discardableResult
     static func restore(from url: URL, container: ModelContainer, snapshotDirectory: URL = PreImportSnapshots.defaultDirectory(),
                         now: Date = Date(), preserveExistingMarker: Bool = false, sentinel: DataSentinelStore = DataSentinelStore(),
-                        importer: Importer = { try BackupSnapshotImporter.importFullBackupJSON(from: $0, modelContainer: $1) }) throws -> BackupSnapshotImportResult {
+                        defaults: UserDefaults = .standard, importer: Importer? = nil,
+                        beforeCommit: (() throws -> Void)? = nil, afterCommit: (() throws -> Void)? = nil) throws -> BackupSnapshotImportResult {
+        let usesRealImporter = importer == nil
+        var expected: RestoreFingerprint.Expected?
+        if usesRealImporter {
+            do { expected = try RestoreFingerprint.expected(forFile: url) }
+            catch { throw NSError(domain: "BackupRestore", code: 3, userInfo: [NSLocalizedDescriptionKey:
+                "This backup can't be restored: \(error.localizedDescription) Nothing was changed."]) }
+        }
         let context = ModelContext(container)
         let snapshot = try PreImportSnapshots.take(from: context, in: snapshotDirectory, now: now)   // throws: import never starts
         // Marker: present for the whole import, removed only after it (PR rebuild and final save included) succeeded or the
         // old data was put back in-process. A kill in between leaves it for the next launch to find.
         if let snapshot, !preserveExistingMarker {
-            do { try InterruptedImportMarker.write(snapshot: snapshot.url, startedAt: now, in: snapshotDirectory) }
+            do { try InterruptedImportMarker.write(snapshot: snapshot.url, startedAt: now, expected: expected, in: snapshotDirectory) }
             catch { throw ImportSafetyError.snapshotFailed("could not write the import marker: \(error.localizedDescription)") }
         }
+        let progress = ImportProgress()
+        let run: Importer = importer ?? { try BackupSnapshotImporter.importFullBackupJSON(from: $0, modelContainer: $1, progress: progress, beforeCommit: beforeCommit, afterCommit: afterCommit) }
         do {
-            let result = try importer(url, container)
+            let result = try run(url, container)
+            if usesRealImporter { RestoreSideEffects.clearCompletionFlags(in: defaults) }
             InterruptedImportMarker.clear(in: snapshotDirectory)
             recordSentinel(sentinel, container)          // a legitimate import: the new store is the baseline
             return result
         } catch {
+            if usesRealImporter {
+                if !progress.committed {
+                    // The one save never happened (the context rolled back): the store is exactly as it was. Nothing to put back.
+                    if snapshot != nil, !preserveExistingMarker { InterruptedImportMarker.clear(in: snapshotDirectory) }
+                    throw NSError(domain: "BackupRestore", code: 4, userInfo: [NSLocalizedDescriptionKey:
+                        "\(error.localizedDescription) Nothing was changed."])
+                }
+                // Committed: the store holds the restored data (a step AFTER the save threw). Finish the projections once more: if that works the
+                // restore is complete and succeeds; if not, the marker stays and the next launch finishes them (it sees the store matches what the
+                // marker expects).
+                let finishContext = ModelContext(container)
+                do {
+                    try RestoreSideEffects.finish(in: finishContext, defaults: defaults)
+                } catch let finishError {
+                    throw NSError(domain: "BackupRestore", code: 5, userInfo: [NSLocalizedDescriptionKey:
+                        "Your backup was restored, but the last step (\(finishError.localizedDescription)) did not finish. Reopen the app and it will finish by itself."])
+                }
+                InterruptedImportMarker.clear(in: snapshotDirectory)
+                recordSentinel(sentinel, container)
+                let counts = expected?.counts ?? [0, 0, 0, 0]
+                return BackupSnapshotImportResult(mesoBlockCount: counts[3], sessionCount: counts[0], sessionHistoryCount: counts[1],
+                                                  exerciseNoteCount: (try? finishContext.fetchCount(FetchDescriptor<ExerciseNote>())) ?? 0,
+                                                  customExerciseCount: counts[2])
+            }
             // The importer may have changed the store before it failed; put the old data back from the snapshot.
             // The snapshot file is never deleted here, whatever happens.
             guard let snapshot else { throw error }
             do {
-                _ = try importer(snapshot.url, container)
+                _ = try run(snapshot.url, container)
             } catch let recoveryError {
                 throw NSError(domain: "BackupRestore", code: 2, userInfo: [NSLocalizedDescriptionKey:
                     "\(error.localizedDescription) Putting your previous data back also failed (\(recoveryError.localizedDescription)). It is saved: restore it from Settings → Backup & Restore → Restore → Restore pre-import state."])
@@ -465,6 +619,22 @@ final class StartupGate: ObservableObject {
     func begin(container: ModelContainer) {
         self.container = container
         guard let marker = InterruptedImportMarker.read(in: directory) else { proceed(container); return }
+        // A kill after the importer's one commit but before the marker was cleared leaves a marker for an import that DID complete. When the
+        // marker knows what the store should hold and the store holds exactly that, finish silently (the projections, the completion flags,
+        // the sentinel) and carry on: only a store that does not match is a real interrupted restore worth asking about.
+        if let expected = marker.expected, Self.storeMatches(expected, container: container) {
+            do {
+                try RestoreSideEffects.finish(in: ModelContext(container))
+                InterruptedImportMarker.clear(in: directory)
+                if let completed = try? BackupContentSummary.of(store: ModelContext(container)).completedSessions { sentinel.record(completed) }
+                log("✅ Restore finished at launch: the store already held the backup the interrupted restore was importing; no prompt")
+            } catch {
+                // Leave the marker: the next launch tries again. The data itself is the restored data, so the app carries on.
+                log("⚠️ Restore finish at launch failed (\(error.localizedDescription)); the marker stays for the next launch")
+            }
+            proceed(container)
+            return
+        }
         guard let snapshot = marker.resolvedSnapshotURL(in: directory) else {
             // nothing to restore from: tell the user once (the marker is deleted, so this never repeats), do not block the app
             InterruptedImportMarker.clear(in: directory)
@@ -474,6 +644,13 @@ final class StartupGate: ObservableObject {
         }
         let date = PreImportSnapshots.list(in: directory).first { $0.url.lastPathComponent == snapshot.lastPathComponent }?.date ?? marker.startedAt
         interrupted = Interrupted(snapshotURL: snapshot, snapshotDate: date)
+    }
+
+    /// True when the live store holds exactly what a completed import of the marker's backup leaves (counts, then the content digest).
+    static func storeMatches(_ expected: RestoreFingerprint.Expected, container: ModelContainer) -> Bool {
+        let context = ModelContext(container)
+        guard let summary = try? BackupContentSummary.of(store: context), summary.verifiedCounts == expected.counts else { return false }
+        return (try? RestoreFingerprint.digest(of: context)) == expected.digest
     }
 
     /// "Restore": the coordinator restores from the marker's snapshot (snapshotting the half-imported state first).

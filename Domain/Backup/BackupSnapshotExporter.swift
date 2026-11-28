@@ -11,7 +11,7 @@ struct BackupSnapshotExportResult {
 }
 
 enum BackupSnapshotExporter {
-    static func exportFullBackupJSON(modelContext: ModelContext, metadata: BackupMetadataDTO = .current()) throws -> BackupSnapshotExportResult {
+    static func exportFullBackupJSON(modelContext: ModelContext, metadata: BackupMetadataDTO = .current(), directory: URL = FileManager.default.temporaryDirectory) throws -> BackupSnapshotExportResult {
         let appState = try modelContext.fetch(FetchDescriptor<AppState>()).first
 
         let mesoBlocks = try modelContext.fetch(
@@ -275,7 +275,7 @@ enum BackupSnapshotExporter {
         formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
 
         let filename = "ElitePerformance_Backup_v1_\(formatter.string(from: Date())).json"
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent(filename)
+        let url = directory.appendingPathComponent(filename)
 
         try data.write(to: url, options: .atomic)
 

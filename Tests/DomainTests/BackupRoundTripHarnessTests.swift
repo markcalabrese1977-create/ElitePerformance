@@ -2616,6 +2616,55 @@ final class LaunchCheckTests: XCTestCase {
         return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: r.url)) as? [String: Any])
     }
 
+    /// The same-device-restore model: a device that has launched before (data imported, every backfill run, completion flags set) restores a backup
+    /// through the coordinator. The restore clears the flags, and the next launch ends in exactly the state a fresh install reaches (same data, every
+    /// field but `updatedAt`, which a backfill stamps with the clock). TEST_RUNNER_EP_LAUNCH_BACKUPS, like the test below.
+    func test_launch_sameDeviceRestore_endsWhereAFreshInstallDoes() throws {
+        guard let list = ProcessInfo.processInfo.environment["EP_LAUNCH_BACKUPS"], !list.isEmpty else { throw XCTSkip("set TEST_RUNNER_EP_LAUNCH_BACKUPS") }
+        EffortTracking.mode = .detailed
+        var saved: [String: Any] = [:]
+        for (k, v) in UserDefaults.standard.dictionaryRepresentation() where k.hasSuffix(".completed") { saved[k] = v }
+        let snapshots = FileManager.default.temporaryDirectory.appendingPathComponent("ep_sdr_\(UUID().uuidString)", isDirectory: true)
+        defer { for (k, v) in saved { UserDefaults.standard.set(v, forKey: k) }; PlaceholderRefresh.clock = { Date() }; try? FileManager.default.removeItem(at: snapshots) }
+        func flagsSet() -> Bool { UserDefaults.standard.dictionaryRepresentation().keys.contains { $0.hasSuffix(".completed") } }
+        func comparable(_ root: [String: Any]) -> [String: String] {
+            var out: [String: String] = [:]
+            var r = root; for k in ["exportedAt", "metadata", "user"] { r.removeValue(forKey: k) }
+            flat(r, "", &out)
+            return out.filter { !$0.key.hasSuffix("updatedAt") }
+        }
+        for path in list.split(separator: ",").map(String.init) {
+            let url = URL(fileURLWithPath: path), name = url.lastPathComponent
+            if let at = FixtureClock.exportedAt(path) { PlaceholderRefresh.clock = { at } }
+            func container() throws -> ModelContainer { try ModelContainer(for: AppSchema.makeSchema(), configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none)) }
+
+            // A fresh install: the backup is imported, no flag is set, the launch runs every step.
+            for k in saved.keys { UserDefaults.standard.removeObject(forKey: k) }
+            for k in UserDefaults.standard.dictionaryRepresentation().keys where k.hasSuffix(".completed") { UserDefaults.standard.removeObject(forKey: k) }
+            let fresh = try container()
+            _ = try BackupSnapshotImporter.importFullBackupJSON(from: url, modelContainer: fresh)
+            StartupBackfills.run(using: fresh)
+            let freshState = comparable(try export(ModelContext(fresh)))
+
+            // The same device: it launched before (flags set), then restores through the coordinator.
+            for k in UserDefaults.standard.dictionaryRepresentation().keys where k.hasSuffix(".completed") { UserDefaults.standard.removeObject(forKey: k) }
+            let device = try container()
+            _ = try BackupSnapshotImporter.importFullBackupJSON(from: url, modelContainer: device)
+            StartupBackfills.run(using: device)
+            XCTAssertTrue(flagsSet(), "\(name): the earlier launch set the completion flags")
+            try BackupRestoreCoordinator.restore(from: url, container: device, snapshotDirectory: snapshots, sentinel: DataSentinelStore(defaults: UserDefaults(suiteName: "ep.sentinel.sdr.\(UUID().uuidString)")!))
+            XCTAssertFalse(flagsSet(), "\(name): the restore cleared every completion flag")
+            let restoredState = comparable(try export(ModelContext(device)))
+            StartupBackfills.run(using: device)
+            let deviceState = comparable(try export(ModelContext(device)))
+
+            let diffs = Set(freshState.keys).union(deviceState.keys).sorted().filter { freshState[$0] != deviceState[$0] }
+            print("LAUNCH| \(name): same-device restore model: restored store has \(restoredState.count) fields, after the launch \(deviceState.count); differences from a fresh install: \(diffs.count)")
+            for d in diffs.prefix(12) { print("LAUNCH|   \(d): fresh \(freshState[d] ?? "-") vs device \(deviceState[d] ?? "-")") }
+            XCTAssertEqual(diffs, [], "\(name): the same-device restore ends in the state a fresh install reaches")
+        }
+    }
+
     /// Import, export (baseline), run every registered startup backfill with every completion flag cleared (a first launch of this build), export again, and diff.
     /// TEST_RUNNER_EP_LAUNCH_BACKUPS (comma-separated; the gate exports Mark Nov 22, Mark Nov 25 18:57 and Angela Nov 27 19:06). The refresh clock is pinned to each backup's export time.
     func test_launch_importBackfillRefreshExport_diff() throws {

@@ -6355,3 +6355,363 @@ final class PrescriptionNoteProvenanceTests: XCTestCase {
         }
     }
 }
+
+// MARK: - Restore hardening: one transaction, no false prompt, no needless recovery, whole snapshots, iCloud, flags
+
+@MainActor
+final class RestoreHardeningTests: XCTestCase {
+    private var sandbox: DefaultsSandbox!
+    private var dir: URL!
+    private var tmp: [URL] = []
+    private struct Boom: Error, LocalizedError { var errorDescription: String? { "forced fault" } }
+
+    override func setUp() {
+        super.setUp()
+        sandbox = DefaultsSandbox()
+        DataSentinelStore.overrideDefaults = UserDefaults(suiteName: "ep.sentinel.suite.\(UUID().uuidString)")
+        dir = FileManager.default.temporaryDirectory.appendingPathComponent("ep_rh_\(UUID().uuidString)", isDirectory: true)
+    }
+    override func tearDown() {
+        DataSentinelStore.overrideDefaults = nil
+        try? FileManager.default.removeItem(at: dir)
+        for u in tmp { try? FileManager.default.removeItem(at: u) }
+        sandbox.restore()
+        super.tearDown()
+    }
+
+    // MARK: fixtures
+
+    private func populated() throws -> (ModelContainer, ModelContext) {
+        let c = try BackupTestSupport.makeContainer(); let ctx = ModelContext(c)
+        try PopulatedStoreBuilder.build(in: ctx)
+        return (c, ctx)
+    }
+    private func unique(_ exported: URL) throws -> URL {
+        let u = FileManager.default.temporaryDirectory.appendingPathComponent("incoming_\(UUID().uuidString).json")
+        try FileManager.default.moveItem(at: exported, to: u); tmp.append(u); return u
+    }
+    /// Backup A: the populated store. Backup B: the same store with sessions removed and another added (shared ids, different content).
+    private func twoBackups() throws -> (a: URL, b: URL) {
+        let (_, ctxA) = try populated()
+        let a = try unique(try BackupTestSupport.exportFile(ctxA))
+        let (_, ctxB) = try populated()
+        for s in try ctxB.fetch(FetchDescriptor<Session>()).prefix(2) { ctxB.delete(s) }
+        ctxB.insert(Session(date: Date(timeIntervalSince1970: 1_800_000_000), status: .completed, weekIndex: 1, dayLabel: "Extra", items: []))
+        try ctxB.save()
+        let b = try unique(try BackupTestSupport.exportFile(ctxB))
+        return (a, b)
+    }
+    private func store(holding backup: URL) throws -> (ModelContainer, ModelContext) {
+        let c = try BackupTestSupport.makeContainer()
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: backup, modelContainer: c)
+        return (c, ModelContext(c))
+    }
+    private func digest(_ c: ModelContainer) throws -> String { try RestoreFingerprint.digest(of: ModelContext(c)) }
+
+    // MARK: R1: one transaction
+
+    func test_R1_aForcedFaultAfterTheWipeAndInserts_leavesTheStoreExactlyAsItWas_onDisk() throws {
+        let (a, b) = try twoBackups()
+        let storeURL = FileManager.default.temporaryDirectory.appendingPathComponent("ep_r1_\(UUID().uuidString).store")
+        defer { for suffix in ["", "-wal", "-shm"] { try? FileManager.default.removeItem(atPath: storeURL.path + suffix) } }
+        let schema = AppSchema.makeSchema()
+        func open() throws -> ModelContainer { try ModelContainer(for: schema, configurations: ModelConfiguration(schema: schema, url: storeURL, cloudKitDatabase: .none)) }
+        var before = ""
+        do {
+            let c = try open()
+            _ = try BackupSnapshotImporter.importFullBackupJSON(from: a, modelContainer: c)
+            before = try digest(c)
+            let counts = try BackupContentSummary.of(store: ModelContext(c)).verifiedCounts
+            XCTAssertThrowsError(try BackupSnapshotImporter.importFullBackupJSON(from: b, modelContainer: c, beforeCommit: { throw Boom() })) { XCTAssertTrue("\($0)".contains("Boom")) }
+            XCTAssertEqual(try digest(c), before, "same container: nothing was committed by the failed import")
+            XCTAssertEqual(try BackupContentSummary.of(store: ModelContext(c)).verifiedCounts, counts)
+        }
+        // A fresh container on the same FILE: the failed import left nothing on disk either.
+        let reopened = try open()
+        XCTAssertEqual(try digest(reopened), before, "reopened from disk: exactly the old store")
+        // And the very next import of B works, to exactly what B alone produces.
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: b, modelContainer: reopened)
+        XCTAssertEqual(try digest(reopened), try RestoreFingerprint.expected(forFile: b).digest)
+    }
+
+    func test_R1_deletingAndInsertingTheSameIDsInOneSave_hasNoConflict() throws {
+        let (a, b) = try twoBackups()
+        let (c, _) = try store(holding: a)
+        let before = try digest(c)
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: a, modelContainer: c)       // every id deleted and inserted again
+        XCTAssertEqual(try digest(c), before, "the same backup over itself: identical")
+        XCTAssertEqual(try BackupContentSummary.of(store: ModelContext(c)).verifiedCounts, try BackupContentSummary.of(file: a).verifiedCounts)
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: b, modelContainer: c)       // overlapping ids, different content
+        XCTAssertEqual(try digest(c), try RestoreFingerprint.expected(forFile: b).digest)
+        XCTAssertEqual(try BackupContentSummary.of(store: ModelContext(c)).verifiedCounts, try BackupContentSummary.of(file: b).verifiedCounts)
+    }
+
+    func test_R1_theFingerprintOfAFile_equalsTheDigestOfAStoreThatImportedIt() throws {
+        let (a, b) = try twoBackups()
+        for file in [a, b] {
+            let (c, _) = try store(holding: file)
+            let e = try RestoreFingerprint.expected(forFile: file)
+            XCTAssertEqual(try digest(c), e.digest, "a scratch import and a live import of one file digest the same")
+            XCTAssertEqual(e.counts, try BackupContentSummary.of(file: file).verifiedCounts)
+            XCTAssertEqual(e.fileSHA256, try RestoreFingerprint.sha256(of: file))
+        }
+        // Even over a store that held other data and a device User record.
+        let (live, _) = try populated()
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: b, modelContainer: live)
+        XCTAssertEqual(try digest(live), try RestoreFingerprint.expected(forFile: b).digest)
+    }
+
+    // MARK: fault injection through the coordinator: exactly old or exactly new
+
+    func test_everyStep_failsToExactlyOld_orSucceedsToExactlyNew() throws {
+        let (a, b) = try twoBackups()
+        let newDigest = try RestoreFingerprint.expected(forFile: b).digest
+        func fresh() throws -> (ModelContainer, String) { let (c, _) = try store(holding: a); return (c, try digest(c)) }
+        func restore(_ c: ModelContainer, from file: URL, snapshots: URL? = nil, beforeCommit: (() throws -> Void)? = nil, afterCommit: (() throws -> Void)? = nil) throws {
+            try BackupRestoreCoordinator.restore(from: file, container: c, snapshotDirectory: snapshots ?? dir, sentinel: DataSentinelStore(), beforeCommit: beforeCommit, afterCommit: afterCommit)
+        }
+
+        // 1. The file cannot be read: before a snapshot, a marker or the store.
+        let junk = FileManager.default.temporaryDirectory.appendingPathComponent("junk_\(UUID().uuidString).json"); tmp.append(junk)
+        try Data("{ not a backup".utf8).write(to: junk)
+        var (c, old) = try fresh()
+        XCTAssertThrowsError(try restore(c, from: junk)) { XCTAssertTrue($0.localizedDescription.contains("Nothing was changed"), $0.localizedDescription) }
+        XCTAssertEqual(try digest(c), old); XCTAssertFalse(InterruptedImportMarker.exists(in: dir)); XCTAssertTrue(PreImportSnapshots.list(in: dir).isEmpty, "no snapshot for a file that cannot restore")
+
+        // 2. The snapshot cannot be written (the directory is a file).
+        let blocker = FileManager.default.temporaryDirectory.appendingPathComponent("blocker_\(UUID().uuidString)"); tmp.append(blocker)
+        try Data("x".utf8).write(to: blocker)
+        (c, old) = try fresh()
+        XCTAssertThrowsError(try restore(c, from: b, snapshots: blocker))
+        XCTAssertEqual(try digest(c), old, "a snapshot that cannot be taken stops the restore before the store")
+
+        // 3. The marker cannot be written (its path is a directory).
+        (c, old) = try fresh()
+        try FileManager.default.createDirectory(at: dir.appendingPathComponent(InterruptedImportMarker.fileName), withIntermediateDirectories: true)
+        XCTAssertThrowsError(try restore(c, from: b))
+        XCTAssertEqual(try digest(c), old)
+        try FileManager.default.removeItem(at: dir.appendingPathComponent(InterruptedImportMarker.fileName))
+
+        // 4. A fault after the wipe and inserts, before the one save: exactly old, marker cleared, and NO recovery re-import (the seam runs once).
+        (c, old) = try fresh()
+        var seamRuns = 0
+        XCTAssertThrowsError(try restore(c, from: b, beforeCommit: { seamRuns += 1; throw Boom() })) { XCTAssertTrue($0.localizedDescription.contains("Nothing was changed"), $0.localizedDescription) }
+        XCTAssertEqual(try digest(c), old, "exactly the old store")
+        XCTAssertEqual(seamRuns, 1, "the importer ran once: no recovery re-import after a failure before any mutation")
+        XCTAssertFalse(InterruptedImportMarker.exists(in: dir), "nothing to recover, so no marker is left")
+
+        // 5. A fault right after the save: the store is exactly new, the restore finishes and succeeds.
+        (c, _) = try fresh()
+        try restore(c, from: b, afterCommit: { throw Boom() })
+        XCTAssertEqual(try digest(c), newDigest, "exactly the new store")
+        XCTAssertFalse(InterruptedImportMarker.exists(in: dir))
+
+        // 6. No fault: exactly new.
+        (c, _) = try fresh()
+        try restore(c, from: b)
+        XCTAssertEqual(try digest(c), newDigest)
+        XCTAssertFalse(InterruptedImportMarker.exists(in: dir))
+    }
+
+    func test_aDecodeFailure_leavesTheStoreUntouched_withNoRecoveryRun() throws {
+        let (a, _) = try twoBackups()
+        let (c, _) = try store(holding: a)
+        let old = try digest(c)
+        let truncated = FileManager.default.temporaryDirectory.appendingPathComponent("trunc_\(UUID().uuidString).json"); tmp.append(truncated)
+        let whole = try Data(contentsOf: a)
+        try whole.prefix(whole.count / 2).write(to: truncated)
+        XCTAssertThrowsError(try BackupRestoreCoordinator.restore(from: truncated, container: c, snapshotDirectory: dir, sentinel: DataSentinelStore()))
+        XCTAssertEqual(try digest(c), old)
+        XCTAssertTrue(PreImportSnapshots.list(in: dir).isEmpty, "no snapshot, no marker, no recovery import for a file that cannot be decoded")
+        XCTAssertFalse(InterruptedImportMarker.exists(in: dir))
+        // The importer itself, called directly on the same file: still untouched (decode happens before the wipe).
+        XCTAssertThrowsError(try BackupSnapshotImporter.importFullBackupJSON(from: truncated, modelContainer: c))
+        XCTAssertEqual(try digest(c), old)
+    }
+
+    // MARK: R2 + R5: the launch after a kill past the commit
+
+    private func killedAfterCommit(old: URL, new: URL) throws -> ModelContainer {
+        let (c, ctx) = try store(holding: old)
+        let snap = try XCTUnwrap(PreImportSnapshots.take(from: ctx, in: dir, now: Date(timeIntervalSince1970: 1_800_000_000)))
+        try InterruptedImportMarker.write(snapshot: snap.url, startedAt: snap.date, expected: try RestoreFingerprint.expected(forFile: new), in: dir)
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: new, modelContainer: c)       // committed; the process dies before the marker is cleared
+        return c
+    }
+    private func gate(_ backfills: @escaping @MainActor (ModelContainer) -> Void) -> StartupGate {
+        StartupGate(directory: dir, sentinel: DataSentinelStore(defaults: UserDefaults(suiteName: "ep.sentinel.test.\(UUID().uuidString)")!), backupFirst: nil, legacyFinder: nil, runBackfills: backfills)
+    }
+
+    func test_W3_aMarkerWhoseImportAlreadyCommitted_finishesSilently_noPrompt() throws {
+        let (a, b) = try twoBackups()
+        let c = try killedAfterCommit(old: a, new: b)
+        XCTAssertTrue(InterruptedImportMarker.exists(in: dir))
+        // Stale device state the kill left behind: a completion flag, and a custom-exercise mirror that is not the restored one.
+        UserDefaults.standard.set(true, forKey: "someMigration.v1.completed")
+        ExerciseCatalog.rebuildCustomMirror(from: ModelContext(try BackupTestSupport.makeContainer()))
+        var ran = 0
+        let g = gate { _ in ran += 1 }
+        g.begin(container: c)
+        XCTAssertNil(g.interrupted, "the store already holds the backup: no prompt")
+        XCTAssertFalse(g.showsMissingSnapshotNotice)
+        XCTAssertFalse(InterruptedImportMarker.exists(in: dir), "finished: the marker is cleared")
+        XCTAssertEqual(ran, 1, "and the launch carries on to its backfills")
+        XCTAssertFalse(UserDefaults.standard.dictionaryRepresentation().keys.contains { $0.hasSuffix(".completed") }, "R7 at launch: the completion flags were cleared")
+        let customs = try ModelContext(c).fetch(FetchDescriptor<CustomExercise>())
+        XCTAssertFalse(customs.isEmpty)
+        for custom in customs { XCTAssertTrue(ExerciseCatalog.all.contains { $0.id == custom.id }, "R5: the custom-exercise mirror was rebuilt at launch") }
+        XCTAssertEqual(try digest(c), try RestoreFingerprint.expected(forFile: b).digest, "the store was not touched")
+    }
+
+    func test_W3_aRealMismatch_stillPrompts() throws {
+        let (a, b) = try twoBackups()
+        // Killed BEFORE the commit: the marker expects B, the store still holds A.
+        let (c, ctx) = try store(holding: a)
+        let snap = try XCTUnwrap(PreImportSnapshots.take(from: ctx, in: dir, now: Date(timeIntervalSince1970: 1_800_000_000)))
+        try InterruptedImportMarker.write(snapshot: snap.url, startedAt: snap.date, expected: try RestoreFingerprint.expected(forFile: b), in: dir)
+        var ran = 0
+        let g = gate { _ in ran += 1 }
+        g.begin(container: c)
+        XCTAssertNotNil(g.interrupted, "the store is not what the interrupted restore was producing: ask")
+        XCTAssertEqual(ran, 0)
+        XCTAssertTrue(InterruptedImportMarker.exists(in: dir))
+    }
+
+    func test_aMarkerFromAnOlderBuild_withoutExpectedValues_stillPrompts() throws {
+        let (a, b) = try twoBackups()
+        let c = try killedAfterCommit(old: a, new: b)
+        let snap = try XCTUnwrap(PreImportSnapshots.list(in: dir).first)
+        try InterruptedImportMarker.write(snapshot: snap.url, startedAt: snap.date, in: dir)            // no `expected`
+        let g = gate { _ in }
+        g.begin(container: c)
+        XCTAssertNotNil(g.interrupted)
+    }
+
+    func test_R5_theSideEffectsAreIdempotent() throws {
+        let (_, b) = try twoBackups()
+        let (c, _) = try store(holding: b)
+        func state() -> [String: String] {
+            var out: [String: String] = [:]
+            for (k, v) in UserDefaults.standard.dictionaryRepresentation() where !k.hasSuffix(".completed") && (k.hasPrefix("mechanicalLoad.") || k.lowercased().contains("custom") || k.lowercased().contains("appstate")) {
+                // Data values are JSON whose key order varies from run to run: compare their canonical form.
+                if let d = v as? Data, let obj = try? JSONSerialization.jsonObject(with: d), let canon = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]) { out[k] = String(decoding: canon, as: UTF8.self) }
+                else { out[k] = "\(v)" }
+            }
+            return out
+        }
+        try RestoreSideEffects.applyProjections(in: ModelContext(c))
+        let once = state(); let catalogOnce = ExerciseCatalog.all.map(\.id)
+        try RestoreSideEffects.applyProjections(in: ModelContext(c))
+        try RestoreSideEffects.finish(in: ModelContext(c))
+        XCTAssertEqual(state(), once, "running them again changes nothing"); XCTAssertEqual(ExerciseCatalog.all.map(\.id), catalogOnce)
+    }
+
+    // MARK: R4: whole snapshots only
+
+    func test_R4_aPartialOrTruncatedSnapshot_isNeverOfferedAsTheUndo() throws {
+        let (_, ctx) = try populated()
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        let good = try XCTUnwrap(PreImportSnapshots.take(from: ctx, in: dir, now: t0))
+        let fm = FileManager.default
+        // A newer snapshot cut off mid-copy by a kill (an older build's non-atomic copy), and a newer one still being written.
+        let whole = try Data(contentsOf: good.url)
+        let later = t0.addingTimeInterval(3_600)
+        let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let stamp = f.string(from: later).replacingOccurrences(of: ":", with: "-")
+        let truncated = dir.appendingPathComponent("pre-import-\(stamp).json")
+        try whole.prefix(whole.count / 3).write(to: truncated)
+        let partial = dir.appendingPathComponent("pre-import-\(stamp).json\(PreImportSnapshots.partialSuffix)")
+        try whole.write(to: partial)
+        XCTAssertFalse(PreImportSnapshots.list(in: dir).contains { $0.url == partial }, "a .partial file is never a snapshot")
+        XCTAssertTrue(PreImportSnapshots.list(in: dir).contains { $0.url == truncated }, "the truncated file is listed by name (an older build wrote it)")
+        let undo = try XCTUnwrap(PreImportSnapshots.undoCandidate(in: dir, now: later.addingTimeInterval(60)))
+        XCTAssertEqual(undo.url, good.url, "but the undo offered is the newest WHOLE one")
+        XCTAssertTrue(PreImportSnapshots.looksComplete(good.url)); XCTAssertFalse(PreImportSnapshots.looksComplete(truncated))
+        // A new snapshot sweeps a stale partial away and is written whole.
+        let again = try XCTUnwrap(PreImportSnapshots.take(from: ctx, in: dir, now: t0.addingTimeInterval(7_200)))
+        XCTAssertTrue(PreImportSnapshots.looksComplete(again.url))
+        XCTAssertFalse(fm.fileExists(atPath: partial.path), "stale partial removed")
+        XCTAssertFalse((try fm.contentsOfDirectory(atPath: dir.path)).contains { $0.hasSuffix(PreImportSnapshots.partialSuffix) })
+    }
+
+    // MARK: R6: iCloud
+
+    final class Box<T> { var value: T; init(_ v: T) { value = v } }
+
+    /// `evicted`: an iCloud item (the copy is what waits, here `delay` seconds, as the coordinated read does for a real download).
+    private func materializer(evicted: Bool, delay: TimeInterval = 0, timeout: TimeInterval = 5, copyFails: Bool = false, downloads: Box<Int> = Box(0)) -> BackupFileMaterializer {
+        var m = BackupFileMaterializer()
+        m.temporaryDirectory = dir
+        m.isUbiquitous = { _ in evicted }
+        m.startDownload = { _ in downloads.value += 1 }
+        m.timeout = timeout
+        if copyFails { m.coordinatedCopy = { _, _ in throw Boom() } }
+        else {
+            let real = m.coordinatedCopy
+            m.coordinatedCopy = { src, dst in if delay > 0 { Thread.sleep(forTimeInterval: delay) }; try real(src, dst) }
+        }
+        return m
+    }
+    private func restoreTemps() throws -> [String] { try FileManager.default.contentsOfDirectory(atPath: dir.path).filter { $0.hasPrefix("restore_") } }
+
+    func test_R6_aLocalFile_isCopiedToATemp_andTheOriginalIsLeftAlone() async throws {
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let (a, _) = try twoBackups()
+        let downloads = Box(0)
+        let copy = try await materializer(evicted: false, downloads: downloads).materialize(a)
+        XCTAssertNotEqual(copy, a); XCTAssertEqual(try Data(contentsOf: copy), try Data(contentsOf: a)); XCTAssertTrue(FileManager.default.fileExists(atPath: a.path))
+        XCTAssertEqual(downloads.value, 0, "a local file is not asked to download")
+        try? FileManager.default.removeItem(at: copy)
+    }
+
+    func test_R6_anEvictedFile_isDownloadedThenCopied_withProgressText() async throws {
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let (a, _) = try twoBackups()
+        let downloads = Box(0), said = Box<[String]>([])
+        let copy = try await materializer(evicted: true, delay: 0.3, downloads: downloads).materialize(a, status: { said.value.append($0) })
+        XCTAssertEqual(downloads.value, 1, "the download was requested")
+        XCTAssertEqual(said.value.first, "Downloading from iCloud…")
+        XCTAssertEqual(try Data(contentsOf: copy), try Data(contentsOf: a))
+        try? FileManager.default.removeItem(at: copy)
+    }
+
+    func test_R6_aDownloadThatNeverFinishes_timesOut_andChangesNothing() async throws {
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let (a, _) = try twoBackups()
+        let (c, _) = try store(holding: a)
+        let before = try digest(c)
+        do { _ = try await materializer(evicted: true, delay: 1.0, timeout: 0.2).materialize(a); XCTFail("should time out") }
+        catch let e as BackupFileMaterializer.Failure {
+            guard case .timedOut = e else { return XCTFail("\(e)") }
+            XCTAssertTrue(e.localizedDescription.contains("Nothing was changed"))
+        }
+        try await Task.sleep(for: .seconds(1.6))                       // the abandoned copy finishes late and removes its own file
+        XCTAssertEqual(try restoreTemps(), [], "no temp file left by a timed-out download")
+        XCTAssertEqual(try digest(c), before, "and the store was never touched")
+    }
+
+    func test_R6_aFailedCopyOrDownloadRequest_leavesNothing() async throws {
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let (a, _) = try twoBackups()
+        do { _ = try await materializer(evicted: false, copyFails: true).materialize(a); XCTFail() } catch { XCTAssertTrue(error.localizedDescription.contains("Nothing was changed"), error.localizedDescription) }
+        XCTAssertEqual(try restoreTemps(), [])
+        var m = materializer(evicted: true)
+        m.startDownload = { _ in throw Boom() }
+        do { _ = try await m.materialize(a); XCTFail() } catch { XCTAssertTrue(error.localizedDescription.contains("Nothing was changed"), error.localizedDescription) }
+        XCTAssertEqual(try restoreTemps(), [])
+    }
+
+    // MARK: R7: completion flags
+
+    func test_R7_aRestoreClearsEveryCompletionFlag_aFailedOneDoesNot() throws {
+        let (a, b) = try twoBackups()
+        let flags = ["plannedDateBackfill.v1.completed", "bodyweightPhantomLoadMigration.v1.completed", "customExerciseDedupMigration.v1.completed"]
+        for f in flags { UserDefaults.standard.set(true, forKey: f) }
+        let (c, _) = try store(holding: a)
+        XCTAssertThrowsError(try BackupRestoreCoordinator.restore(from: b, container: c, snapshotDirectory: dir, sentinel: DataSentinelStore(), beforeCommit: { throw Boom() }))
+        for f in flags { XCTAssertTrue(UserDefaults.standard.bool(forKey: f), "a failed restore changed nothing: \(f)") }
+        try BackupRestoreCoordinator.restore(from: b, container: c, snapshotDirectory: dir, sentinel: DataSentinelStore())
+        for f in flags { XCTAssertFalse(UserDefaults.standard.bool(forKey: f), "cleared: \(f)") }
+        XCTAssertFalse(UserDefaults.standard.dictionaryRepresentation().keys.contains { $0.hasSuffix(".completed") })
+    }
+}
