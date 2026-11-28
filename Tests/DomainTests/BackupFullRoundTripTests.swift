@@ -6606,6 +6606,79 @@ final class RestoreHardeningTests: XCTestCase {
         XCTAssertEqual(state(), once, "running them again changes nothing"); XCTAssertEqual(ExerciseCatalog.all.map(\.id), catalogOnce)
     }
 
+    // MARK: the input file and its neighbours survive a restore
+
+    /// Blocks until the clock has just ticked over to a new second, so a file the exporter names by the second and the exports a restore makes
+    /// next (same naming) fall in the SAME second: the collision this test exists to catch.
+    private func waitForFreshSecond() {
+        while Date().timeIntervalSince1970.truncatingRemainder(dividingBy: 1) > 0.08 { usleep(5_000) }
+    }
+    private func fileHashes(in directory: URL) throws -> [String: String] {
+        var out: [String: String] = [:]
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? [] {
+            let u = directory.appendingPathComponent(name)
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: u.path, isDirectory: &isDir), !isDir.boolValue else { continue }
+            out[name] = try RestoreFingerprint.sha256(of: u)
+        }
+        return out
+    }
+
+    func test_theInputFile_andEveryOtherFile_surviveASuccessfulRestore_aFailedOne_andADecodeFailure() throws {
+        let fm = FileManager.default
+        let backups = dir.appendingPathComponent("backups", isDirectory: true), snapshots = dir.appendingPathComponent("pre-import", isDirectory: true)
+        try fm.createDirectory(at: backups, withIntermediateDirectories: true); try fm.createDirectory(at: snapshots, withIntermediateDirectories: true)
+        let (a, b) = try twoBackups()
+        // Neighbours: other backups (an automatic-backup-style name, and a per-second export name), an unrelated file, and two earlier snapshots.
+        try fm.copyItem(at: a, to: backups.appendingPathComponent("ElitePerformance_AutoBackup_2026-11-01_10-00-00.json"))
+        try fm.copyItem(at: b, to: backups.appendingPathComponent("ElitePerformance_Backup_v1_2026-11-02_10-00-00.json"))
+        try Data("not a backup".utf8).write(to: backups.appendingPathComponent("notes.txt"))
+        let (_, seed) = try populated()
+        try PreImportSnapshots.take(from: seed, in: snapshots, now: Date(timeIntervalSince1970: 1_700_000_000))
+        try PreImportSnapshots.take(from: seed, in: snapshots, now: Date(timeIntervalSince1970: 1_700_100_000))
+        let oldSnapshots = Set(try fileHashes(in: snapshots).keys)
+
+        enum Scenario: String, CaseIterable { case success, failedBeforeSave, decodeFailure }
+        for scenario in Scenario.allCases {
+            let (live, _) = try store(holding: a)
+            let liveBefore = try digest(live)
+            // The input sits where a per-second export name would collide: the temp directory, named by the second, created right after a tick.
+            waitForFreshSecond()
+            let (_, ctxB) = try populated()
+            for s in try ctxB.fetch(FetchDescriptor<Session>()).prefix(2) { ctxB.delete(s) }
+            try ctxB.save()
+            let input = try BackupTestSupport.exportFile(ctxB); tmp.append(input)
+            if scenario == .decodeFailure { try Data(try Data(contentsOf: input).prefix(200)).write(to: input) }     // cut off: cannot decode
+            let inputHash = try RestoreFingerprint.sha256(of: input)
+            let backupsBefore = try fileHashes(in: backups), snapshotsBefore = try fileHashes(in: snapshots)
+
+            do {
+                try BackupRestoreCoordinator.restore(from: input, container: live, snapshotDirectory: snapshots, sentinel: DataSentinelStore(),
+                                                     beforeCommit: scenario == .failedBeforeSave ? { throw Boom() } : nil)
+                XCTAssertEqual(scenario, .success, "\(scenario) should have thrown")
+            } catch {
+                XCTAssertNotEqual(scenario, .success, "\(scenario) threw: \(error.localizedDescription)")
+            }
+
+            XCTAssertTrue(fm.fileExists(atPath: input.path), "\(scenario): the input file still exists")
+            XCTAssertEqual(try RestoreFingerprint.sha256(of: input), inputHash, "\(scenario): and is byte-identical")
+            XCTAssertEqual(try fileHashes(in: backups), backupsBefore, "\(scenario): the backups directory is untouched")
+            let snapshotsAfter = try fileHashes(in: snapshots)
+            for (name, hash) in snapshotsBefore { XCTAssertEqual(snapshotsAfter[name], hash, "\(scenario): earlier snapshot \(name) deleted or modified") }
+            let added = Set(snapshotsAfter.keys).subtracting(snapshotsBefore.keys)
+            switch scenario {
+            case .success, .failedBeforeSave:
+                XCTAssertEqual(added.count, 1, "\(scenario): exactly the new snapshot was added: \(added)")
+                XCTAssertTrue(added.allSatisfy { $0.hasPrefix("pre-import-") && $0.hasSuffix(".json") }, "\(added)")
+            case .decodeFailure:
+                XCTAssertTrue(added.isEmpty, "decode failure: no snapshot, no marker, nothing added: \(added)")
+            }
+            XCTAssertFalse(snapshotsAfter.keys.contains(InterruptedImportMarker.fileName), "\(scenario): no marker left")
+            XCTAssertTrue(oldSnapshots.isSubset(of: Set(snapshotsAfter.keys)))
+            if scenario == .success { XCTAssertNotEqual(try digest(live), liveBefore) } else { XCTAssertEqual(try digest(live), liveBefore, "\(scenario): the store is exactly as it was") }
+        }
+    }
+
     // MARK: R4: whole snapshots only
 
     func test_R4_aPartialOrTruncatedSnapshot_isNeverOfferedAsTheUndo() throws {

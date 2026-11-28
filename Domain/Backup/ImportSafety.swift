@@ -111,10 +111,14 @@ enum PreImportSnapshots {
         do {
             try fm.createDirectory(at: directory, withIntermediateDirectories: true)
             removeStalePartials(in: directory)
-            let export = try BackupSnapshotExporter.exportFullBackupJSON(modelContext: context)
+            // The export goes to a directory of its own and that whole directory is removed afterwards: the exporter names files by the second in
+            // the temp directory, where the backup being restored may sit under the very same name; the old shared path overwrote and then deleted it.
+            let scratch = fm.temporaryDirectory.appendingPathComponent("ep_snapshot_\(UUID().uuidString)", isDirectory: true)
+            try fm.createDirectory(at: scratch, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: scratch) }
+            let export = try BackupSnapshotExporter.exportFullBackupJSON(modelContext: context, directory: scratch)
             if fm.fileExists(atPath: partial.path) { try fm.removeItem(at: partial) }
             try fm.copyItem(at: export.url, to: partial)
-            try? fm.removeItem(at: export.url)
         } catch {
             try? fm.removeItem(at: partial)
             throw ImportSafetyError.snapshotFailed(error.localizedDescription)
