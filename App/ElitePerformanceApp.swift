@@ -153,6 +153,7 @@ enum StartupBackfills {
         (String(describing: LoadEverWrittenBackfill.self), { LoadEverWrittenBackfill.runIfNeeded(in: $0) }),
         (String(describing: PlannedSetRepairBackfill.self), { PlannedSetRepairBackfill.runIfNeeded(in: $0) }),
         (String(describing: PlaceholderRefreshBackfill.self), { PlaceholderRefreshBackfill.runIfNeeded(in: $0) }),
+        (String(describing: PrescriptionNoteProvenanceBackfill.self), { PrescriptionNoteProvenanceBackfill.runIfNeeded(in: $0) }),
     ]
 
     /// Runs every registered backfill and logs exactly one line for each: "<TypeName>: <result>".

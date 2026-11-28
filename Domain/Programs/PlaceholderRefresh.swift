@@ -616,3 +616,68 @@ enum LoadEverWrittenBackfill {
         catch { context.rollback(); BackfillLog.note("⚠️ load-ever-written carry-over save failed: \(error)") }
     }
 }
+
+
+// MARK: - App-written provenance in prescription notes
+
+/// The retired missed-source seeding (removed in 1.2.3 build 7) appended "Seeded from Nov 8." or "Seeded from Nov 11 — Oct 29 was missed." to the
+/// prescription note of the planned sessions it filled. Nothing writes that text any more, but it is still stored: it reads as part of the lifter's own note
+/// and is copied with it. This takes exactly that sentence out and keeps everything else; a note that was only that sentence becomes nil.
+/// (The "No recent history — set a load." line is not touched here: it is a live prompt with its own add and clear rules, `PlaceholderRefresh`.)
+enum PrescriptionNoteProvenance {
+    static let pattern = #"\s*Seeded from [^.\n]+\."#
+
+    /// The note without the app-written sentence(s), trimmed; nil when nothing else is left. `note` unchanged when it has none.
+    static func stripped(_ note: String) -> String? {
+        guard let re = try? NSRegularExpression(pattern: pattern) else { return note }
+        let out = re.stringByReplacingMatches(in: note, range: NSRange(note.startIndex..., in: note), withTemplate: "")
+        let trimmed = out.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    static func hasProvenance(_ note: String?) -> Bool {
+        guard let note, let re = try? NSRegularExpression(pattern: pattern) else { return false }
+        return re.firstMatch(in: note, range: NSRange(note.startIndex..., in: note)) != nil
+    }
+
+    struct Change {
+        let session: Session
+        let item: SessionItem
+        let before: String
+        let after: String?
+    }
+
+    /// Every PLANNED session's note that carries the sentence. A completed or started session is history and is never listed.
+    static func plan(in context: ModelContext) -> [Change] {
+        guard let sessions = try? context.fetch(FetchDescriptor<Session>()) else { return [] }
+        var out: [Change] = []
+        for s in sessions where s.status == .planned {
+            for i in s.items where hasProvenance(i.prescriptionNotes) {
+                let before = i.prescriptionNotes ?? ""
+                out.append(Change(session: s, item: i, before: before, after: stripped(before)))
+            }
+        }
+        return out.sorted { ($0.session.date, $0.item.order) < ($1.session.date, $1.item.order) }
+    }
+
+    @discardableResult
+    static func run(in context: ModelContext) -> Int {
+        let changes = plan(in: context)
+        for c in changes {
+            let fingerprint = c.item.writeFingerprint()
+            c.item.prescriptionNotes = c.after
+            c.item.stampIfChanged(since: fingerprint)
+        }
+        return changes.count
+    }
+}
+
+/// Startup: strips the app-written "Seeded from …" sentence from planned sessions' prescription notes. Idempotent (a second run finds nothing).
+enum PrescriptionNoteProvenanceBackfill {
+    static func runIfNeeded(in context: ModelContext) {
+        let n = PrescriptionNoteProvenance.run(in: context)
+        guard n > 0 else { BackfillLog.note("ℹ️ prescription-note provenance cleanup not needed."); return }
+        do { try context.save(); BackfillLog.note("✅ prescription-note provenance cleanup completed. Cleaned \(n) planned notes.") }
+        catch { context.rollback(); BackfillLog.note("⚠️ prescription-note provenance cleanup save failed: \(error)") }
+    }
+}

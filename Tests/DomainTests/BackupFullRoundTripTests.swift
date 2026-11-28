@@ -6257,3 +6257,101 @@ final class HistoryRowTextTests: XCTestCase {
         XCTAssertNil(all.range(of: #"\b\d{1,2}/\d{1,2}"#, options: .regularExpression), all)
     }
 }
+
+// MARK: - App-written provenance in prescription notes
+
+@MainActor
+final class PrescriptionNoteProvenanceTests: XCTestCase {
+    private var retained: [ModelContainer] = []
+
+    private func store() throws -> ModelContext {
+        let c = try ModelContainer(for: AppSchema.makeSchema(), configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none))
+        retained.append(c)
+        let ctx = ModelContext(c)
+        ctx.insert(User(units: .lb, progressionEnabled: true))
+        return ctx
+    }
+
+    private func session(_ ctx: ModelContext, _ day: Int, _ status: SessionStatus, note: String?) -> SessionItem {
+        let item = SessionItem(order: 1, exerciseId: "bench_press", targetReps: 8, targetSets: 3, targetRIR: 2, suggestedLoad: 100, prescriptionNotes: note)
+        let s = Session(date: Date(timeIntervalSince1970: 1_900_000_000 + Double(day) * 86_400), status: status, weekIndex: day, dayLabel: "Push", items: [item])
+        ctx.insert(s)
+        return item
+    }
+
+    func test_onlyTheAppWrittenSentenceIsRemoved_userTextIsKept() {
+        XCTAssertEqual(PrescriptionNoteProvenance.stripped("Standing calf: full stretch. Ease in. Seeded from Oct 28 — Nov 10 was missed."), "Standing calf: full stretch. Ease in.")
+        XCTAssertEqual(PrescriptionNoteProvenance.stripped("Pain-free warm-up gate: lateral hip > 2/10 -> skip, no substitute. Seeded from Nov 7."), "Pain-free warm-up gate: lateral hip > 2/10 -> skip, no substitute.")
+        XCTAssertEqual(PrescriptionNoteProvenance.stripped("Last. Lat at long length. Seeded from Nov 11. Keep the left arm first."), "Last. Lat at long length. Keep the left arm first.", "text the lifter added after it stays")
+        XCTAssertEqual(PrescriptionNoteProvenance.stripped("Seeded from Nov 8."), nil, "a note that was only the sentence becomes nil")
+        XCTAssertEqual(PrescriptionNoteProvenance.stripped("  Seeded from Nov 8 — Oct 29 was missed.  "), nil)
+        XCTAssertEqual(PrescriptionNoteProvenance.stripped("Just my own words."), "Just my own words.", "no sentence: unchanged")
+        XCTAssertFalse(PrescriptionNoteProvenance.hasProvenance("I seeded from the bar. Fine."), "only the exact app sentence shape")
+        XCTAssertEqual(PrescriptionNoteProvenance.stripped("Capped at 2 sets. No recent history — set a load."), "Capped at 2 sets. No recent history — set a load.", "the live no-history prompt is not provenance")
+    }
+
+    func test_plannedSessionsAreCleaned_completedAndStartedAreNever() throws {
+        let ctx = try store()
+        let planned = session(ctx, 1, .planned, note: "Heel-elevated. Seeded from Nov 8.")
+        let only = session(ctx, 2, .planned, note: "Seeded from Nov 11 — Oct 29 was missed.")
+        let clean = session(ctx, 3, .planned, note: "Mine.")
+        let none = session(ctx, 4, .planned, note: nil)
+        let done = session(ctx, 5, .completed, note: "Heel-elevated. Seeded from Nov 8.")
+        let started = session(ctx, 6, .inProgress, note: "Seeded from Nov 8.")
+        try ctx.save()
+        let before = PrescriptionNoteProvenance.plan(in: ctx)
+        XCTAssertEqual(before.map { $0.before }, ["Heel-elevated. Seeded from Nov 8.", "Seeded from Nov 11 — Oct 29 was missed."])
+        XCTAssertEqual(before.map { $0.after }, ["Heel-elevated.", nil])
+        PrescriptionNoteProvenanceBackfill.runIfNeeded(in: ctx)
+        XCTAssertEqual(planned.prescriptionNotes, "Heel-elevated.")
+        XCTAssertNil(only.prescriptionNotes)
+        XCTAssertEqual(clean.prescriptionNotes, "Mine."); XCTAssertNil(none.prescriptionNotes)
+        XCTAssertEqual(done.prescriptionNotes, "Heel-elevated. Seeded from Nov 8.", "a completed session is history")
+        XCTAssertEqual(started.prescriptionNotes, "Seeded from Nov 8.", "a started session is left alone")
+        XCTAssertTrue(PrescriptionNoteProvenance.plan(in: ctx).isEmpty, "idempotent: a second run finds nothing")
+        XCTAssertEqual(PrescriptionNoteProvenance.run(in: ctx), 0)
+    }
+
+    func test_seedingAndTheRefreshWriteNoSeededFromSuffix() throws {
+        let ctx = try store()
+        let cal = Calendar(identifier: .gregorian)
+        try DUPProgramSeeder.seed(startDate: cal.date(from: DateComponents(year: 2026, month: 9, day: 25))!, trainingWeekdays: [1, 2, 3, 4, 6, 7], context: ctx,
+                                  template: DUP10WeekTemplate.template, calendar: cal, mesoName: "10-Week DUP Meso", mesoStatus: .active)
+        try ctx.save()
+        let meso = try XCTUnwrap(ctx.fetch(FetchDescriptor<MesoBlock>()).first)
+        // The old trigger: a past session of a day type that was missed (never completed) with later planned copies.
+        let sessions = meso.sessions.sorted { $0.date < $1.date }
+        for s in sessions.prefix(3) { s.status = .completed; s.completedAt = s.date; for i in s.items { i.actualReps = Array(repeating: 8, count: i.targetSets); i.actualLoads = Array(repeating: 100, count: i.targetSets); i.isCompleted = true } }
+        try ctx.save()
+        _ = PlaceholderRefresh.run(in: ctx)
+        for backfill in StartupBackfills.registered { backfill.run(ctx) }
+        try ctx.save()
+        let notes = try ctx.fetch(FetchDescriptor<SessionItem>()).compactMap(\.prescriptionNotes) + (try ctx.fetch(FetchDescriptor<SessionItem>()).compactMap(\.intensifierNotes))
+        XCTAssertFalse(notes.contains { $0.contains("Seeded from") }, "nothing writes the provenance sentence: \(notes.filter { $0.contains("Seeded") })")
+    }
+
+    /// The dry run on real backups (report only): TEST_RUNNER_EP_NOTE_CLEAN_BACKUPS (comma-separated). Prints every before -> after, then checks the apply.
+    func test_dryRun_onRealBackups() throws {
+        guard let list = ProcessInfo.processInfo.environment["EP_NOTE_CLEAN_BACKUPS"], !list.isEmpty else { throw XCTSkip("set TEST_RUNNER_EP_NOTE_CLEAN_BACKUPS") }
+        let df = DateFormatter(); df.dateFormat = "yyyy-MM-dd"
+        for path in list.split(separator: ",").map(String.init) {
+            let container = try ModelContainer(for: AppSchema.makeSchema(), configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none))
+            retained.append(container)
+            _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: container)
+            let ctx = ModelContext(container)
+            let name = URL(fileURLWithPath: path).lastPathComponent
+            let changes = PrescriptionNoteProvenance.plan(in: ctx)
+            print("NOTECLEAN| \(name): \(changes.count) planned notes would change")
+            for c in changes {
+                print("NOTECLEAN|   \(df.string(from: c.session.date)) \(c.session.dayLabel ?? "?") · \(c.item.exerciseNameSnapshot ?? c.item.exerciseId)")
+                print("NOTECLEAN|      before: \(c.before)")
+                print("NOTECLEAN|      after:  \(c.after ?? "(none: note removed)")")
+            }
+            let completedBefore = try ctx.fetch(FetchDescriptor<Session>()).filter { $0.status != .planned }.flatMap(\.items).map { $0.prescriptionNotes ?? "" }.sorted()
+            PrescriptionNoteProvenance.run(in: ctx)
+            let completedAfter = try ctx.fetch(FetchDescriptor<Session>()).filter { $0.status != .planned }.flatMap(\.items).map { $0.prescriptionNotes ?? "" }.sorted()
+            XCTAssertEqual(completedBefore, completedAfter, "\(name): no completed or started session changed")
+            XCTAssertTrue(PrescriptionNoteProvenance.plan(in: ctx).isEmpty)
+        }
+    }
+}
