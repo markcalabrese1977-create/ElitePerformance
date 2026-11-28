@@ -104,30 +104,60 @@ enum PreImportSnapshots {
         if live.isEmpty { return nil }
         let fm = FileManager.default
         let dest = directory.appendingPathComponent(fileName(for: now))
+        // Written under a temporary name, verified there, and only then renamed to its real name (one atomic rename on the same volume): a
+        // kill at any earlier point leaves a `.partial` file that nothing lists, never a `pre-import-*.json` that is not whole and verified.
+        let partial = directory.appendingPathComponent(fileName(for: now) + partialSuffix)
         do {
             try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+            removeStalePartials(in: directory)
             let export = try BackupSnapshotExporter.exportFullBackupJSON(modelContext: context)
-            if fm.fileExists(atPath: dest.path) { try fm.removeItem(at: dest) }
-            try fm.copyItem(at: export.url, to: dest)
+            if fm.fileExists(atPath: partial.path) { try fm.removeItem(at: partial) }
+            try fm.copyItem(at: export.url, to: partial)
             try? fm.removeItem(at: export.url)
         } catch {
-            try? fm.removeItem(at: dest)
+            try? fm.removeItem(at: partial)
             throw ImportSafetyError.snapshotFailed(error.localizedDescription)
         }
         do {
-            let written = try BackupContentSummary.of(file: dest)
+            let written = try BackupContentSummary.of(file: partial)
             guard written.verifiedCounts == live.verifiedCounts else {
                 throw ImportSafetyError.snapshotMismatch(
                     "sessions \(written.sessions)/\(live.sessions), history \(written.sessionHistory)/\(live.sessionHistory), custom exercises \(written.customExercises)/\(live.customExercises), blocks \(written.mesoBlocks)/\(live.mesoBlocks)")
             }
         } catch let e as ImportSafetyError {
-            try? fm.removeItem(at: dest); throw e
+            try? fm.removeItem(at: partial); throw e
         } catch {
-            try? fm.removeItem(at: dest)
+            try? fm.removeItem(at: partial)
             throw ImportSafetyError.snapshotFailed("could not read it back: \(error.localizedDescription)")
+        }
+        do {
+            if fm.fileExists(atPath: dest.path) { try fm.removeItem(at: dest) }
+            try fm.moveItem(at: partial, to: dest)
+        } catch {
+            try? fm.removeItem(at: partial)
+            throw ImportSafetyError.snapshotFailed("could not put it in place: \(error.localizedDescription)")
         }
         prune(in: directory)
         return PreImportSnapshot(url: dest, date: now)
+    }
+
+    /// Suffix of a snapshot still being written. `list` only accepts `.json`, so a partial file is never a snapshot.
+    static let partialSuffix = ".partial"
+
+    static func removeStalePartials(in directory: URL) {
+        let urls = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+        for u in urls where u.lastPathComponent.hasPrefix(prefix) && u.lastPathComponent.hasSuffix(partialSuffix) { try? FileManager.default.removeItem(at: u) }
+    }
+
+    /// A cheap whole-file check: a JSON export ends with its closing brace, so a truncated copy (a kill during an older build's non-atomic copy)
+    /// does not. Not a decode (a snapshot can be several MB and the restore screen asks on every redraw).
+    static func looksComplete(_ url: URL) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? handle.close() }
+        guard let size = try? handle.seekToEnd(), size > 2 else { return false }
+        try? handle.seek(toOffset: size > 64 ? size - 64 : 0)
+        guard let tail = try? handle.readToEnd(), let text = String(data: tail, encoding: .utf8) else { return false }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("}")
     }
 
     /// Newest first.
@@ -154,7 +184,8 @@ enum PreImportSnapshots {
 
     /// The snapshot "Restore pre-import state" offers: the newest one, while it is under 30 days old.
     static func undoCandidate(in directory: URL = defaultDirectory(), now: Date = Date()) -> PreImportSnapshot? {
-        guard let s = list(in: directory).first,
+        // The newest snapshot that is whole (a truncated or partial file is skipped, never offered).
+        guard let s = list(in: directory).first(where: { looksComplete($0.url) }),
               now.timeIntervalSince(s.date) < Double(undoWindowDays) * 86_400 else { return nil }
         return s
     }
