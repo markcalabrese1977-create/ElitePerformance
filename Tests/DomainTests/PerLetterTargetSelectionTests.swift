@@ -1529,4 +1529,12 @@ final class SessionRecapComparisonTests: XCTestCase {
         try ctx.save()
         XCTAssertEqual(BodyweightCoachLine.message(for: target, in: now, allSessions: try ctx.fetch(FetchDescriptor<Session>())), "16 reps.")
     }
+
+    func test_addedSessionLabels_areUniqueWithinABlock() {
+        XCTAssertEqual(AddedSessionLabel.next(existing: []), "Extra Session")
+        XCTAssertEqual(AddedSessionLabel.next(existing: ["Push A", nil]), "Extra Session")
+        XCTAssertEqual(AddedSessionLabel.next(existing: ["Extra Session"]), "Extra Session 2")
+        XCTAssertEqual(AddedSessionLabel.next(existing: ["Extra Session", " extra session 2 "]), "Extra Session 3")
+        XCTAssertEqual(AddedSessionLabel.next(existing: ["Extra Session", "Extra Session 3"]), "Extra Session 2", "the first free number")
+    }
 }

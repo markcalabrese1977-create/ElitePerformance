@@ -374,7 +374,8 @@ struct ProgramPlanView: View {
         let computedWeek = insertionWeekIndex(for: day)
 
         let trimmedDayLabel = dayLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalizedDayLabel = (trimmedDayLabel?.isEmpty == false) ? trimmedDayLabel : nil
+        // A label the lifter typed is theirs; a blank one gets the next free "Extra Session N" of this block.
+        let normalizedDayLabel = (trimmedDayLabel?.isEmpty == false) ? trimmedDayLabel : nextAddedSessionLabel()
 
         let newSession = Session(
             date: day,
@@ -401,6 +402,12 @@ struct ProgramPlanView: View {
             showAddSessionError = true
             print("⚠️ Failed to save session: \(error)")
         }
+    }
+
+    /// "Extra Session", "Extra Session 2", ...: the first one this block does not have yet.
+    private func nextAddedSessionLabel() -> String {
+        let blockID = activeMesoBlock?.persistentModelID
+        return AddedSessionLabel.next(existing: sessions.filter { $0.meso?.persistentModelID == blockID }.map(\.dayLabel))
     }
 
     // MARK: - Legacy: Extra Session (append-to-end)
@@ -430,7 +437,7 @@ struct ProgramPlanView: View {
             readinessStars: 0,
             sessionNotes: nil,
             weekIndex: computedWeek,
-            dayLabel: "Extra Session",
+            dayLabel: nextAddedSessionLabel(),
             items: [],
             completedAt: nil
         )

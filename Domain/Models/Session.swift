@@ -844,3 +844,18 @@ enum LoggedRowSelection {
         return (0..<rowCount).filter { $0 < planned || isLogged($0) }
     }
 }
+
+/// Labels for sessions the lifter adds by hand: "Extra Session", then "Extra Session 2", "Extra Session 3", ... so two added sessions
+/// in one block never share a day label (the label is what the card, History and the "vs last time" comparison read). The first free
+/// number wins, so a deleted "Extra Session 2" is reused.
+enum AddedSessionLabel {
+    static let base = "Extra Session"
+
+    static func next(existing labels: [String?]) -> String {
+        let taken = Set(labels.compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+        if !taken.contains(base.lowercased()) { return base }
+        var n = 2
+        while taken.contains("\(base) \(n)".lowercased()) { n += 1 }
+        return "\(base) \(n)"
+    }
+}
