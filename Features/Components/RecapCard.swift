@@ -70,6 +70,13 @@ struct RecapComparisonCard: View {
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+            if let excludes = c.excludes {
+                Text(excludes)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("recapComparisonExcludes")
+            }
             if let context = c.context {
                 Text(context)
                     .font(.footnote)

@@ -1445,6 +1445,9 @@ final class SessionRecapComparisonTests: XCTestCase {
         ])
         let c = try XCTUnwrap(try compare(now, ctx))
         XCTAssertEqual(c.lines.map(\.delta), ["10 lb heavier", "new", "skipped (soreness)"])
+        // Totals: only the lift logged in both sessions (back squat 2 sets / 10 reps vs 1 set / 5 reps).
+        XCTAssertEqual([c.todaySets, c.todayReps, c.lastSets, c.lastReps], [2, 10, 1, 5])
+        XCTAssertEqual(c.excludes, "(excludes: \(ExerciseCatalog.displayName(for: "bench_press")) — new; \(ExerciseCatalog.displayName(for: "leg_press")) — skipped)")
         XCTAssertEqual(c.lines[1].last, nil)
         XCTAssertEqual(c.lines[2].last, "300 × 10", "what it did last time is still shown")
     }
@@ -1461,6 +1464,7 @@ final class SessionRecapComparisonTests: XCTestCase {
         XCTAssertEqual(c.lines.map(\.delta), ["1 more set", "2 more reps", "same"])
         XCTAssertEqual(c.todaySets, 6); XCTAssertEqual(c.lastSets, 5)
         XCTAssertEqual(c.repsDelta, "7 more reps than last time")
+        XCTAssertNil(c.excludes)
     }
 
     func test_bodyweight_isRepsOnly() throws {

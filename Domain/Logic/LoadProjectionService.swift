@@ -894,6 +894,9 @@ struct SessionRecapComparison: Equatable {
     let todayReps: Int
     let lastReps: Int
     let lines: [Line]
+    /// "(excludes: Single Leg Press — skipped)": lifts listed below but left out of the totals (skipped today, or new since last time).
+    /// The totals compare only lifts logged in both sessions. Nil when nothing was left out.
+    let excludes: String?
     /// Readiness reasons and the session note, when either is present.
     let context: String?
 
@@ -916,6 +919,9 @@ struct SessionRecapComparison: Equatable {
         var lines: [Line] = []
         var seen = Set<String>()
         let fmt = LoadFormatter(unit: unit)
+        // Totals: only lifts logged in BOTH sessions, so a skipped or new lift cannot swing them.
+        var todaySets = 0, todayReps = 0, lastSets = 0, lastReps = 0
+        var left: [String] = []
 
         for item in session.items.sorted(by: { $0.order < $1.order }) {
             let canonical = ExerciseCatalog.canonicalExerciseId(for: item.exerciseId)
@@ -938,6 +944,7 @@ struct SessionRecapComparison: Equatable {
                 let text = "skipped (\(reason))"
                 lines.append(Line(exerciseId: item.exerciseId, name: name, today: text,
                                   last: lastSetsForLift.map { setsText(of: $0, isBW: isBW, unit: unit) }, delta: text))
+                left.append("\(name) — skipped")
                 continue
             }
 
@@ -945,8 +952,11 @@ struct SessionRecapComparison: Equatable {
 
             guard let lastForLift = lastSetsForLift else {
                 lines.append(Line(exerciseId: item.exerciseId, name: name, today: todayText, last: nil, delta: "new"))
+                left.append("\(name) — new")
                 continue
             }
+            todaySets += today.count; todayReps += today.reduce(0) { $0 + $1.reps }
+            lastSets += lastForLift.count; lastReps += lastForLift.reduce(0) { $0 + $1.reps }
 
             // One plain delta: load (loaded lifts) → sets → reps → same.
             var delta = "same"
@@ -964,16 +974,6 @@ struct SessionRecapComparison: Equatable {
                               last: setsText(of: lastForLift, isBW: isBW, unit: unit), delta: delta))
         }
 
-        // The totals of last time: its whole session (every lift it logged), not only the lifts also done today.
-        var lastSets = 0, lastReps = 0
-        for c in last.items {
-            let isBW = ExerciseCatalog.isBodyweight(exerciseId: c.exerciseId, customExercises: customExercises)
-            let s = LastSameLetterPerformance.workingSets(of: c, isBodyweight: isBW)
-            lastSets += s.count
-            lastReps += s.reduce(0) { $0 + $1.reps }
-        }
-        let todayTotals = totals(of: session, customExercises: customExercises)
-
         let day = (session.dayLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let df = DateFormatter()
         df.calendar = calendar; df.timeZone = calendar.timeZone
@@ -982,23 +982,12 @@ struct SessionRecapComparison: Equatable {
         if let wave { header += " (last \(wave.uppercased()) week)" }
 
         return SessionRecapComparison(
-            header: header, todaySets: todayTotals.sets, lastSets: lastSets, todayReps: todayTotals.reps, lastReps: lastReps,
-            lines: lines, context: contextLine(for: session)
+            header: header, todaySets: todaySets, lastSets: lastSets, todayReps: todayReps, lastReps: lastReps,
+            lines: lines, excludes: left.isEmpty ? nil : "(excludes: \(left.joined(separator: "; ")))", context: contextLine(for: session)
         )
     }
 
     // MARK: - Pieces
-
-    private static func totals(of session: Session, customExercises: [CustomExercise]) -> (sets: Int, reps: Int) {
-        var sets = 0, reps = 0
-        for i in session.items {
-            let isBW = ExerciseCatalog.isBodyweight(exerciseId: i.exerciseId, customExercises: customExercises)
-            let s = LastSameLetterPerformance.workingSets(of: i, isBodyweight: isBW)
-            sets += s.count
-            reps += s.reduce(0) { $0 + $1.reps }
-        }
-        return (sets, reps)
-    }
 
     /// "315 × 5·6·5·5" (a load change starts a new group); bodyweight "5·5·5 reps".
     private static func setsText(of sets: [LastLetterPerformance.SetEntry], isBW: Bool, unit: LoadUnit) -> String {
