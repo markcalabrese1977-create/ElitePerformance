@@ -1027,3 +1027,25 @@ struct SessionRecapComparison: Equatable {
         return out.isEmpty ? nil : out
     }
 }
+
+
+// MARK: - Bodyweight coach line (display only)
+
+/// A bodyweight lift has no load to progress, so the load coach says nothing for it (`CoachingEngine.recommend` returns nil at a
+/// suggested load of 0). Its line is about reps, against the same last same-letter exposure the card's "Last A:" line shows:
+/// "30 reps, up from 24." Shown once every planned set is logged. Changes no load and no plan.
+enum BodyweightCoachLine {
+    static func message(for item: SessionItem, in session: Session, allSessions: [Session], customExercises: [CustomExercise] = []) -> String? {
+        guard ExerciseCatalog.isBodyweight(exerciseId: item.exerciseId, customExercises: customExercises) else { return nil }
+        let today = LastSameLetterPerformance.workingSets(of: item, isBodyweight: true)
+        guard !today.isEmpty, today.count >= max(1, item.targetSets) else { return nil }
+        let total = today.reduce(0) { $0 + $1.reps }
+        guard let last = LastSameLetterPerformance.find(for: item, in: session, allSessions: allSessions, customExercises: customExercises) else {
+            return "\(total) reps."
+        }
+        let before = last.sets.reduce(0) { $0 + $1.reps }
+        if total > before { return "\(total) reps, up from \(before)." }
+        if total < before { return "\(total) reps, down from \(before)." }
+        return "\(total) reps, the same as last time."
+    }
+}

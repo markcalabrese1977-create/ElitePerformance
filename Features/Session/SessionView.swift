@@ -1758,7 +1758,9 @@ final class SessionScreenViewModel: ObservableObject {
                     ) {
                         exercise.coachMessage = recommendation.message
                     } else {
-                        exercise.coachMessage = ""
+                        // No load coach line (a bodyweight lift has no load): its line is about reps.
+                        exercise.coachMessage = BodyweightCoachLine.message(
+                            for: matchingItem, in: session, allSessions: allSessionsForRec, customExercises: recCustomExercises) ?? ""
                     }
                 }
             }

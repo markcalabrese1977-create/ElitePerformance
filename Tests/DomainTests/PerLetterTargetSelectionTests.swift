@@ -1501,4 +1501,32 @@ final class SessionRecapComparisonTests: XCTestCase {
         now.items[0].sessionNote = "Left knee tight"
         XCTAssertEqual(try compare(now, ctx)?.context, "Poor sleep · \(ExerciseCatalog.displayName(for: "bench_press")): Left knee tight")
     }
+
+    // MARK: Bodyweight coach line
+
+    func test_bodyweightCoachLine_isRepsBased_againstTheSameLastExposureAsTheCard() throws {
+        let ctx = try makeContext(); let m = block(ctx)
+        session(ctx, m, day: -7, week: 1, items: [lift("pull_up", sets: [(8, 0), (8, 0), (8, 0)])])
+        let target = lift("pull_up", sets: [(10, 0), (10, 0), (10, 0)])
+        let now = session(ctx, m, day: 0, week: 2, status: .inProgress, items: [target])
+        try ctx.save()
+        let all = try ctx.fetch(FetchDescriptor<Session>())
+        XCTAssertEqual(BodyweightCoachLine.message(for: target, in: now, allSessions: all), "30 reps, up from 24.")
+        target.actualReps = [8, 8, 8]
+        XCTAssertEqual(BodyweightCoachLine.message(for: target, in: now, allSessions: all), "24 reps, the same as last time.")
+        target.actualReps = [7, 7, 7]
+        XCTAssertEqual(BodyweightCoachLine.message(for: target, in: now, allSessions: all), "21 reps, down from 24.")
+        target.actualReps = [10, 10, 0]; target.actualLoads = [0, 0, 0]
+        XCTAssertNil(BodyweightCoachLine.message(for: target, in: now, allSessions: all), "not every planned set is logged yet")
+        let loaded = lift("back_squat", sets: [(5, 225), (5, 225), (5, 225)])
+        XCTAssertNil(BodyweightCoachLine.message(for: loaded, in: now, allSessions: all), "a loaded lift keeps the load coach")
+    }
+
+    func test_bodyweightCoachLine_withNoEarlierExposure_justSaysTheReps() throws {
+        let ctx = try makeContext(); let m = block(ctx)
+        let target = lift("pull_up", sets: [(6, 0), (5, 0), (5, 0)])
+        let now = session(ctx, m, day: 0, week: 1, status: .inProgress, items: [target])
+        try ctx.save()
+        XCTAssertEqual(BodyweightCoachLine.message(for: target, in: now, allSessions: try ctx.fetch(FetchDescriptor<Session>())), "16 reps.")
+    }
 }
