@@ -3672,19 +3672,35 @@ final class PlaceholderRefreshTests: XCTestCase {
 
     // MARK: No recent history
 
-    func test_aTargetAtZeroWithNothingToEstimateFrom_keepsTheNoHistoryNote_once() throws {
+    func test_aTargetAtZeroWithNothingToEstimateFrom_staysAtZero_andNothingIsWrittenToItsNote() throws {
         let (ctx, meso) = try context()
         let zero = item("romanian_deadlift", wave: "a", repMin: 6, repMax: 8, suggested: 0, planned: [0, 0, 0])
         let sized = item("seated_leg_curl", wave: "a", repMin: 8, repMax: 10, suggested: 175)
         session(ctx, meso, day(12, 1), .planned, week: 10, label: "Legs B", [zero, sized])
-        let first = PlaceholderRefresh.run(in: ctx, now: now)
-        XCTAssertEqual(first.count, 1)
-        XCTAssertTrue(first[0].noteOnly)
+        XCTAssertTrue(PlaceholderRefresh.run(in: ctx, now: now).isEmpty, "nothing to write: the prompt is shown by the session screen")
         XCTAssertEqual(zero.suggestedLoad, 0)
-        XCTAssertEqual(zero.prescriptionNotes, "No recent history — set a load.")
-        XCTAssertNil(sized.prescriptionNotes, "a target with a load is not told it has no history")
+        XCTAssertNil(zero.prescriptionNotes, "\"No recent history — set a load.\" is no longer stored in the note")
+        XCTAssertNil(sized.prescriptionNotes)
+    }
+
+    /// The sentence an earlier version wrote into a PLANNED note is removed (exactly that sentence, other text stays), whether or not the
+    /// item has a load and whether or not it was hand-edited; a COMPLETED session's note is history and is not touched.
+    func test_theOldSentenceIsRemovedFromPlannedNotes_only() throws {
+        let (ctx, meso) = try context()
+        let note = PlaceholderRefresh.noRecentHistoryNote
+        let planned = item("romanian_deadlift", wave: "a", repMin: 6, repMax: 8, suggested: 0, planned: [0, 0, 0])
+        planned.prescriptionNotes = "Slow negatives. " + note
+        let only = item("seated_leg_curl", wave: "a", repMin: 8, repMax: 10, suggested: 0, planned: [0, 0, 0])
+        only.prescriptionNotes = note
+        session(ctx, meso, day(12, 1), .planned, week: 10, label: "Legs B", [planned, only])
+        let done = item("leg_press", wave: "a", repMin: 8, repMax: 10, suggested: 200)
+        done.prescriptionNotes = note
+        session(ctx, meso, day(11, 1), .completed, week: 9, label: "Legs A", [done])
+        PlaceholderRefresh.run(in: ctx, now: now)
+        XCTAssertEqual(planned.prescriptionNotes, "Slow negatives.")
+        XCTAssertNil(only.prescriptionNotes)
+        XCTAssertEqual(done.prescriptionNotes, note, "a completed session's note is not touched")
         XCTAssertTrue(PlaceholderRefresh.run(in: ctx, now: now).isEmpty, "once")
-        XCTAssertEqual(zero.prescriptionNotes, "No recent history — set a load.")
     }
 
     // MARK: Rule 2, in order: (i) the same letter's held load, (ii) the estimate for a repMin <= 12, (iii) leave + placeholder note
@@ -4683,20 +4699,30 @@ final class PlaceholderRefreshAngelaFixtureTests: XCTestCase {
         let changes = PlaceholderRefresh.run(in: ctx)
         let after = try rows(ctx)
         let cleared = changes.filter { $0.noteField == .clearNoHistory }
-        XCTAssertEqual(Set(cleared.map { ($0.item.exerciseNameSnapshot ?? "", $0.session.dayLabel ?? "") }.map { "\($0.0)|\($0.1)" }), ["Hanging Knee Raise|Lower C"])
-        XCTAssertEqual(cleared.count, 2, "Dec 3 and Dec 10")
-        let differing = after.filter { before[$0.key] != nil && before[$0.key] != $0.value }
-        let noteOnly = differing.filter { before[$0.key]?.load == $0.value.load && before[$0.key]?.planned == $0.value.planned && before[$0.key]?.coach == $0.value.coach }
-        XCTAssertEqual(noteOnly.count, 2)
+        // Since 1.4 (41) the sentence is a prompt the session screen derives, not note text: every planned note that carried it loses it
+        // (Hanging Knee Raise's were stale already; the loadable lifts' are now shown on screen instead).
+        let notedBefore = before.filter { $0.value.prescription.contains(PlaceholderRefresh.noRecentHistoryNote) }
+        XCTAssertGreaterThanOrEqual(cleared.count, 2)
+        for c in cleared { XCTAssertTrue(notedBefore.values.contains { $0.name == (c.item.exerciseNameSnapshot ?? "") }, c.item.exerciseNameSnapshot ?? "-") }
+        let differing = after.filter { before[$0.key] != nil && Self.withoutPrompt(before[$0.key]!) != Self.withoutPrompt($0.value) }
+        let noteOnly = after.filter { before[$0.key] != nil && before[$0.key] != $0.value && Self.withoutPrompt(before[$0.key]!) == Self.withoutPrompt($0.value) }
+        XCTAssertGreaterThanOrEqual(noteOnly.count, 2)
+        XCTAssertLessThanOrEqual(noteOnly.count, cleared.count, "a cleared note is the only change on its item, or comes with that item's load write")
         for (k, new) in noteOnly {
-            XCTAssertEqual(new.name, "Hanging Knee Raise"); XCTAssertEqual(new.prescription, "")
             XCTAssertTrue(before[k]?.prescription.contains(PlaceholderRefresh.noRecentHistoryNote) == true)
-            XCTAssertEqual(["Dec 3", "Dec 10"].contains(new.date), true, new.summary)
+            XCTAssertFalse(new.prescription.contains(PlaceholderRefresh.noRecentHistoryNote), new.summary)
         }
         let deloadWrites = differing.filter { $0.value.wave == "DELOAD" }
         XCTAssertEqual(deloadWrites.count, 10, "week 10's deload items with a working load to size from (item 7)")
-        XCTAssertEqual(differing.count - noteOnly.count - deloadWrites.count, 13, "the rest are the hold / cross-day load writes (13 since 1.4 (28): the lifter-level rule reads Angela's all-0 ratings as unset, which raises one cross-letter estimate, Nov 27 Bulgarian Split Squat 15 -> 17.5)")
+        XCTAssertEqual(differing.count - deloadWrites.count, 13, "the rest are the hold / cross-day load writes (13 since 1.4 (28): the lifter-level rule reads Angela's all-0 ratings as unset, which raises one cross-letter estimate, Nov 27 Bulgarian Split Squat 15 -> 17.5)")
         XCTAssertTrue(PlaceholderRefresh.plan(in: ctx).isEmpty, "a second pass changes nothing")
+    }
+
+    /// A row without the "No recent history — set a load." sentence in its note (1.4 (41): removed from planned notes, shown as a prompt).
+    private static func withoutPrompt(_ r: Row) -> Row {
+        var r = r
+        r.prescription = r.prescription.replacingOccurrences(of: PlaceholderRefresh.noRecentHistoryNote, with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return r
     }
 
     private func row0(_ rows: [String: Row], _ date: String, _ day: String, _ name: String) -> Row? { rows.values.first { $0.date == date && $0.day == day && $0.name == name } }
@@ -4704,8 +4730,8 @@ final class PlaceholderRefreshAngelaFixtureTests: XCTestCase {
     func test_122ThroughTheChangedRefresh_isTheActual130_plusExactlyTheHoldAndCrossDayWrites() throws {
         let r = try launch122()
         let actual = try rows(try importStore(try path("EP_ANGELA_130")))
-        let differing = r.rows.filter { actual[$0.key] != nil && actual[$0.key] != $0.value }
-        XCTAssertEqual(differing.count, 25, "every difference from the 1.3.0 backup is one of the writes pinned below: 15 hold / cross-day (one of them, Nov 27 Bulgarian Split Squat 15 -> 17.5, only since 1.4 (28)), 10 scheduled-deload")
+        let differing = r.rows.filter { actual[$0.key] != nil && Self.withoutPrompt(actual[$0.key]!) != Self.withoutPrompt($0.value) }
+        XCTAssertEqual(differing.count, 23, "every difference from the 1.3.0 backup (not counting the removed no-history sentence, 1.4 (41)) is one of the writes pinned below (hold / cross-day, one of them Nov 27 Bulgarian Split Squat 15 -> 17.5 since 1.4 (28), and the scheduled-deload writes). It was 25 while the 2 Hanging Knee Raise note removals counted as differences.")
 
         // Scheduled deload week (week 10, Jan 22-28): DeloadRule from the Nov 20 Lower A working loads, min(RIR-4 sizing at repMin, 0.95 x working).
         let deload = r.rows.values.filter { $0.wave == "DELOAD" && $0.load != "0" }
@@ -4743,12 +4769,12 @@ final class PlaceholderRefreshAngelaFixtureTests: XCTestCase {
                 XCTAssertEqual(new, old, "\(old.summary) must not change")
             }
         }
-        // Bodyweight classification: Hanging Knee Raise (built-in, bodyweight) loses "set a load"; the loadable ones keep it.
+        // Hanging Knee Raise (built-in, bodyweight) loses "set a load"; so do the loadable ones (the session screen shows it as a prompt).
         for new in r.rows.values where new.name == "Hanging Knee Raise" && !new.planEdited { XCTAssertFalse(new.prescription.contains(PlaceholderRefresh.noRecentHistoryNote), new.summary) }
         var keptNote = 0
         for (k, new) in r.rows where ["Weighted Dead Bug", "Kettle Balance Abs", "Archer Pull"].contains(new.name) && !new.planEdited {
             guard actual[k]?.prescription.contains(PlaceholderRefresh.noRecentHistoryNote) == true else { continue }   // only the items 1.3.0 noted
-            XCTAssertTrue(new.prescription.contains(PlaceholderRefresh.noRecentHistoryNote), new.summary); keptNote += 1
+            XCTAssertFalse(new.prescription.contains(PlaceholderRefresh.noRecentHistoryNote), "the sentence is a prompt now: removed from the note, \(new.summary)"); keptNote += 1
         }
         XCTAssertGreaterThan(keptNote, 0)
         // Idempotent: a second pass over the result changes nothing.
@@ -4831,7 +4857,7 @@ final class PlaceholderRefreshHoldAndCrossDayTests: XCTestCase {
         session(ctx, meso, day(11, 24), .planned, week: 2, label: "Lower A", [target])
         PlaceholderRefresh.run(in: ctx, now: now)
         XCTAssertEqual(target.suggestedLoad, 0)
-        XCTAssertEqual(target.prescriptionNotes, PlaceholderRefresh.noRecentHistoryNote)
+        XCTAssertNil(target.prescriptionNotes)
         // The same source at RIR 2 has no reserve to spend (target RIR 2 - set RIR 2 = 0): 13 >= 12, held.
         let (ctx2, meso2) = try context()
         legPressSource(ctx2, meso2, reps: 13, rir: 2)
@@ -4903,21 +4929,21 @@ final class PlaceholderRefreshHoldAndCrossDayTests: XCTestCase {
         session(ctx, meso, day(11, 26), .planned, week: 2, label: "Lower D", [edited])
         PlaceholderRefresh.run(in: ctx, now: now)
         XCTAssertEqual(press.suggestedLoad, 0)
-        XCTAssertEqual(press.prescriptionNotes, PlaceholderRefresh.noRecentHistoryNote)
+        XCTAssertNil(press.prescriptionNotes)
         XCTAssertEqual(edited.suggestedLoad, 0)
-        XCTAssertNil(edited.prescriptionNotes, "a planEdited item is never touched")
+        XCTAssertNil(edited.prescriptionNotes)
     }
 
     // MARK: the stale note
 
-    func test_staleNote_refreshWritesIt_completingTheSourceSessionWritesTheLoadAndClearsIt() throws {
+    func test_staleNote_refreshNoLongerWritesIt_completingTheSourceSessionWritesTheLoad() throws {
         let (ctx, meso) = try context()
         let source = item("cable_curl", wave: "a", sets: 3, repMin: 10, repMax: 12, rir: 2)
         let target = item("cable_curl", wave: "a", sets: 3, repMin: 10, repMax: 12, rir: 2)
         let sourceSession = session(ctx, meso, day(11, 10), .planned, week: 1, label: "Upper B", [source])   // missed so far: no history
         session(ctx, meso, day(11, 24), .planned, week: 4, label: "Upper B", [target])
         PlaceholderRefresh.run(in: ctx, now: now)
-        XCTAssertEqual(target.prescriptionNotes, PlaceholderRefresh.noRecentHistoryNote)
+        XCTAssertNil(target.prescriptionNotes)
         XCTAssertEqual(target.suggestedLoad, 0)
 
         // The source session is performed late: sets logged, session completed, carry-forward writes.
@@ -4926,10 +4952,10 @@ final class PlaceholderRefreshHoldAndCrossDayTests: XCTestCase {
         sourceSession.status = .completed
         PlanMemoryEngine(context: ctx).carryForwardPlans(from: sourceSession)
         XCTAssertGreaterThan(target.suggestedLoad, 0, "carry-forward wrote a load")
-        XCTAssertNil(target.prescriptionNotes, "the note no longer holds")
+        XCTAssertNil(target.prescriptionNotes)
     }
 
-    func test_staleNote_isRemovedOnEveryPass_fromAnyUneditedItemWithALoadOrOneTheRefreshNeverLoads() throws {
+    func test_staleNote_isRemovedOnEveryPass_fromEveryPlannedItem_otherTextStays() throws {
         let (ctx, meso) = try context()
         let note = PlaceholderRefresh.noRecentHistoryNote
         func noted(_ id: String, load: Double, edited: Bool = false, extra: String = "") -> SessionItem {
@@ -4946,8 +4972,9 @@ final class PlaceholderRefreshHoldAndCrossDayTests: XCTestCase {
         let first = PlaceholderRefresh.run(in: ctx, now: now)
         XCTAssertNil(loaded.prescriptionNotes)
         XCTAssertEqual(bodyweight.prescriptionNotes, "Strict.")
-        XCTAssertEqual(edited.prescriptionNotes, note)
-        XCTAssertGreaterThanOrEqual(first.filter { $0.noteField == .clearNoHistory }.count, 2)
+        XCTAssertNil(edited.prescriptionNotes, "hand-edited too: the sentence is a prompt now, not a note")
+        XCTAssertNil(zero.prescriptionNotes)
+        XCTAssertGreaterThanOrEqual(first.filter { $0.noteField == .clearNoHistory }.count, 4)
         XCTAssertTrue(PlaceholderRefresh.run(in: ctx, now: now).filter { $0.noteField == .clearNoHistory }.isEmpty, "idempotent")
         _ = zero
     }
@@ -4975,7 +5002,7 @@ final class PlaceholderRefreshHoldAndCrossDayTests: XCTestCase {
         session(ctx, meso, day(11, 25), .planned, week: 2, label: "Lower C", [knee, crunch])
         PlaceholderRefresh.run(in: ctx, now: now)
         XCTAssertNil(knee.prescriptionNotes, "a truly bodyweight lift never gets \"set a load\"")
-        XCTAssertEqual(crunch.prescriptionNotes, PlaceholderRefresh.noRecentHistoryNote, "a loadable one keeps the note")
+        XCTAssertNil(crunch.prescriptionNotes, "a loadable one gets the on-screen prompt, not a stored note")
     }
 }
 

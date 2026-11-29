@@ -1176,14 +1176,14 @@ final class NewPlannedSetAndReAddLoadTests: XCTestCase {
         XCTAssertGreaterThan(new.suggestedLoad, 0, "estimated from the B-week sets")
         XCTAssertTrue(new.coachNote?.contains("Estimated from your recent B-week sets") == true, new.coachNote ?? "nil")
 
-        // Nothing performed anywhere: stays 0 with the one-time note.
+        // Nothing performed anywhere: stays 0.
         let c2 = try ctx()
         let (_, s2) = block(c2, items: [[template("bench_press", wave: "c")]], label: "Push B")
         let lone = generic("lying_leg_curl")
         XCTAssertTrue(WaveSlotRestore.restore(lone, in: s2[0], allSessions: s2)); s2[0].items.append(lone); c2.insert(lone)
         PlaceholderRefresh.refreshNewItem(lone, in: c2)
         XCTAssertEqual(lone.suggestedLoad, 0)
-        XCTAssertTrue(lone.prescriptionNotes?.contains(PlaceholderRefresh.noRecentHistoryNote) == true)
+        XCTAssertNil(lone.prescriptionNotes, "the prompt is shown by the session screen, not stored")
     }
 
     func test_refreshNewItem_isOnlyThatItem_andRespectsTheSwitch() throws {

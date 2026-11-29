@@ -1348,6 +1348,17 @@ private struct SessionSetRowView: View {
                 }
             }
 
+            // A loadable lift with no load yet: the prompt sits right under the Load field, on the first unlogged set only. It is
+            // derived from the row (never written into the exercise's notes), so it disappears the moment a load is typed.
+            if showsEffortExplanation && !isLocked && !isExtraSet && !isBodyweightExercise && uiSet.plannedLoad <= 0
+                && uiSet.actualLoadText.trimmingCharacters(in: .whitespaces).isEmpty {
+                Text(PlaceholderRefresh.noRecentHistoryNote)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("noRecentHistoryPrompt")
+            }
+
             if effortMode == .detailed && !isLocked && showsEffortExplanation { effortExplanationLine }
 
             // Log / Skip / Pump / Edit live on their own line UNDER the inputs, so no label is squeezed into a narrow column.

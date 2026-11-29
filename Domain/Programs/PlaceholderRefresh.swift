@@ -39,15 +39,16 @@ import SwiftData
 ///    "Estimated from your Lower A sets — set 1 calibrates." ("Held from ..." for a hold). A separate lookup: the day-label matcher
 ///    shared with the edit-safety checks is not involved.
 ///    (iii) Otherwise the load is left alone. A target not written since its block was created gets the one-time note
-///    "No recent data for this week type — set 1 calibrates."; a target at 0 gets "No recent history — set a load.".
+///    "No recent data for this week type — set 1 calibrates."; a target at 0 stays at 0 (the session screen shows "No recent history — set a
+///    load." beside the load field; nothing is written to the note).
 /// 3. **Lowering** is blocked only when, since the target was last written, the lifter performed a working set of that
 ///    exercise at a load at or above the target's load with reps at or above the target's `repMin`: the target was
 ///    shown to be doable. Otherwise it is lowered to the estimate. Never touches an edited item or a fixed-load one. A
 ///    previous session or source with a pain flag is left alone: pain holds.
 ///
-/// A target at 0 load with no qualifying source gets the note "No recent history — set a load." (once) and stays at 0. The
-/// note is cleared as soon as a load is written to the item, by this rule or by carry-forward (`clearStaleNoHistoryNote`), and on every refresh
-/// pass from any unedited planned item that has a load or is not one the refresh loads (bodyweight, fixed-load, deload).
+/// A target at 0 load with no qualifying source stays at 0 and gets no note: "No recent history — set a load." is a prompt the session
+/// screen derives from the row. Earlier versions wrote that sentence into the planned note: every refresh pass (and the launch pass)
+/// removes that exact sentence from planned notes, leaving any other text (`removeNoHistoryText`); completed sessions are not touched.
 ///
 /// A performed set counts, a failed attempt (load > 0, no reps, no "SKIP") included; a performed WORKING set for rule 3
 /// has reps (a failed attempt shows nothing doable).
@@ -95,8 +96,6 @@ enum PlaceholderRefresh {
         case crossDay(from: Date, day: String, math: String)
         /// The note "No recent history — set a load." no longer holds: the item has a load, or is one the refresh never loads.
         case staleNoteCleared(why: String)
-        /// A target at 0 with nothing to estimate from.
-        case noRecentHistory(why: String)
         /// A target still at its block-setup value with nothing to estimate from.
         case placeholder(why: String)
         /// A scheduled deload item sized by `DeloadRule`.
@@ -116,8 +115,6 @@ enum PlaceholderRefresh {
                 return "\"set a load\" note removed: \(why)"
             case .placeholder(let why):
                 return "no source to estimate from; \(why); keeps its block-setup load with a note"
-            case .noRecentHistory(let why):
-                return "no recent history to estimate from; \(why); stays 0 with a note"
             case .heldHighRep(let d, let source, let math):
                 return "held from the \(day(d)) session (\(source)); \(math)"
             case .crossDay(let d, let label, let math):
@@ -140,14 +137,13 @@ enum PlaceholderRefresh {
         var noteField: NoteField = .coach
     }
 
-    enum NoteField { case coach, prescription, clearNoHistory }
+    enum NoteField { case coach, clearNoHistory }
 
     typealias Decision = (load: Double, reason: Reason, note: String?)
 
     /// What rule 2 decides for one target.
     enum Outcome {
         case write(Decision)
-        case noHistoryNote(String)
         case placeholderNote(String)
         case leave
     }
@@ -189,17 +185,13 @@ enum PlaceholderRefresh {
                     changes.append(change)
                     continue
                 }
-                // The note says the item has no load. When it has one, or is an item the refresh never loads (bodyweight, fixed-load, a
-                // deload week), the note is stale: removed here, on every pass, whatever wrote the load. A hand-edited item is not touched.
-                if !item.planEdited, item.prescriptionNotes?.contains(noRecentHistoryNote) == true {
-                    let loaded = currentLoad(item) > 0
-                    let loadable = eligible(item, ctx: ctx)
-                    if loaded || !loadable {
-                        changes.append(Change(session: target, item: item, oldLoad: currentLoad(item), newLoad: currentLoad(item),
-                                              reason: .staleNoteCleared(why: loaded ? "the item has a load" : "the item is not one the refresh loads"),
-                                              note: nil, noteOnly: true, noteField: .clearNoHistory))
-                        if !loadable { continue }                   // a loadable item with a load still gets the rules below
-                    }
+                // The sentence "No recent history — set a load." is no longer written to a note (the session screen derives it from the row).
+                // Planned notes that still carry it from an earlier version lose that exact sentence here, on every pass, whatever wrote it.
+                if item.prescriptionNotes?.contains(noRecentHistoryNote) == true {
+                    changes.append(Change(session: target, item: item, oldLoad: currentLoad(item), newLoad: currentLoad(item),
+                                          reason: .staleNoteCleared(why: "the sentence is shown beside the load field, not stored in the note"),
+                                          note: nil, noteOnly: true, noteField: .clearNoHistory))
+                    if !eligible(item, ctx: ctx) { continue }
                 }
                 guard eligible(item, ctx: ctx) else { continue }
                 let letter = letterKey(item)
@@ -245,10 +237,6 @@ enum PlaceholderRefresh {
                 let decision: Decision
                 switch outcome {
                 case .leave: continue
-                case .noHistoryNote(let why):
-                    changes.append(Change(session: target, item: item, oldLoad: 0, newLoad: 0, reason: .noRecentHistory(why: why),
-                                          note: noRecentHistoryNote, noteOnly: true, noteField: .prescription))
-                    continue
                 case .placeholderNote(let why):
                     changes.append(Change(session: target, item: item, oldLoad: currentLoad(item), newLoad: currentLoad(item), reason: .placeholder(why: why),
                                           note: placeholderNote, noteOnly: true, noteField: .coach))
@@ -276,9 +264,6 @@ enum PlaceholderRefresh {
             defer { c.item.stampIfChanged(since: fingerprint) }
             if c.noteOnly {
                 switch c.noteField {
-                case .prescription:
-                    let existing = c.item.prescriptionNotes?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                    c.item.prescriptionNotes = existing.isEmpty ? noRecentHistoryNote : existing + " " + noRecentHistoryNote
                 case .coach:
                     c.item.coachNote = c.note
                 case .clearNoHistory:
@@ -447,7 +432,7 @@ enum PlaceholderRefresh {
 
         // (iii)
         if isZeroTarget(item) {
-            return item.prescriptionNotes?.contains(noRecentHistoryNote) == true ? .leave : .noHistoryNote(why)
+            return .leave          // the session screen shows "No recent history — set a load." beside the load field; nothing is written
         }
         if writtenSinceCreation(item, meso) == false, item.coachNote?.contains(placeholderNote) != true {
             return .placeholderNote(why)
