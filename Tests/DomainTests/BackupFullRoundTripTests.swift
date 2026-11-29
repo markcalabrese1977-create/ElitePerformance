@@ -6788,3 +6788,120 @@ final class RestoreHardeningTests: XCTestCase {
         XCTAssertFalse(UserDefaults.standard.dictionaryRepresentation().keys.contains { $0.hasSuffix(".completed") })
     }
 }
+
+// MARK: - Export naming audit: internal exports can never share a path with anything else
+
+@MainActor
+final class ExportNamingTests: XCTestCase {
+    private var sandbox: DefaultsSandbox!
+    private var cleanup: [URL] = []
+    override func setUp() { super.setUp(); sandbox = DefaultsSandbox(); DataSentinelStore.overrideDefaults = UserDefaults(suiteName: "ep.sentinel.suite.\(UUID().uuidString)") }
+    override func tearDown() {
+        DataSentinelStore.overrideDefaults = nil
+        for u in cleanup { try? FileManager.default.removeItem(at: u) }
+        sandbox.restore(); super.tearDown()
+    }
+
+    private func populated() throws -> (ModelContainer, ModelContext) {
+        let c = try BackupTestSupport.makeContainer(); let ctx = ModelContext(c)
+        try PopulatedStoreBuilder.build(in: ctx)
+        return (c, ctx)
+    }
+    /// Blocks until the clock has just ticked into a new second, so every export that follows has the same per-second stamp.
+    private func waitForFreshSecond() { while Date().timeIntervalSince1970.truncatingRemainder(dividingBy: 1) > 0.08 { usleep(5_000) } }
+    private func sha(_ u: URL) throws -> String { try RestoreFingerprint.sha256(of: u) }
+
+    func test_twoInternalExportsInTheSameSecond_neverTouchEachOther() throws {
+        let (_, ctx) = try populated()
+        waitForFreshSecond()
+        let a = try BackupSnapshotExporter.exportInternal(modelContext: ctx, purpose: "snapshot")
+        let b = try BackupSnapshotExporter.exportInternal(modelContext: ctx, purpose: "snapshot")
+        XCTAssertNotEqual(a.url, b.url); XCTAssertNotEqual(a.directory, b.directory)
+        XCTAssertNotEqual(a.url.lastPathComponent, b.url.lastPathComponent, "the name carries a UUID, not just the second")
+        XCTAssertTrue(a.url.lastPathComponent.range(of: #"^ElitePerformance_Backup_v1_\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_[0-9A-F-]{36}\.json$"#, options: .regularExpression) != nil, a.url.lastPathComponent)
+        let hashB = try sha(b.url)
+        a.remove()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: a.url.path)); XCTAssertFalse(FileManager.default.fileExists(atPath: a.directory.path), "its own directory goes with it")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: b.url.path), "removing one leaves the other")
+        XCTAssertEqual(try sha(b.url), hashB)
+        b.remove()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: b.directory.path))
+    }
+
+    func test_theUserFacingExport_keepsItsNameAndIsNeverTouchedByInternalOnes() throws {
+        let (c, ctx) = try populated()
+        waitForFreshSecond()
+        let user = try BackupSnapshotExporter.exportFullBackupJSON(modelContext: ctx)       // exactly what Settings → Export calls
+        cleanup.append(user.url)
+        XCTAssertEqual(user.url.deletingLastPathComponent().standardizedFileURL, FileManager.default.temporaryDirectory.standardizedFileURL)
+        XCTAssertTrue(user.url.lastPathComponent.range(of: #"^ElitePerformance_Backup_v1_\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}\.json$"#, options: .regularExpression) != nil,
+                      "the user-facing name is unchanged: \(user.url.lastPathComponent)")
+        let before = try sha(user.url)
+        func untouched(_ what: String) throws { XCTAssertTrue(FileManager.default.fileExists(atPath: user.url.path), "\(what): the user's export still exists"); XCTAssertEqual(try sha(user.url), before, what) }
+
+        // Every internal exporter, in the same second: a snapshot, a digest, an automatic backup, a legacy-store export.
+        let snaps = FileManager.default.temporaryDirectory.appendingPathComponent("ep_naming_snaps_\(UUID().uuidString)"); cleanup.append(snaps)
+        _ = try PreImportSnapshots.take(from: ctx, in: snaps); try untouched("snapshot")
+        _ = try RestoreFingerprint.digest(of: ctx); try untouched("digest")
+        let pending = try AutoBackupService().export(container: c); try untouched("automatic backup export")
+        XCTAssertNotEqual(pending.temp, user.url)
+        try? FileManager.default.removeItem(at: try XCTUnwrap(pending.directory)); try untouched("automatic backup cleanup")
+        let (_, srcCtx) = try populated()
+        let legacy = try BackupSnapshotExporter.exportInternal(modelContext: srcCtx, purpose: "legacy"); try untouched("legacy export")
+        legacy.remove(); try untouched("legacy cleanup")
+    }
+
+    func test_anAutomaticBackupNeverOverwritesOrDeletesAFileThatHoldsItsName() throws {
+        let (_, ctx) = try populated()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ep_naming_auto_\(UUID().uuidString)"); cleanup.append(dir)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let live = try BackupContentSummary.of(store: ctx)
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let squatter = dir.appendingPathComponent(AutoBackupEngine.fileName(for: now))
+        try Data("an earlier good backup".utf8).write(to: squatter)
+        let squatterHash = try sha(squatter)
+        let temp = try BackupTestSupport.exportFile(ctx); cleanup.append(temp)
+        let placed = try AutoBackupEngine.place(temp: temp, live: live, into: dir, now: now, coordinated: false)
+        XCTAssertNotEqual(placed.url, squatter, "a new name")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: squatter.path)); XCTAssertEqual(try sha(squatter), squatterHash, "the file that held the name is untouched")
+        // A placement that fails verification removes only what it wrote.
+        let wrong = BackupContentSummary(exportedAt: nil, sessions: 999, completedSessions: 0, lastCompletedDate: nil, sessionHistory: 0, customExercises: 0, mesoBlocks: 0)
+        let before = Set(try FileManager.default.contentsOfDirectory(atPath: dir.path))
+        XCTAssertThrowsError(try AutoBackupEngine.place(temp: temp, live: wrong, into: dir, now: now, coordinated: false))
+        XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: dir.path)), before, "a failed placement changes nothing in the directory")
+        XCTAssertEqual(try sha(squatter), squatterHash)
+    }
+
+    func test_aSnapshotOfTheSameInstant_replacesAtomically_neverDeletesFirst() throws {
+        let (_, ctx) = try populated()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ep_naming_snap_\(UUID().uuidString)"); cleanup.append(dir)
+        let t = Date(timeIntervalSince1970: 1_800_000_000)
+        let first = try XCTUnwrap(PreImportSnapshots.take(from: ctx, in: dir, now: t))
+        let second = try XCTUnwrap(PreImportSnapshots.take(from: ctx, in: dir, now: t))
+        XCTAssertEqual(first.url, second.url)
+        XCTAssertTrue(PreImportSnapshots.looksComplete(second.url))
+        XCTAssertEqual(PreImportSnapshots.list(in: dir).count, 1)
+        XCTAssertFalse(try FileManager.default.contentsOfDirectory(atPath: dir.path).contains { $0.hasSuffix(PreImportSnapshots.partialSuffix) })
+    }
+
+    /// The rule, enforced for the future: outside the user's own Export button, nothing exports into the shared temp directory by the second.
+    func test_noInternalCodeCallsTheSharedPathExporter() throws {
+        var root = URL(fileURLWithPath: #filePath)
+        while root.lastPathComponent != "Tests" && root.pathComponents.count > 2 { root.deleteLastPathComponent() }
+        root.deleteLastPathComponent()
+        let allowed: Set<String> = ["Features/Settings/SettingsView.swift", "Domain/Backup/BackupSnapshotExporter.swift"]
+        var offenders: [String] = []
+        for folder in ["App", "Domain", "Features"] {
+            guard let walker = FileManager.default.enumerator(at: root.appendingPathComponent(folder), includingPropertiesForKeys: nil) else { continue }
+            for case let url as URL in walker where url.pathExtension == "swift" {
+                let rel = url.path.replacingOccurrences(of: root.path + "/", with: "")
+                guard !allowed.contains(rel) else { continue }
+                let text = try String(contentsOf: url, encoding: .utf8)
+                for (i, line) in text.components(separatedBy: "\n").enumerated() where line.contains("exportFullBackupJSON(") && !line.trimmingCharacters(in: .whitespaces).hasPrefix("//") && !line.contains("static func") {
+                    offenders.append("\(rel):\(i + 1)")
+                }
+            }
+        }
+        XCTAssertEqual(offenders, [], "use BackupSnapshotExporter.exportInternal (its own directory, a UUID name): only the Export button shares the temp directory")
+    }
+}

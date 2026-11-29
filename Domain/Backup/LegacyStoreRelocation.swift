@@ -108,22 +108,20 @@ enum LegacyStoreRelocation {
 
     // MARK: Moving the data (export the copy, restore through the coordinator)
 
-    /// Exports the candidate (through a scratch copy) to a backup JSON file in a temp location.
-    static func export(_ candidate: Candidate) throws -> URL {
+    /// Exports the candidate (through a scratch copy) to a backup JSON file in a directory of its own (`remove()` deletes that directory).
+    static func export(_ candidate: Candidate) throws -> InternalExport {
         let (container, cleanup) = try openCopy(of: candidate.url)
         defer { cleanup() }
-        let result = try BackupSnapshotExporter.exportFullBackupJSON(modelContext: ModelContext(container))
-        let unique = FileManager.default.temporaryDirectory.appendingPathComponent("ep_legacy_export_\(UUID().uuidString).json")
-        try FileManager.default.moveItem(at: result.url, to: unique)
-        return unique
+        return try BackupSnapshotExporter.exportInternal(modelContext: ModelContext(container), purpose: "legacy")
     }
 
     /// Exports the candidate, checks the export holds what the candidate holds, restores it into `container` through the
     /// coordinator (snapshot first), and checks the store now holds those counts. The candidate file is never touched.
     @discardableResult
     static func relocate(_ finding: Finding, into container: ModelContainer, snapshotDirectory: URL, sentinel: DataSentinelStore) throws -> BackupContentSummary {
-        let file = try export(finding.candidate)
-        defer { try? FileManager.default.removeItem(at: file) }
+        let exportedFile = try export(finding.candidate)
+        defer { exportedFile.remove() }
+        let file = exportedFile.url
         let exported = try BackupContentSummary.of(file: file)
         guard exported.completedSessions == finding.candidate.completedSessions else {
             throw NSError(domain: "LegacyStoreRelocation", code: 1, userInfo: [NSLocalizedDescriptionKey:

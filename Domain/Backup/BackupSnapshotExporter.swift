@@ -10,8 +10,34 @@ struct BackupSnapshotExportResult {
     let customExerciseCount: Int
 }
 
+/// An export a piece of app code makes for ITS OWN use (a snapshot, a digest, an automatic backup, a legacy-store copy): written to a directory
+/// created for this one export, under a name with the timestamp AND a UUID. Nothing else ever writes there, so two exports in the same second
+/// (internal or the user's own Export button, whose name is unchanged) can never overwrite, move or delete each other's file. The creator removes
+/// `directory` (the whole directory it made, never a path it did not create) when it is done.
+struct InternalExport {
+    let result: BackupSnapshotExportResult
+    let directory: URL
+    var url: URL { result.url }
+    func remove() { try? FileManager.default.removeItem(at: directory) }
+}
+
 enum BackupSnapshotExporter {
-    static func exportFullBackupJSON(modelContext: ModelContext, metadata: BackupMetadataDTO = .current(), directory: URL = FileManager.default.temporaryDirectory) throws -> BackupSnapshotExportResult {
+    /// `purpose` names the directory ("snapshot", "digest", "auto", "legacy") so a leftover is recognisable.
+    static func exportInternal(modelContext: ModelContext, purpose: String, metadata: BackupMetadataDTO = .current()) throws -> InternalExport {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ep_\(purpose)_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        do {
+            let stamp = DateFormatter(); stamp.dateFormat = "yyyy-MM-dd_HH-mm-ss"
+            let name = "ElitePerformance_Backup_v1_\(stamp.string(from: Date()))_\(UUID().uuidString).json"
+            let result = try exportFullBackupJSON(modelContext: modelContext, metadata: metadata, directory: directory, fileName: name)
+            return InternalExport(result: result, directory: directory)
+        } catch {
+            try? FileManager.default.removeItem(at: directory)       // the directory this call just made
+            throw error
+        }
+    }
+
+    static func exportFullBackupJSON(modelContext: ModelContext, metadata: BackupMetadataDTO = .current(), directory: URL = FileManager.default.temporaryDirectory, fileName: String? = nil) throws -> BackupSnapshotExportResult {
         let appState = try modelContext.fetch(FetchDescriptor<AppState>()).first
 
         let mesoBlocks = try modelContext.fetch(
@@ -274,7 +300,8 @@ enum BackupSnapshotExporter {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
 
-        let filename = "ElitePerformance_Backup_v1_\(formatter.string(from: Date())).json"
+        // The default (user-facing) name is per second: "ElitePerformance_Backup_v1_2026-11-28_18-52-06.json". Internal exports pass their own.
+        let filename = fileName ?? "ElitePerformance_Backup_v1_\(formatter.string(from: Date())).json"
         let url = directory.appendingPathComponent(filename)
 
         try data.write(to: url, options: .atomic)

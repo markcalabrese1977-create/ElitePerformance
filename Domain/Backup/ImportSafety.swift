@@ -111,13 +111,11 @@ enum PreImportSnapshots {
         do {
             try fm.createDirectory(at: directory, withIntermediateDirectories: true)
             removeStalePartials(in: directory)
-            // The export goes to a directory of its own and that whole directory is removed afterwards: the exporter names files by the second in
-            // the temp directory, where the backup being restored may sit under the very same name; the old shared path overwrote and then deleted it.
-            let scratch = fm.temporaryDirectory.appendingPathComponent("ep_snapshot_\(UUID().uuidString)", isDirectory: true)
-            try fm.createDirectory(at: scratch, withIntermediateDirectories: true)
-            defer { try? fm.removeItem(at: scratch) }
-            let export = try BackupSnapshotExporter.exportFullBackupJSON(modelContext: context, directory: scratch)
-            if fm.fileExists(atPath: partial.path) { try fm.removeItem(at: partial) }
+            // An internal export: a directory and a name of its own (timestamp + UUID), removed as a whole afterwards. The old shared temp path
+            // overwrote and then deleted a backup of the same per-second name.
+            let export = try BackupSnapshotExporter.exportInternal(modelContext: context, purpose: "snapshot")
+            defer { export.remove() }
+            if fm.fileExists(atPath: partial.path) { try fm.removeItem(at: partial) }          // a stale .partial of this same snapshot name
             try fm.copyItem(at: export.url, to: partial)
         } catch {
             try? fm.removeItem(at: partial)
@@ -136,8 +134,9 @@ enum PreImportSnapshots {
             throw ImportSafetyError.snapshotFailed("could not read it back: \(error.localizedDescription)")
         }
         do {
-            if fm.fileExists(atPath: dest.path) { try fm.removeItem(at: dest) }
-            try fm.moveItem(at: partial, to: dest)
+            // A snapshot of the same instant (same millisecond name) is replaced atomically, never deleted first.
+            if fm.fileExists(atPath: dest.path) { _ = try fm.replaceItemAt(dest, withItemAt: partial) }
+            else { try fm.moveItem(at: partial, to: dest) }
         } catch {
             try? fm.removeItem(at: partial)
             throw ImportSafetyError.snapshotFailed("could not put it in place: \(error.localizedDescription)")
@@ -254,11 +253,8 @@ enum RestoreFingerprint {
     }
 
     static func digest(of context: ModelContext) throws -> String {
-        // A directory of its own: the exporter names files by the second, so a scratch export beside the file being restored could overwrite it.
-        let scratchDirectory = FileManager.default.temporaryDirectory.appendingPathComponent("ep_digest_\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: scratchDirectory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: scratchDirectory) }
-        let export = try BackupSnapshotExporter.exportFullBackupJSON(modelContext: context, directory: scratchDirectory)
+        let export = try BackupSnapshotExporter.exportInternal(modelContext: context, purpose: "digest")
+        defer { export.remove() }
         guard var root = try JSONSerialization.jsonObject(with: Data(contentsOf: export.url)) as? [String: Any] else {
             throw ImportSafetyError.snapshotFailed("the export was not a JSON object")
         }

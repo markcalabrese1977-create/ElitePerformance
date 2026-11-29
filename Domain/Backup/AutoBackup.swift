@@ -126,7 +126,10 @@ enum AutoBackupEngine {
             throw AutoBackupError.verifyFailed("counts differ from your data: \(tempSummary.verifiedCounts) vs \(live.verifiedCounts)")
         }
         try fm.createDirectory(at: directory, withIntermediateDirectories: true)
-        let dest = directory.appendingPathComponent(fileName(for: now))
+        // A NEW name, always: a backup that already holds this name (same millisecond) is never overwritten or removed; the next free millisecond is used.
+        var stampDate = now
+        while fm.fileExists(atPath: directory.appendingPathComponent(fileName(for: stampDate)).path) { stampDate = stampDate.addingTimeInterval(0.001) }
+        let dest = directory.appendingPathComponent(fileName(for: stampDate))
         do {
             if coordinated {
                 var coordinationError: NSError?
@@ -149,7 +152,7 @@ enum AutoBackupEngine {
             if let e = error as? AutoBackupError { throw e }
             throw AutoBackupError.verifyFailed(error.localizedDescription)
         }
-        return AutoBackupFile(url: dest, date: now)
+        return AutoBackupFile(url: dest, date: stampDate)
     }
 
     // MARK: Retention
@@ -418,19 +421,17 @@ final class AutoBackupService: ObservableObject {
 
     // Pipeline ---------------------------------------------------------------
 
-    struct Pending { let temp: URL; let live: BackupContentSummary }
+    /// `directory` is the directory this export was made in (removed as a whole when the backup is done); nil for a caller that supplies its own file.
+    struct Pending { let temp: URL; let live: BackupContentSummary; var directory: URL? = nil }
 
-    /// The synchronous half: export the live store to a temp file and note its counts.
+    /// The synchronous half: export the live store to a temp file and note its counts. An internal export: its own directory and a
+    /// timestamp + UUID name, so it can never share a path with another backup, a snapshot, a digest or the user's own Export.
     func export(container: ModelContainer) throws -> Pending {
         let ctx = ModelContext(container)
         let live = try BackupContentSummary.of(store: ctx)
         if live.isEmpty { throw AutoBackupError.emptyStore }
-        let result = try BackupSnapshotExporter.exportFullBackupJSON(modelContext: ctx)
-        // The exporter names files by the second; two backups started in the same second (or the host app's own launch backup
-        // and a test's) would share a temp file and delete each other's. Give this one a unique name.
-        let unique = FileManager.default.temporaryDirectory.appendingPathComponent("ep_auto_\(UUID().uuidString).json")
-        try FileManager.default.moveItem(at: result.url, to: unique)
-        return Pending(temp: unique, live: live)
+        let export = try BackupSnapshotExporter.exportInternal(modelContext: ctx, purpose: "auto")
+        return Pending(temp: export.url, live: live, directory: export.directory)
     }
 
     private func exportLoggingSkip(container: ModelContainer, reason: Reason) -> Pending? {
@@ -449,7 +450,7 @@ final class AutoBackupService: ObservableObject {
     /// per attempt: trigger, destination (iCloud / local), verified or FAILED, and the counts.
     func place(_ pending: Pending, reason: Reason, launchCommit: String?) async throws -> AutoBackupFile {
         isRunning = true
-        defer { isRunning = false; try? FileManager.default.removeItem(at: pending.temp) }
+        defer { isRunning = false; try? FileManager.default.removeItem(at: pending.directory ?? pending.temp) }   // what `export` created: its own directory
         let resolver = resolveDestination
         let availabilityCheck = checkAvailability
         let stamp = now()
