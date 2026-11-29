@@ -2601,8 +2601,16 @@ final class SessionScreenViewModel: ObservableObject {
             weekIndex: session.weekIndex,
             title: title,
             subtitle: subtitle,
-            exercises: exerciseSummaries
+            exercises: exerciseSummaries,
+            comparison: recapComparison(using: context)
         )
+    }
+
+    /// The "vs last time" section: one fetch, then the pure `SessionRecapComparison` (same source as the card's "Last A:" line).
+    func recapComparison(using context: ModelContext) -> SessionRecapComparison? {
+        let all = (try? context.fetch(FetchDescriptor<Session>())) ?? []
+        let custom = (try? context.fetch(FetchDescriptor<CustomExercise>())) ?? []
+        return SessionRecapComparison.make(for: session, allSessions: all, customExercises: custom, unit: loadUnit)
     }
 
     /// The recap's one-time effort note: only at the session where the lifter-level mark first holds (every compound rating in the last 2 sessions is 0).
@@ -3405,6 +3413,8 @@ private struct ChipFlowLayout: Layout {
         let exercises: [SessionRecapExercise]
         /// The one-time lifter-level effort note (nil unless the lifter's ratings are all 0).
         var effortNote: String? = nil
+        /// "vs last time": today against the last same-wave session (display only; nil hides the section).
+        var comparison: SessionRecapComparison? = nil
         
         var exerciseCount: Int {
             exercises.count
@@ -3542,6 +3552,10 @@ private struct ChipFlowLayout: Layout {
                                 .recapCardFrame()
                                 .background(RoundedRectangle(cornerRadius: 20).fill(Color(.systemBackground)))
                                 .accessibilityIdentifier("lifterEffortNote")
+                        }
+
+                        if let comparison = recap.comparison {
+                            RecapComparisonCard(comparison: comparison)
                         }
 
                         // By exercise

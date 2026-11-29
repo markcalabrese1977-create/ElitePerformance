@@ -1357,3 +1357,148 @@ final class LastSameLetterPerformanceTests: XCTestCase {
         try assertWeekTenResolves(ctx: ctx, block: block, calendar: Calendar.current)
     }
 }
+
+// MARK: - Recap "vs last time" (SessionRecapComparison)
+
+/// Display only. The source is the card line's helper family: the same slot filter, the same working-set reader, the same set text.
+final class SessionRecapComparisonTests: XCTestCase {
+
+    private var container: ModelContainer?
+
+    private func makeContext() throws -> ModelContext {
+        let schema = Schema([Session.self, SessionItem.self, MesoBlock.self, UserProfile.self, User.self, CustomExercise.self])
+        let c = try ModelContainer(for: schema, configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none))
+        container = c
+        return ModelContext(c)
+    }
+
+    private func day(_ n: Int) -> Date { Calendar.current.date(byAdding: .day, value: n, to: Date())! }
+
+    private func lift(_ id: String = "bench_press", wave: String? = "a", sets: [(Int, Double)], order: Int = 1,
+                      skip: String? = nil) -> SessionItem {
+        let i = SessionItem(order: order, exerciseId: id, targetReps: 8, targetSets: max(sets.count, 1),
+                            targetRIR: 2, suggestedLoad: sets.first?.1 ?? 0, waveRaw: wave)
+        i.actualReps = sets.map(\.0)
+        i.actualLoads = sets.map(\.1)
+        if let skip {
+            i.actualReps = [0]; i.actualLoads = [0]
+            i.restPausePatternsBySet = [SessionEditSafety.skipMarker]
+            i.setFeedbackBySet = [skip]
+        }
+        return i
+    }
+
+    private func block(_ ctx: ModelContext) -> MesoBlock {
+        let b = MesoBlock(name: "DUP", startDate: day(-60), status: .active, totalWeeks: 10)
+        ctx.insert(b); return b
+    }
+
+    @discardableResult
+    private func session(_ ctx: ModelContext, _ m: MesoBlock, day d: Int, week: Int, label: String = "Legs",
+                         status: SessionStatus = .completed, items: [SessionItem]) -> Session {
+        let s = Session(date: day(d), status: status, weekIndex: week, dayLabel: label, items: items)
+        s.meso = m; ctx.insert(s); return s
+    }
+
+    private func compare(_ s: Session, _ ctx: ModelContext) throws -> SessionRecapComparison? {
+        try ctx.save()
+        return SessionRecapComparison.make(for: s, allSessions: try ctx.fetch(FetchDescriptor<Session>()))
+    }
+
+    func test_waveMatch_aComparesToA_neverB() throws {
+        let ctx = try makeContext(); let m = block(ctx)
+        let a1 = session(ctx, m, day: -20, week: 1, items: [lift(wave: "a", sets: [(5, 300)])])
+        _ = session(ctx, m, day: -13, week: 2, items: [lift(wave: "b", sets: [(8, 250)])])   // newer, but B
+        let now = session(ctx, m, day: 0, week: 3, items: [lift(wave: "a", sets: [(5, 305), (5, 305)])])
+        let c = try XCTUnwrap(try compare(now, ctx))
+        XCTAssertTrue(c.header.hasSuffix("(last A week)"), c.header)
+        XCTAssertEqual(c.lastSets, 1)
+        XCTAssertEqual(c.lines.first?.last, "300 × 5")
+        _ = a1
+    }
+
+    func test_otherDayLabelNeverMatches_andNoMatchHidesTheSection() throws {
+        let ctx = try makeContext(); let m = block(ctx)
+        session(ctx, m, day: -7, week: 1, label: "Push", items: [lift(sets: [(5, 200)])])
+        let now = session(ctx, m, day: 0, week: 2, label: "Legs", items: [lift(sets: [(5, 205)])])
+        XCTAssertNil(try compare(now, ctx))
+    }
+
+    func test_waveless_fallsBackToSameDayLabel() throws {
+        let ctx = try makeContext(); let m = block(ctx)
+        session(ctx, m, day: -14, week: 1, items: [lift(wave: nil, sets: [(10, 100), (10, 100)])])
+        let newer = session(ctx, m, day: -7, week: 2, items: [lift(wave: nil, sets: [(10, 100)])])
+        let now = session(ctx, m, day: 0, week: 3, items: [lift(wave: nil, sets: [(10, 105), (10, 105)])])
+        let c = try XCTUnwrap(try compare(now, ctx))
+        XCTAssertFalse(c.header.contains("(last"), c.header)
+        XCTAssertEqual(c.lastSets, 1, "the most recent same-day session")
+        _ = newer
+    }
+
+    func test_swappedAndNewLift_isNew_andSkippedShowsItsReason() throws {
+        let ctx = try makeContext(); let m = block(ctx)
+        session(ctx, m, day: -7, week: 1, items: [lift("back_squat", sets: [(5, 225)], order: 1), lift("leg_press", sets: [(10, 300)], order: 2)])
+        let now = session(ctx, m, day: 0, week: 2, items: [
+            lift("back_squat", sets: [(5, 235), (5, 235)], order: 1),
+            lift("bench_press", sets: [(8, 100)], order: 2),          // not in last session
+            lift("leg_press", sets: [], order: 3, skip: "soreness"),  // skipped
+        ])
+        let c = try XCTUnwrap(try compare(now, ctx))
+        XCTAssertEqual(c.lines.map(\.delta), ["10 lb heavier", "new", "skipped (soreness)"])
+        XCTAssertEqual(c.lines[1].last, nil)
+        XCTAssertEqual(c.lines[2].last, "300 × 10", "what it did last time is still shown")
+    }
+
+    func test_deltaPriority_setsThenReps_andSame() throws {
+        let ctx = try makeContext(); let m = block(ctx)
+        session(ctx, m, day: -7, week: 1, items: [lift("back_squat", sets: [(5, 225), (5, 225)], order: 1),
+                                                   lift("leg_press", sets: [(10, 300), (10, 300)], order: 2),
+                                                   lift("bench_press", sets: [(8, 100)], order: 3)])
+        let now = session(ctx, m, day: 0, week: 2, items: [lift("back_squat", sets: [(5, 225), (5, 225), (5, 225)], order: 1),
+                                                            lift("leg_press", sets: [(12, 300), (10, 300)], order: 2),
+                                                            lift("bench_press", sets: [(8, 100)], order: 3)])
+        let c = try XCTUnwrap(try compare(now, ctx))
+        XCTAssertEqual(c.lines.map(\.delta), ["1 more set", "2 more reps", "same"])
+        XCTAssertEqual(c.todaySets, 6); XCTAssertEqual(c.lastSets, 5)
+        XCTAssertEqual(c.repsDelta, "7 more reps than last time")
+    }
+
+    func test_bodyweight_isRepsOnly() throws {
+        let ctx = try makeContext(); let m = block(ctx)
+        session(ctx, m, day: -7, week: 1, items: [lift("pull_up", sets: [(6, 0), (5, 0), (5, 0)])])
+        let now = session(ctx, m, day: 0, week: 2, items: [lift("pull_up", sets: [(7, 0), (6, 0), (6, 0)])])
+        let c = try XCTUnwrap(try compare(now, ctx))
+        XCTAssertEqual(c.lines.first?.today, "7·6·6 reps")
+        XCTAssertEqual(c.lines.first?.last, "6·5·5 reps")
+        XCTAssertEqual(c.lines.first?.delta, "3 more reps")
+    }
+
+    func test_sameSourceAsTheCardLine() throws {
+        let ctx = try makeContext(); let m = block(ctx)
+        session(ctx, m, day: -14, week: 1, items: [lift(sets: [(5, 290), (5, 290), (5, 300)])])
+        let last = session(ctx, m, day: -7, week: 2, items: [lift(sets: [(8, 290), (7, 290), (6, 290), (5, 315)])])
+        let target = lift(sets: [(5, 320)])
+        let now = session(ctx, m, day: 0, week: 3, items: [target])
+        try ctx.save()
+        let all = try ctx.fetch(FetchDescriptor<Session>())
+        let card = try XCTUnwrap(LastSameLetterPerformance.find(for: target, in: now, allSessions: all))
+        let c = try XCTUnwrap(SessionRecapComparison.make(for: now, allSessions: all))
+        XCTAssertEqual(card.date, last.date)
+        XCTAssertEqual(LastSameLetterPerformance.lastSession(for: now, allSessions: all)?.session.date, card.date)
+        let body = LastLetterPerformance.body(sets: card.sets, isBodyweight: false, unit: .lb, repSeparator: "·", loadSeparator: " × ")
+        XCTAssertEqual(c.lines.first?.last, body)
+        XCTAssertEqual(card.caption, "Last A: 290 x 8, 7, 6 · 315 x 5")
+        XCTAssertEqual(c.lines.first?.last, "290 × 8·7·6 · 315 × 5")
+    }
+
+    func test_contextLine_showsReadinessAndTheLiftersNote_notTheAppWrittenLabel() throws {
+        let ctx = try makeContext(); let m = block(ctx)
+        session(ctx, m, day: -7, week: 1, items: [lift(sets: [(5, 200)])])
+        let now = session(ctx, m, day: 0, week: 2, items: [lift(sets: [(5, 200)])])
+        XCTAssertNil(try compare(now, ctx)?.context)
+        now.readinessReasonsRaw = [ReadinessReason.poorSleep.rawValue]
+        now.sessionNotes = "Legs A · A wave"          // app-written label: never shown
+        now.items[0].sessionNote = "Left knee tight"
+        XCTAssertEqual(try compare(now, ctx)?.context, "Poor sleep · \(ExerciseCatalog.displayName(for: "bench_press")): Left knee tight")
+    }
+}

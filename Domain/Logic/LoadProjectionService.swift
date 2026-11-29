@@ -516,8 +516,14 @@ struct LastLetterPerformance: Equatable {
     var caption: String { caption(unit: .lb) }
 
     func caption(unit: LoadUnit) -> String {
+        "Last \(letter): \(Self.body(sets: sets, isBodyweight: isBodyweight, unit: unit, repSeparator: ", "))"
+    }
+
+    /// The set text both the card caption and the recap comparison show: "315 x 5, 6, 5, 5", a load change starts a new group
+    /// ("290 x 8, 7, 6 · 315 x 5"), bodyweight "5, 5, 5, 5 reps". One function, so the two can never disagree.
+    static func body(sets: [SetEntry], isBodyweight: Bool, unit: LoadUnit, repSeparator: String, loadSeparator: String = " x ") -> String {
         if isBodyweight {
-            return "Last \(letter): \(sets.map { String($0.reps) }.joined(separator: ", ")) reps"
+            return "\(sets.map { String($0.reps) }.joined(separator: repSeparator)) reps"
         }
         var groups: [(load: Double, reps: [Int])] = []
         for s in sets {
@@ -527,10 +533,9 @@ struct LastLetterPerformance: Equatable {
                 groups.append((s.load, [s.reps]))
             }
         }
-        let body = groups
-            .map { "\(Self.formatLoad($0.load, unit: unit)) x \($0.reps.map(String.init).joined(separator: ", "))" }
+        return groups
+            .map { "\(formatLoad($0.load, unit: unit))\(loadSeparator)\($0.reps.map(String.init).joined(separator: repSeparator))" }
             .joined(separator: " · ")
-        return "Last \(letter): \(body)"
     }
 
     private static func formatLoad(_ v: Double, unit: LoadUnit) -> String {
@@ -539,6 +544,41 @@ struct LastLetterPerformance: Equatable {
 }
 
 enum LastSameLetterPerformance {
+
+    /// The one slot filter: completed, not `session` itself, earlier, same block, same trimmed dayLabel. The card line (`find`)
+    /// and the recap comparison (`lastSession`) both use it.
+    static func isEarlierCompletedSameSlot(_ candidate: Session, of session: Session, mesoID: PersistentIdentifier?, day: String) -> Bool {
+        candidate.status == .completed
+            && candidate.persistentModelID != session.persistentModelID
+            && candidate.date < session.date
+            && candidate.meso?.persistentModelID == mesoID
+            && (candidate.dayLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines) == day
+    }
+
+    /// The wave letter a session is "in": the first non-deload letter on its items (what the Today header shows). Nil = waveless.
+    static func sessionWave(of session: Session) -> String? {
+        for item in session.items {
+            if let w = item.waveRaw?.trimmingCharacters(in: .whitespaces).lowercased(), !w.isEmpty, w != "deload" { return w }
+        }
+        return nil
+    }
+
+    /// The most recent earlier completed session in the same slot (block + dayLabel) that ran the same wave letter on at least one item
+    /// (waveless session: any same-slot session). Same filter as `find`; a maintenance block has no wave letters, so it falls to the
+    /// waveless rule. Nil when nothing matches.
+    static func lastSession(for session: Session, allSessions: [Session]) -> (session: Session, wave: String?)? {
+        let day = (session.dayLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !day.isEmpty else { return nil }
+        let wave = sessionWave(of: session)
+        let mesoID = session.meso?.persistentModelID
+        var best: Session?
+        for candidate in allSessions where isEarlierCompletedSameSlot(candidate, of: session, mesoID: mesoID, day: day) {
+            if let wave, !candidate.items.contains(where: { $0.waveRaw?.trimmingCharacters(in: .whitespaces).lowercased() == wave }) { continue }
+            if let b = best, b.date >= candidate.date { continue }
+            best = candidate
+        }
+        return best.map { ($0, wave) }
+    }
 
     /// The most recent EARLIER completed exposure of `item` (in `session`) with the same meso,
     /// trimmed dayLabel, wave letter on the matched item, and canonical exerciseId. Nil when the
@@ -561,12 +601,7 @@ enum LastSameLetterPerformance {
 
         var best: (session: Session, sets: [LastLetterPerformance.SetEntry])?
         for candidate in allSessions {
-            guard candidate.status == .completed,
-                  candidate.persistentModelID != session.persistentModelID,
-                  candidate.date < session.date,
-                  candidate.meso?.persistentModelID == mesoID,
-                  (candidate.dayLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines) == day
-            else { continue }
+            guard isEarlierCompletedSameSlot(candidate, of: session, mesoID: mesoID, day: day) else { continue }
             if let b = best, b.session.date >= candidate.date { continue }
 
             // The MATCHED item's own wave decides — never the session's first item.
@@ -826,5 +861,169 @@ enum HistorySeedLoad {
             bodyWeight: profile?.bodyWeight,
             customExercises: custom
         )
+    }
+}
+
+// MARK: - Recap comparison (display only)
+
+
+/// The recap's "vs last time" section: today's session against the most recent completed session in the same slot and wave
+/// (display only: nothing here writes anything or feeds a decision).
+///
+/// Source: `LastSameLetterPerformance.lastSession`, which shares its slot filter (`isEarlierCompletedSameSlot`) with the
+/// "Last A: …" card line, and the sets are read with the card's `workingSets(of:)` and printed with its `body(...)`. So the
+/// two can never disagree about which session or which sets "last" means.
+struct SessionRecapComparison: Equatable {
+
+    struct Line: Equatable, Identifiable {
+        let exerciseId: String
+        let name: String
+        /// Today: "315 × 5·6·5·5", or "skipped (soreness)", or "5·5·5 reps" for a bodyweight lift.
+        let today: String
+        /// Last time, same shape. Nil when the lift was not in the last session ("new").
+        let last: String?
+        /// One plain phrase: "10 lb heavier", "1 more set", "2 fewer reps", "same", "new", "skipped (pain)".
+        let delta: String
+        var id: String { exerciseId }
+    }
+
+    /// "vs Legs · Nov 22 (last A week)"; waveless: "vs Legs · Nov 22".
+    let header: String
+    let todaySets: Int
+    let lastSets: Int
+    let todayReps: Int
+    let lastReps: Int
+    let lines: [Line]
+    /// Readiness reasons and the session note, when either is present.
+    let context: String?
+
+    /// "6 more reps than last time" / "3 fewer reps than last time" / "same reps as last time".
+    var repsDelta: String {
+        let d = todayReps - lastReps
+        if d == 0 { return "same reps as last time" }
+        return "\(abs(d)) \(d > 0 ? "more" : "fewer") rep\(abs(d) == 1 ? "" : "s") than last time"
+    }
+
+    static func make(
+        for session: Session,
+        allSessions: [Session],
+        customExercises: [CustomExercise] = [],
+        unit: LoadUnit = .lb,
+        calendar: Calendar = .current
+    ) -> SessionRecapComparison? {
+        guard let (last, wave) = LastSameLetterPerformance.lastSession(for: session, allSessions: allSessions) else { return nil }
+
+        var lines: [Line] = []
+        var seen = Set<String>()
+        let fmt = LoadFormatter(unit: unit)
+
+        for item in session.items.sorted(by: { $0.order < $1.order }) {
+            let canonical = ExerciseCatalog.canonicalExerciseId(for: item.exerciseId)
+            guard seen.insert(canonical).inserted else { continue }
+            let isBW = ExerciseCatalog.isBodyweight(exerciseId: item.exerciseId, customExercises: customExercises)
+            let name = item.exerciseNameSnapshot ?? ExerciseCatalog.displayName(for: item.exerciseId)
+            let today = LastSameLetterPerformance.workingSets(of: item, isBodyweight: isBW)
+
+            // Last time's item: the same lift, on the wave the card line uses (its OWN wave), with logged sets.
+            var lastSetsForLift: [LastLetterPerformance.SetEntry]?
+            for c in last.items where ExerciseCatalog.canonicalExerciseId(for: c.exerciseId) == canonical {
+                if let wave, c.waveRaw?.trimmingCharacters(in: .whitespaces).lowercased() != wave { continue }
+                let s = LastSameLetterPerformance.workingSets(of: c, isBodyweight: isBW)
+                if !s.isEmpty { lastSetsForLift = s; break }
+            }
+
+            if today.isEmpty {
+                // Never logged: not part of the recap. Skipped: shown with its reason.
+                guard let reason = skipReason(of: item) else { continue }
+                let text = "skipped (\(reason))"
+                lines.append(Line(exerciseId: item.exerciseId, name: name, today: text,
+                                  last: lastSetsForLift.map { setsText(of: $0, isBW: isBW, unit: unit) }, delta: text))
+                continue
+            }
+
+            let todayText = setsText(of: today, isBW: isBW, unit: unit)
+
+            guard let lastForLift = lastSetsForLift else {
+                lines.append(Line(exerciseId: item.exerciseId, name: name, today: todayText, last: nil, delta: "new"))
+                continue
+            }
+
+            // One plain delta: load (loaded lifts) → sets → reps → same.
+            var delta = "same"
+            let loadDiff = (today.map(\.load).max() ?? 0) - (lastForLift.map(\.load).max() ?? 0)
+            let setDiff = today.count - lastForLift.count
+            let repDiff = today.reduce(0) { $0 + $1.reps } - lastForLift.reduce(0) { $0 + $1.reps }
+            if !isBW, abs(loadDiff) > 0.0001 {
+                delta = "\(fmt.number(abs(loadDiff))) \(unit.label) \(loadDiff > 0 ? "heavier" : "lighter")"
+            } else if !isBW, setDiff != 0 {
+                delta = "\(abs(setDiff)) \(setDiff > 0 ? "more" : "fewer") set\(abs(setDiff) == 1 ? "" : "s")"
+            } else if repDiff != 0 {
+                delta = "\(abs(repDiff)) \(repDiff > 0 ? "more" : "fewer") rep\(abs(repDiff) == 1 ? "" : "s")"
+            }
+            lines.append(Line(exerciseId: item.exerciseId, name: name, today: todayText,
+                              last: setsText(of: lastForLift, isBW: isBW, unit: unit), delta: delta))
+        }
+
+        // The totals of last time: its whole session (every lift it logged), not only the lifts also done today.
+        var lastSets = 0, lastReps = 0
+        for c in last.items {
+            let isBW = ExerciseCatalog.isBodyweight(exerciseId: c.exerciseId, customExercises: customExercises)
+            let s = LastSameLetterPerformance.workingSets(of: c, isBodyweight: isBW)
+            lastSets += s.count
+            lastReps += s.reduce(0) { $0 + $1.reps }
+        }
+        let todayTotals = totals(of: session, customExercises: customExercises)
+
+        let day = (session.dayLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let df = DateFormatter()
+        df.calendar = calendar; df.timeZone = calendar.timeZone
+        df.setLocalizedDateFormatFromTemplate("MMMd")
+        var header = "vs \(day) · \(df.string(from: last.date))"
+        if let wave { header += " (last \(wave.uppercased()) week)" }
+
+        return SessionRecapComparison(
+            header: header, todaySets: todayTotals.sets, lastSets: lastSets, todayReps: todayTotals.reps, lastReps: lastReps,
+            lines: lines, context: contextLine(for: session)
+        )
+    }
+
+    // MARK: - Pieces
+
+    private static func totals(of session: Session, customExercises: [CustomExercise]) -> (sets: Int, reps: Int) {
+        var sets = 0, reps = 0
+        for i in session.items {
+            let isBW = ExerciseCatalog.isBodyweight(exerciseId: i.exerciseId, customExercises: customExercises)
+            let s = LastSameLetterPerformance.workingSets(of: i, isBodyweight: isBW)
+            sets += s.count
+            reps += s.reduce(0) { $0 + $1.reps }
+        }
+        return (sets, reps)
+    }
+
+    /// "315 × 5·6·5·5" (a load change starts a new group); bodyweight "5·5·5 reps".
+    private static func setsText(of sets: [LastLetterPerformance.SetEntry], isBW: Bool, unit: LoadUnit) -> String {
+        LastLetterPerformance.body(sets: sets, isBodyweight: isBW, unit: unit, repSeparator: "·", loadSeparator: " × ")
+    }
+
+    /// The reason of the first skipped row ("pain", "soreness", …), "skipped" text when the row has none; nil when no row was skipped.
+    private static func skipReason(of item: SessionItem) -> String? {
+        guard let i = item.restPausePatternsBySet.firstIndex(of: SessionEditSafety.skipMarker) else { return nil }
+        let raw = item.setFeedbackBySet.indices.contains(i) ? item.setFeedbackBySet[i] : ""
+        return raw.isEmpty ? "no reason given" : raw
+    }
+
+    private static func contextLine(for session: Session) -> String? {
+        var parts: [String] = session.readinessReasons.map(\.label)
+        if session.shortOnTime == true { parts.append("Short on time") }
+        var out = parts.isEmpty ? "" : parts.joined(separator: ", ")
+        // The lifter's own per-exercise notes (`SessionItem.sessionNote`). `Session.sessionNotes` is app-written ("Legs A · A wave"):
+        // provenance, never shown as the lifter's note.
+        for item in session.items.sorted(by: { $0.order < $1.order }) {
+            let note = (item.sessionNote ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !note.isEmpty else { continue }
+            let name = item.exerciseNameSnapshot ?? ExerciseCatalog.displayName(for: item.exerciseId)
+            out += (out.isEmpty ? "" : " · ") + "\(name): \(note)"
+        }
+        return out.isEmpty ? nil : out
     }
 }

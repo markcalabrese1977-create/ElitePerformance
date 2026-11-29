@@ -275,6 +275,14 @@ private struct HistoryDayDetailView: View {
         fetchSourceSession()
     }
 
+    /// "vs last time" against the last same-wave session (display only; nil hides the card).
+    private var comparison: SessionRecapComparison? {
+        guard let s = sourceSession, s.status == .completed else { return nil }
+        let all = (try? context.fetch(FetchDescriptor<Session>())) ?? []
+        let custom = (try? context.fetch(FetchDescriptor<CustomExercise>())) ?? []
+        return SessionRecapComparison.make(for: s, allSessions: all, customExercises: custom, unit: unit)
+    }
+
     private func waveDisplayName(from raw: String?) -> String? {
         WaveLabels.display(forRaw: raw, meso: sourceSession?.meso)
     }
@@ -460,6 +468,10 @@ private struct HistoryDayDetailView: View {
             VStack(spacing: 16) {
                 headerCard
                 workoutMetricsCard
+
+                if let comparison = comparison {
+                    RecapComparisonCard(comparison: comparison)
+                }
 
                 if let s = sourceSession {
                     NavigationLink {

@@ -32,3 +32,71 @@ enum RecapDuration {
         return h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%d:%02d", m, s)
     }
 }
+
+
+/// "vs last time" (see `SessionRecapComparison`): plain text, no colour coding, no arrows. At accessibility sizes every pair stacks
+/// (label above value, the way the recap stats do) and every line wraps instead of truncating.
+struct RecapComparisonCard: View {
+    let comparison: SessionRecapComparison
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    @ViewBuilder
+    private func pair(_ label: String, _ value: String) -> some View {
+        if typeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(label).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Text(value).font(.subheadline).fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            HStack(alignment: .firstTextBaseline) {
+                Text(label).font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Text(value).font(.subheadline)
+            }
+        }
+    }
+
+    var body: some View {
+        let c = comparison
+        VStack(alignment: .leading, spacing: 8) {
+            Text(c.header)
+                .font(.headline)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("recapComparisonHeader")
+            pair("Sets", "\(c.todaySets) (last \(c.lastSets))")
+            pair("Reps", "\(c.todayReps) (last \(c.lastReps))")
+            Text(c.repsDelta)
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if let context = c.context {
+                Text(context)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("recapComparisonContext")
+            }
+            Divider()
+            ForEach(c.lines) { line in
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(line.name).font(.body).fixedSize(horizontal: false, vertical: true)
+                    Text("Today: \(line.today)").font(.caption).fixedSize(horizontal: false, vertical: true)
+                    if let last = line.last {
+                        Text("Last: \(last)").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                    if line.delta != line.today {
+                        Text(line.delta).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(.vertical, 4)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityElement(children: .combine)
+            }
+        }
+        .padding()
+        .recapCardFrame()
+        .background(RoundedRectangle(cornerRadius: 20).fill(Color(.systemBackground)))
+        .accessibilityIdentifier("recapComparisonCard")
+    }
+}
