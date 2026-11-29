@@ -693,7 +693,7 @@ private struct HistoryDayDetailView: View {
                         }
 
                         if let note = ex.executionNote {
-                            Text(note)
+                            Text("\(NoteFields.programNoteLabel): \(note)")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                                 .italic()

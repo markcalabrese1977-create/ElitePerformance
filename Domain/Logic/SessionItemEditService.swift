@@ -549,6 +549,12 @@ struct NoteFields: Equatable {
         return nil
     }
 
+    /// The label the session card and History put before the program's own note, so it is never mistaken for the lifter's note.
+    static let programNoteLabel = "Program note"
+
+    /// `displayed` with its label: "Program note: Last set to failure."
+    var displayedWithLabel: String? { displayed.map { "\(Self.programNoteLabel): \($0)" } }
+
     static func applying(_ note: String, to item: SessionItem) -> NoteFields {
         let text = note.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.isEmpty { return NoteFields(intensifier: nil, prescription: nil) }

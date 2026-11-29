@@ -654,7 +654,7 @@ private struct SessionExerciseCardView: View {
     }
 
     private var executionNoteLine: String? {
-        NoteFields(intensifier: exercise.intensifierNotes, prescription: exercise.prescriptionNotes).displayed
+        NoteFields(intensifier: exercise.intensifierNotes, prescription: exercise.prescriptionNotes).displayedWithLabel
     }
 
     private func shouldShowSet(_ set: UISessionSet) -> Bool {

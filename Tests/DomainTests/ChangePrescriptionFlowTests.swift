@@ -594,6 +594,8 @@ final class NoteChangeTests: XCTestCase {
 
     func test_sessionScreenUsesTheSameDisplayRule() {
         XCTAssertEqual(NoteFields(intensifier: " I ", prescription: "R").displayed, "I")
+        XCTAssertEqual(NoteFields(intensifier: " I ", prescription: "R").displayedWithLabel, "Program note: I", "the program's own note is labelled")
+        XCTAssertNil(NoteFields(intensifier: nil, prescription: " ").displayedWithLabel, "no note, no label")
         XCTAssertEqual(NoteFields(intensifier: "  ", prescription: " R ").displayed, "R")
         XCTAssertNil(NoteFields(intensifier: nil, prescription: "  ").displayed)
     }
