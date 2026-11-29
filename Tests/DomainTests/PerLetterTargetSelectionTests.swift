@@ -1444,9 +1444,9 @@ final class SessionRecapComparisonTests: XCTestCase {
             lift("leg_press", sets: [], order: 3, skip: "soreness"),  // skipped
         ])
         let c = try XCTUnwrap(try compare(now, ctx))
-        XCTAssertEqual(c.lines.map(\.delta), ["10 lb heavier", "new", "skipped (soreness)"])
-        // Totals: only the lift logged in both sessions (back squat 2 sets / 10 reps vs 1 set / 5 reps).
-        XCTAssertEqual([c.todaySets, c.todayReps, c.lastSets, c.lastReps], [2, 10, 1, 5])
+        XCTAssertEqual(c.lines.map(\.delta), ["10 lb heavier · same reps", "new", "skipped (soreness)"])
+        // Totals: only the lift logged in both sessions (back squat 2 sets vs 1; the matched set is 5 reps vs 5).
+        XCTAssertEqual([c.todaySets, c.lastSets, c.matchedTodayReps, c.matchedLastReps, c.extraSets], [2, 1, 5, 5, 1])
         XCTAssertEqual(c.excludes, "(excludes: \(ExerciseCatalog.displayName(for: "bench_press")) — new; \(ExerciseCatalog.displayName(for: "leg_press")) — skipped)")
         XCTAssertEqual(c.lines[1].last, nil)
         XCTAssertEqual(c.lines[2].last, "300 × 10", "what it did last time is still shown")
@@ -1461,9 +1461,10 @@ final class SessionRecapComparisonTests: XCTestCase {
                                                             lift("leg_press", sets: [(12, 300), (10, 300)], order: 2),
                                                             lift("bench_press", sets: [(8, 100)], order: 3)])
         let c = try XCTUnwrap(try compare(now, ctx))
-        XCTAssertEqual(c.lines.map(\.delta), ["1 more set", "2 more reps", "same"])
+        XCTAssertEqual(c.lines.map(\.delta), ["same reps · 1 more set", "2 more reps on matched sets", "same reps"])
         XCTAssertEqual(c.todaySets, 6); XCTAssertEqual(c.lastSets, 5)
-        XCTAssertEqual(c.repsDelta, "7 more reps than last time")
+        XCTAssertEqual(c.matchedLine, "Matched sets: 40 reps (last 38) — 2 more")
+        XCTAssertEqual(c.extraLine, "Extra today: 1 set")
         XCTAssertNil(c.excludes)
     }
 
@@ -1474,7 +1475,7 @@ final class SessionRecapComparisonTests: XCTestCase {
         let c = try XCTUnwrap(try compare(now, ctx))
         XCTAssertEqual(c.lines.first?.today, "7·6·6 reps")
         XCTAssertEqual(c.lines.first?.last, "6·5·5 reps")
-        XCTAssertEqual(c.lines.first?.delta, "3 more reps")
+        XCTAssertEqual(c.lines.first?.delta, "3 more reps on matched sets")
     }
 
     func test_sameSourceAsTheCardLine() throws {
@@ -1540,5 +1541,32 @@ final class SessionRecapComparisonTests: XCTestCase {
         XCTAssertEqual(AddedSessionLabel.next(existing: ["Extra Session"]), "Extra Session 2")
         XCTAssertEqual(AddedSessionLabel.next(existing: ["Extra Session", " extra session 2 "]), "Extra Session 3")
         XCTAssertEqual(AddedSessionLabel.next(existing: ["Extra Session", "Extra Session 3"]), "Extra Session 2", "the first free number")
+    }
+
+    /// Mark's Nov 28 Legs A shape: extra sets must not pass for more reps.
+    func test_matchedSets_extraSetsAreCountedSeparately() throws {
+        let ctx = try makeContext(); let m = block(ctx)
+        session(ctx, m, day: -7, week: 1, items: [
+            lift("lying_leg_curl", sets: [(10, 135), (9, 135)], order: 1),
+            lift("leg_press", sets: [(8, 465), (8, 465), (8, 465), (8, 465)], order: 2),
+            lift("leg_extension", sets: [(13, 225), (14, 225)], order: 3),
+            lift("seated_calf_raise", sets: [(12, 421), (12, 421), (12, 421)], order: 4)])
+        let now = session(ctx, m, day: 0, week: 2, items: [
+            lift("lying_leg_curl", sets: [(7, 135), (8, 135), (8, 135)], order: 1),
+            lift("leg_press", sets: [], order: 2, skip: "soreness"),
+            lift("leg_extension", sets: [(10, 225), (10, 225), (10, 225)], order: 3),
+            lift("seated_calf_raise", sets: [(12, 426), (12, 426), (12, 426)], order: 4)])
+        let c = try XCTUnwrap(try compare(now, ctx))
+        XCTAssertEqual([c.todaySets, c.lastSets], [9, 7])
+        XCTAssertEqual(c.matchedLine, "Matched sets: 71 reps (last 82) — 11 fewer")
+        XCTAssertEqual(c.extraLine, "Extra today: 2 sets")
+        XCTAssertEqual(c.lines.map(\.delta), ["4 fewer reps on matched sets · 1 more set", "skipped (soreness)",
+                                              "7 fewer reps on matched sets · 1 more set", "5 lb heavier · same reps"])
+        XCTAssertEqual(c.excludes, "(excludes: \(ExerciseCatalog.displayName(for: "leg_press")) — skipped)")
+        // Fewer sets today: counted on its own line, never folded into reps.
+        let fewer = session(ctx, m, day: 3, week: 3, items: [lift("lying_leg_curl", sets: [(10, 135)], order: 1)])
+        let d = try XCTUnwrap(try compare(fewer, ctx))
+        XCTAssertEqual(d.extraLine, "2 fewer sets")
+        XCTAssertEqual(d.matchedLine, "Matched sets: 10 reps (last 7) — 3 more")
     }
 }

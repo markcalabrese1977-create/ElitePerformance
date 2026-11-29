@@ -65,11 +65,16 @@ struct RecapComparisonCard: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("recapComparisonHeader")
             pair("Sets", "\(c.todaySets) (last \(c.lastSets))")
-            pair("Reps", "\(c.todayReps) (last \(c.lastReps))")
-            Text(c.repsDelta)
+            Text(c.matchedLine)
                 .font(.subheadline)
-                .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("recapComparisonMatched")
+            if let extra = c.extraLine {
+                Text(extra)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if let excludes = c.excludes {
                 Text(excludes)
                     .font(.footnote)

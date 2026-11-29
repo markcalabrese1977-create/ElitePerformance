@@ -891,8 +891,12 @@ struct SessionRecapComparison: Equatable {
     let header: String
     let todaySets: Int
     let lastSets: Int
-    let todayReps: Int
-    let lastReps: Int
+    /// Reps on MATCHED sets only: set i today against set i last time, for i up to the smaller count of each lift logged in both
+    /// sessions. An extra or a missing set never enters these (it is counted in `extraSets`).
+    let matchedTodayReps: Int
+    let matchedLastReps: Int
+    /// Today's set count minus last time's, over the lifts logged in both sessions (positive = extra sets today).
+    let extraSets: Int
     let lines: [Line]
     /// "(excludes: Single Leg Press — skipped)": lifts listed below but left out of the totals (skipped today, or new since last time).
     /// The totals compare only lifts logged in both sessions. Nil when nothing was left out.
@@ -900,11 +904,18 @@ struct SessionRecapComparison: Equatable {
     /// Readiness reasons and the session note, when either is present.
     let context: String?
 
-    /// "6 more reps than last time" / "3 fewer reps than last time" / "same reps as last time".
-    var repsDelta: String {
-        let d = todayReps - lastReps
-        if d == 0 { return "same reps as last time" }
-        return "\(abs(d)) \(d > 0 ? "more" : "fewer") rep\(abs(d) == 1 ? "" : "s") than last time"
+    /// "Matched sets: 71 reps (last 82) — 11 fewer" / "— 4 more" / "— same".
+    var matchedLine: String {
+        let d = matchedTodayReps - matchedLastReps
+        let tail = d == 0 ? "same" : "\(abs(d)) \(d > 0 ? "more" : "fewer")"
+        return "Matched sets: \(matchedTodayReps) reps (last \(matchedLastReps)) — \(tail)"
+    }
+
+    /// "Extra today: 2 sets" / "1 fewer set" / nil when the set counts are equal.
+    var extraLine: String? {
+        if extraSets > 0 { return "Extra today: \(extraSets) set\(extraSets == 1 ? "" : "s")" }
+        if extraSets < 0 { return "\(-extraSets) fewer set\(extraSets == -1 ? "" : "s")" }
+        return nil
     }
 
     static func make(
@@ -920,7 +931,7 @@ struct SessionRecapComparison: Equatable {
         var seen = Set<String>()
         let fmt = LoadFormatter(unit: unit)
         // Totals: only lifts logged in BOTH sessions, so a skipped or new lift cannot swing them.
-        var todaySets = 0, todayReps = 0, lastSets = 0, lastReps = 0
+        var todaySets = 0, lastSets = 0, matchedToday = 0, matchedLast = 0, extra = 0
         var left: [String] = []
 
         for item in session.items.sorted(by: { $0.order < $1.order }) {
@@ -955,21 +966,25 @@ struct SessionRecapComparison: Equatable {
                 left.append("\(name) — new")
                 continue
             }
-            todaySets += today.count; todayReps += today.reduce(0) { $0 + $1.reps }
-            lastSets += lastForLift.count; lastReps += lastForLift.reduce(0) { $0 + $1.reps }
+            todaySets += today.count; lastSets += lastForLift.count
+            let matched = min(today.count, lastForLift.count)
+            let matchedTodayLift = today.prefix(matched).reduce(0) { $0 + $1.reps }
+            let matchedLastLift = lastForLift.prefix(matched).reduce(0) { $0 + $1.reps }
+            matchedToday += matchedTodayLift; matchedLast += matchedLastLift
+            extra += today.count - lastForLift.count
 
-            // One plain delta: load (loaded lifts) → sets → reps → same.
-            var delta = "same"
+            // Up to two deltas, in this order: load change, reps on matched sets (always: "same reps" when equal), set count.
+            // Bodyweight: reps only.
+            var deltas: [String] = []
             let loadDiff = (today.map(\.load).max() ?? 0) - (lastForLift.map(\.load).max() ?? 0)
-            let setDiff = today.count - lastForLift.count
-            let repDiff = today.reduce(0) { $0 + $1.reps } - lastForLift.reduce(0) { $0 + $1.reps }
             if !isBW, abs(loadDiff) > 0.0001 {
-                delta = "\(fmt.number(abs(loadDiff))) \(unit.label) \(loadDiff > 0 ? "heavier" : "lighter")"
-            } else if !isBW, setDiff != 0 {
-                delta = "\(abs(setDiff)) \(setDiff > 0 ? "more" : "fewer") set\(abs(setDiff) == 1 ? "" : "s")"
-            } else if repDiff != 0 {
-                delta = "\(abs(repDiff)) \(repDiff > 0 ? "more" : "fewer") rep\(abs(repDiff) == 1 ? "" : "s")"
+                deltas.append("\(fmt.number(abs(loadDiff))) \(unit.label) \(loadDiff > 0 ? "heavier" : "lighter")")
             }
+            let repDiff = matchedTodayLift - matchedLastLift
+            deltas.append(repDiff == 0 ? "same reps" : "\(abs(repDiff)) \(repDiff > 0 ? "more" : "fewer") rep\(abs(repDiff) == 1 ? "" : "s") on matched sets")
+            let setDiff = today.count - lastForLift.count
+            if !isBW, setDiff != 0 { deltas.append("\(abs(setDiff)) \(setDiff > 0 ? "more" : "fewer") set\(abs(setDiff) == 1 ? "" : "s")") }
+            let delta = deltas.prefix(2).joined(separator: " · ")
             lines.append(Line(exerciseId: item.exerciseId, name: name, today: todayText,
                               last: setsText(of: lastForLift, isBW: isBW, unit: unit), delta: delta))
         }
@@ -982,7 +997,7 @@ struct SessionRecapComparison: Equatable {
         if let wave { header += " (last \(wave.uppercased()) week)" }
 
         return SessionRecapComparison(
-            header: header, todaySets: todaySets, lastSets: lastSets, todayReps: todayReps, lastReps: lastReps,
+            header: header, todaySets: todaySets, lastSets: lastSets, matchedTodayReps: matchedToday, matchedLastReps: matchedLast, extraSets: extra,
             lines: lines, excludes: left.isEmpty ? nil : "(excludes: \(left.joined(separator: "; ")))", context: contextLine(for: session)
         )
     }
