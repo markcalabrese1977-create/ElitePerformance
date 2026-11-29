@@ -495,6 +495,27 @@ private struct HistoryDayDetailView: View {
 
     // MARK: - Cards
 
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    /// One label/value pair: label left and value right by default; stacked (the value on one line, the label free to wrap) at
+    /// accessibility sizes.
+    @ViewBuilder
+    private func statLine(_ label: String, _ value: String, valueFont: Font = .caption) -> some View {
+        if typeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(label).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Text(value).font(valueFont).lineLimit(1).minimumScaleFactor(0.8)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            HStack {
+                Text(label).font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Text(value).font(valueFont)
+            }
+        }
+    }
+
     private var headerCard: some View {
         let historyLabel = history.dayLabelSnapshot?.trimmingCharacters(in: .whitespacesAndNewlines)
         let sessionLabel = sourceSession?.dayLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -523,41 +544,43 @@ private struct HistoryDayDetailView: View {
 
             Divider()
 
-            HStack {
-                VStack(alignment: .leading) {
-                    Text("Exercises").font(.caption).foregroundStyle(.secondary)
-                    Text("\(history.totalExercises)").font(.headline)
+            // Accessibility text sizes: every stat becomes a label line over a value line (the recap's `statLine` rule), never
+            // columns that hyphenate or squeeze.
+            if typeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 12) {
+                    statLine("Exercises", "\(history.totalExercises)", valueFont: .headline)
+                    statLine("Sets completed", "\(history.totalSets)", valueFont: .headline)
+                    statLine("Total volume", LoadFormatter(unit: unit).volumeIntGrouped(history.totalVolume), valueFont: .headline)
                 }
+            } else {
+                HStack {
+                    VStack(alignment: .leading) {
+                        Text("Exercises").font(.caption).foregroundStyle(.secondary)
+                        Text("\(history.totalExercises)").font(.headline)
+                    }
 
-                Spacer()
+                    Spacer()
 
-                VStack(alignment: .leading) {
-                    Text("Sets completed").font(.caption).foregroundStyle(.secondary)
-                    Text("\(history.totalSets)").font(.headline)
-                }
+                    VStack(alignment: .leading) {
+                        Text("Sets completed").font(.caption).foregroundStyle(.secondary)
+                        Text("\(history.totalSets)").font(.headline)
+                    }
 
-                Spacer()
+                    Spacer()
 
-                VStack(alignment: .leading) {
-                    Text("Total volume").font(.caption).foregroundStyle(.secondary)
-                    Text(LoadFormatter(unit: unit).volumeIntGrouped(history.totalVolume)).font(.headline)
+                    VStack(alignment: .leading) {
+                        Text("Total volume").font(.caption).foregroundStyle(.secondary)
+                        Text(LoadFormatter(unit: unit).volumeIntGrouped(history.totalVolume)).font(.headline)
+                    }
                 }
             }
 
             if let mechLoad = history.mechanicalLoad, mechLoad > 0 {
-                HStack {
-                    Text("Mechanical load").font(.caption).foregroundStyle(.secondary)
-                    Spacer()
-                    Text(LoadFormatter(unit: unit).whole(mechLoad)).font(.caption)
-                }
+                statLine("Mechanical load", LoadFormatter(unit: unit).whole(mechLoad))
             }
 
             if totalReps > 0 {
-                HStack {
-                    Text("Total reps").font(.caption).foregroundStyle(.secondary)
-                    Spacer()
-                    Text("\(totalReps)").font(.caption)
-                }
+                statLine("Total reps", "\(totalReps)")
             }
         }
         .padding()
