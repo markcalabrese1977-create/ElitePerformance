@@ -69,4 +69,20 @@ final class CoachingEngineTests: XCTestCase {
         XCTAssertNotNil(result)
         XCTAssertEqual(result?.nextSuggestedLoad, 100)
     }
+
+    /// "in range" is only said when every working set reached the bottom of the range; the hold (the decision) is the same either way.
+    func testInRangeIsNeverSaidWhenASetWasBelowTheBottom() {
+        func rec(_ reps: [Int]) -> CoachingRecommendation? {
+            let i = item(reps: reps, loads: [100, 100, 100], rirs: [2, 2, 2], targetReps: 10)
+            i.repMin = 8; i.repMax = 12
+            return CoachingEngine.recommend(for: i)
+        }
+        let clean = rec([10, 10, 9])
+        XCTAssertTrue(clean?.message.contains("in range") == true, clean?.message ?? "nil")
+        let oneLow = rec([10, 10, 7])
+        XCTAssertNotNil(oneLow)
+        XCTAssertFalse(oneLow?.message.contains("in range") == true, oneLow?.message ?? "nil")
+        XCTAssertEqual(oneLow?.nextSuggestedLoad, 100, "the decision is unchanged: a hold")
+        XCTAssertTrue(oneLow?.message.contains("1 working set was under the bottom (8 reps)") == true, oneLow?.message ?? "nil")
+    }
 }

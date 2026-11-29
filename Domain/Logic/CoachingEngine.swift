@@ -1048,9 +1048,20 @@ struct CoachingEngine {
             if isCompoundLift && !isProgressionExempt {
                 return CoachingRecommendation(message: totalsLine("hold") + holdLanding(baseLoad), nextSuggestedLoad: baseLoad)
             }
-            let msg = isProgressionExempt
-                ? "In range at the target effort. Load is fixed on this exercise: keep it where it is, and change it yourself when you're ready."
-                : "On target and in range — hold \(LoadFormatter(unit: unit).oneDecimal(baseLoad)). Hit the top of your range (\(repMax)) on all working sets to earn the increase; climb your reps next session."
+            // "In range" is only said when EVERY working set reached the bottom of the range; one set under it gets its own wording
+            // (the hold itself is the same either way).
+            let belowMin = primaryReps.filter { $0 < repMin }.count
+            let msg: String
+            if belowMin == 0 {
+                msg = isProgressionExempt
+                    ? "In range at the target effort. Load is fixed on this exercise: keep it where it is, and change it yourself when you're ready."
+                    : "On target and in range — hold \(LoadFormatter(unit: unit).oneDecimal(baseLoad)). Hit the top of your range (\(repMax)) on all working sets to earn the increase; climb your reps next session."
+            } else {
+                let sets = belowMin == 1 ? "1 working set was" : "\(belowMin) working sets were"
+                msg = isProgressionExempt
+                    ? "Your best set reached the range, but \(sets) under the bottom (\(repMin) reps). Load is fixed on this exercise: keep it where it is, and change it yourself when you're ready."
+                    : "Your best set reached the range, but \(sets) under the bottom (\(repMin) reps) — hold \(LoadFormatter(unit: unit).oneDecimal(baseLoad)). Get every working set to \(repMin) or more, then to the top (\(repMax)), to earn the increase."
+            }
             return CoachingRecommendation(message: msg + holdLanding(baseLoad), nextSuggestedLoad: baseLoad)
         }
 
