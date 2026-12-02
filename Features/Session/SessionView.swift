@@ -807,24 +807,28 @@ private struct SessionExerciseCardView: View {
     /// One row for a finished exercise: check, name, "3 sets · 135 × 10·9·8" (or "skipped"). Tap expands.
     private var collapsedRow: some View {
         Button(action: onToggleCollapsed) {
-            HStack(alignment: .top, spacing: 10) {
-                Image(systemName: "checkmark.circle.fill")
-                    .foregroundStyle(.green)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(exercise.name)
-                        .font(.subheadline)
-                        .fontWeight(.semibold)
-                        .foregroundStyle(.primary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Text(exercise.collapsedSummary)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+            Group {
+                if dynamicTypeSize.isAccessibilitySize {
+                    // Accessibility sizes: the summary gets the full card width under the name, never a narrow column beside the check.
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                            collapsedName
+                            Image(systemName: "chevron.down").font(.caption).foregroundStyle(.secondary)
+                        }
+                        collapsedSummaryText
+                    }
+                } else {
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                        VStack(alignment: .leading, spacing: 2) {
+                            collapsedName
+                            collapsedSummaryText
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        Image(systemName: "chevron.down").font(.caption).foregroundStyle(.secondary)
+                    }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                Image(systemName: "chevron.down")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
             .padding(12)
             .background(RoundedRectangle(cornerRadius: 16).fill(Color(.systemBackground)).shadow(radius: 2, y: 1))
@@ -834,6 +838,23 @@ private struct SessionExerciseCardView: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(exercise.name), \(exercise.collapsedSummary). Done. Double tap to expand.")
         .accessibilityIdentifier("collapsedExercise")
+    }
+
+    private var collapsedName: some View {
+        Text(exercise.name)
+            .font(.subheadline)
+            .fontWeight(.semibold)
+            .foregroundStyle(.primary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var collapsedSummaryText: some View {
+        Text(exercise.collapsedSummary)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     private var fullCard: some View {
