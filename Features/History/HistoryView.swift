@@ -255,6 +255,8 @@ private struct HistoryExerciseDetail: Identifiable {
     let executionNote: String?
     /// The lifter's note for this exercise in this session (`SessionItem.sessionNote`).
     let sessionNote: String?
+    /// The coach's line for this exercise as it was saved when the session finished (`SessionItem.coachNote`).
+    var coachNote: String? = nil
 
     let totalSets: Int
     let totalReps: Int
@@ -430,6 +432,7 @@ private struct HistoryDayDetailView: View {
                     prescriptionLabel: prescription,
                     executionNote: note,
                     sessionNote: session.items.first(where: { $0.id == uiEx.itemID })?.sessionNote,
+                    coachNote: uiEx.coachMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : uiEx.coachMessage,
                     totalSets: setDetails.filter { !$0.isSkipped }.count,
                     totalReps: totalReps,
                     totalVolume: totalVol,
@@ -738,6 +741,16 @@ private struct HistoryDayDetailView: View {
                                                             }
                                                         }
                                                         .padding(.top, 4)
+                        }
+
+                        // The coach's line for this exercise, under its sets, as the session showed it.
+                        if let coach = ex.coachNote {
+                            Text(coach)
+                                .font(.caption)
+                                .foregroundStyle(.blue)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.top, 2)
+                                .accessibilityIdentifier("historyCoachNote")
                         }
                     }
                     .padding(.vertical, 8)

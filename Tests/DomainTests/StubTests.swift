@@ -4132,3 +4132,24 @@ final class ExerciseCollapseTests: XCTestCase {
         XCTAssertEqual(e.collapsedSummary, "3 sets · 135 × 10·9·8")
     }
 }
+
+// MARK: - Z: History shows the coach's line under each exercise's sets (display only)
+
+@MainActor
+final class HistoryCoachNoteTests: XCTestCase {
+    func test_savedCoachNote_reachesTheViewModel_thatHistoryReads() throws {
+        let schema = Schema([Session.self, SessionItem.self, MesoBlock.self, UserProfile.self, User.self, CustomExercise.self])
+        let ctx = ModelContext(try ModelContainer(for: schema, configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none)))
+        let item = SessionItem(order: 1, exerciseId: "bench_press", targetReps: 8, targetSets: 3, targetRIR: 2, suggestedLoad: 100)
+        item.plannedRepsBySet = [8, 8, 8]; item.actualReps = [8, 8, 8]; item.actualLoads = [100, 100, 100]; item.actualRIRs = [2, 2, 2]
+        item.setFeedbackBySet = ["", "", ""]; item.pumpRatingsBySet = [0, 0, 0]; item.restPausePatternsBySet = ["", "", ""]
+        item.coachNote = "24 reps, needed 29 — hold."
+        item.isCompleted = true
+        let s = Session(date: Date(), status: .completed, weekIndex: 1, items: [item])
+        ctx.insert(s)
+        let vm = SessionScreenViewModel(session: s)
+        XCTAssertEqual(vm.exercises.first?.coachMessage, "24 reps, needed 29 — hold.")
+        item.coachNote = nil
+        XCTAssertEqual(SessionScreenViewModel(session: s).exercises.first?.coachMessage, "", "no saved note, nothing shown")
+    }
+}

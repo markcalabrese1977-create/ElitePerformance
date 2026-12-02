@@ -670,16 +670,8 @@ private struct SessionExerciseCardView: View {
             repsText = "\(repRange.min) reps"
         }
 
-        // Follows the effort mode: "2 RIR" (Detailed), the word (Simple), nothing (Off).
-        let rirText: String? = {
-            if let rir = exercise.sets.first(where: { $0.index == 1 })?.plannedRIR
-                ?? exercise.sets.first?.plannedRIR {
-                return EffortTracking.aimText(rir)
-            }
-            return EffortTracking.mode == .detailed ? "aim: — RIR" : nil
-        }()
-
-        return EffortTracking.joined([weekText, muscleText, setsText, repsText, rirText])
+        // The effort aim is not on this line: every set row shows its own ("… · aim: Solid").
+        return EffortTracking.joined([weekText, muscleText, setsText, repsText])
     }
 
     private var hasExerciseNote: Bool {
