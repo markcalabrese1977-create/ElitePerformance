@@ -579,7 +579,9 @@ final class JourneyHarnessTests: XCTestCase {
             )
         }
         if let last = verdicts.last {
-            XCTAssertEqual(last, .declining, "expected the final verdict after 3 declining sessions to be .declining, got \(last)")
+            // Wave block: each of the six sessions is a different wave letter, so no two exposures are comparable (verdicts compare
+            // like with like). The lift is "not enough data", never read as declining across letters.
+            XCTAssertEqual(last, .insufficient, "different letters are not compared: expected .insufficient, got \(last)")
         }
 
         // Warmup/deload exclusion: MesoPerformanceAnalyzer's recon-confirmed behavior
