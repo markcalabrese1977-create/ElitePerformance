@@ -296,11 +296,7 @@ private struct HistoryDayDetailView: View {
         var parts: [String] = []
 
         if let repMin, let repMax {
-            if repMin == repMax {
-                parts.append("\(repMin) reps")
-            } else {
-                parts.append("\(repMin)–\(repMax) reps")
-            }
+            parts.append(RepGoalText.text(min: repMin, max: repMax))
         }
 
         if let rirMin, let rirMax, let rirText = EffortTracking.plannedRangeText(rirMin, rirMax) {

@@ -797,7 +797,7 @@ private struct ProgramExercisePlanRow: View {
 
         let repsText: String = {
             if let min = item.repMin, let max = item.repMax {
-                return min == max ? "\(min) reps" : "\(min)–\(max) · goal \(max) reps"
+                return RepGoalText.text(min: min, max: max)
             } else {
                 return "\(item.targetReps) reps"
             }
@@ -1212,7 +1212,13 @@ extension ProgramDayDetailView {
     /// per-set plan is empty.
     static func planRepsText(for item: SessionItem) -> String {
         let planned = item.backOffValues(item.plannedRepsBySet).prefix(max(1, item.targetSets)).filter { $0 > 0 }
-        guard let lo = planned.min(), let hi = planned.max() else { return "\(item.targetReps) reps" }
-        return lo == hi ? "\(lo) reps" : "\(lo)–\(hi) reps"
+        // A plan that shows one number shows the goal, not the floor: "8–10 reps · goal 10".
+        let range: String? = {
+            guard let lo = item.repMin, let hi = item.repMax, lo < hi else { return nil }
+            return RepGoalText.text(min: lo, max: hi)
+        }()
+        guard let lo = planned.min(), let hi = planned.max() else { return range ?? "\(item.targetReps) reps" }
+        if lo == hi { return range ?? "\(lo) reps" }
+        return "\(lo)–\(hi) reps"
     }
 }

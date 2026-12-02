@@ -102,3 +102,13 @@ struct LoadFormatter {
         return s == "-0" ? "0" : s
     }
 }
+
+
+/// The rep goal as the plan shows it (display only): a range shows its ceiling as the goal, a fixed number stays as it is.
+enum RepGoalText {
+    /// "8–10 reps · goal 10", or "10 reps" when there is no range.
+    static func text(min lo: Int, max hi: Int) -> String {
+        let hi = Swift.max(lo, hi)
+        return lo == hi ? "\(lo) reps" : "\(lo)–\(hi) reps · goal \(hi)"
+    }
+}

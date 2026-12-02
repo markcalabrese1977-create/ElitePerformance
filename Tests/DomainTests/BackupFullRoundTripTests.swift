@@ -6932,3 +6932,34 @@ final class ExportNamingTests: XCTestCase {
         XCTAssertEqual(offenders, [], "use BackupSnapshotExporter.exportInternal (its own directory, a UUID name): only the Export button shares the temp directory")
     }
 }
+
+// MARK: - W1: the plan shows the goal, not the floor (display only)
+
+final class RepGoalTextTests: XCTestCase {
+    func test_rangeShowsTheCeilingAsTheGoal_aFixedNumberStaysAsItIs() {
+        XCTAssertEqual(RepGoalText.text(min: 8, max: 10), "8–10 reps · goal 10")
+        XCTAssertEqual(RepGoalText.text(min: 10, max: 10), "10 reps")
+        XCTAssertEqual(RepGoalText.text(min: 12, max: 10), "12 reps", "an inverted range never prints a goal below the floor")
+    }
+
+    func test_programDayHeader_aSinglePlannedNumberShowsRangeAndGoal_storedPlanUnchanged() {
+        let i = SessionItem(order: 1, exerciseId: "bench_press", targetReps: 8, targetSets: 3, targetRIR: 2, suggestedLoad: 100, repMin: 8, repMax: 10)
+        i.plannedRepsBySet = [8, 8, 8, 0]
+        XCTAssertEqual(ProgramDayDetailView.planRepsText(for: i), "8–10 reps · goal 10")
+        XCTAssertEqual(i.plannedRepsBySet, [8, 8, 8, 0], "display only: the stored plan is untouched")
+        XCTAssertEqual(i.targetReps, 8)
+        i.plannedRepsBySet = []
+        XCTAssertEqual(ProgramDayDetailView.planRepsText(for: i), "8–10 reps · goal 10", "no per-set plan: still the range")
+        i.plannedRepsBySet = [8, 9, 10, 0]
+        XCTAssertEqual(ProgramDayDetailView.planRepsText(for: i), "8–10 reps", "a plan that already differs by set keeps its own range")
+    }
+
+    func test_programDayHeader_noRepRange_orAFixedRange_isUnchanged() {
+        let a = SessionItem(order: 1, exerciseId: "bench_press", targetReps: 6, targetSets: 3, targetRIR: 2, suggestedLoad: 0)
+        a.plannedRepsBySet = [8, 8, 8]
+        XCTAssertEqual(ProgramDayDetailView.planRepsText(for: a), "8 reps")
+        let b = SessionItem(order: 1, exerciseId: "bench_press", targetReps: 10, targetSets: 3, targetRIR: 2, suggestedLoad: 0, repMin: 10, repMax: 10)
+        b.plannedRepsBySet = [10, 10, 10]
+        XCTAssertEqual(ProgramDayDetailView.planRepsText(for: b), "10 reps")
+    }
+}

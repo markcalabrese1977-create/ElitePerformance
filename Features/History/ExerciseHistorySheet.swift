@@ -482,7 +482,7 @@ struct ExerciseHistorySheet: View {
     private func prescriptionLabel(repMin: Int?, repMax: Int?, rirMin: Int?, rirMax: Int?) -> String? {
         var parts: [String] = []
         if let repMin, let repMax {
-            parts.append(repMin == repMax ? "\(repMin) reps" : "\(repMin)–\(repMax) reps")
+            parts.append(RepGoalText.text(min: repMin, max: repMax))
         }
         if let rirMin, let rirMax, let rirText = EffortTracking.plannedRangeText(rirMin, rirMax) {
             parts.append(rirText)
