@@ -1057,3 +1057,69 @@ final class MesoComparisonTests: XCTestCase {
         if c.notes.earnedSetCandidates.contains(where: { $0.exerciseId == "decline_bench_press" }) { XCTFail("Decline Bench: its prescribed set count rose") }
     }
 }
+
+// MARK: - Verdicts compare like with like (FIX 1)
+
+@MainActor
+final class MesoVerdictLikeWithLikeTests: XCTestCase {
+    private func day(_ n: Int) -> Date { Date(timeIntervalSince1970: 1_760_000_000 + Double(n) * 86_400) }
+
+    private func item(_ letter: String?, load: Double, reps: Int, next: Double? = nil) -> SessionItem {
+        let r = [reps, reps, reps], l = [load, load, load]
+        let i = SessionItem(order: 1, exerciseId: "chest_supported_incline_db_row", exerciseNameSnapshot: "Row", targetReps: reps, targetSets: 3, targetRIR: 2, suggestedLoad: 0,
+                            waveRaw: letter, plannedRepsBySet: r, plannedLoadsBySet: l, plannedRIRsBySet: [2, 2, 2])
+        i.actualReps = r; i.actualLoads = l; i.actualRIRs = [2, 2, 2]; i.isCompleted = true; i.nextSuggestedLoad = next
+        return i
+    }
+
+    private func verdict(_ exposures: [(letter: String?, load: Double, reps: Int)]) throws -> ExercisePerformanceSummary {
+        let ctx = ModelContext(try BackupTestSupport.makeContainer())
+        let meso = MesoBlock(id: UUID(), name: "M", startDate: day(0), status: .active, totalWeeks: 12)
+        ctx.insert(meso)
+        for (n, e) in exposures.enumerated() {
+            let s = Session(date: day(n * 7), status: .completed, weekIndex: n + 1, dayLabel: "D", items: [item(e.letter, load: e.load, reps: e.reps)])
+            s.meso = meso; meso.sessions.append(s); ctx.insert(s)
+        }
+        let a = try XCTUnwrap(MesoPerformanceAnalyzer.analyze(meso: meso, allPriorSessions: []))
+        return try XCTUnwrap(a.exerciseSummaries.first)
+    }
+
+    /// Mark's Incline DB Row: W8 90x10, W9 85x12, W10 90x8, three different letters, each an increase. Never Declining; no same-letter pair.
+    func test_threeDifferentLetters_isNotEnoughData_notDeclining() throws {
+        let s = try verdict([("a", 90, 10), ("b", 85, 12), ("c", 90, 8)])
+        XCTAssertEqual(s.verdict, .insufficient)
+        XCTAssertNil(s.trendChange)
+        let gate = SessionItemEditService.nextMesoGate(verdict: s.verdict, flatForLast: s.flatForLast, fallback: SessionItemEditService.nextMesoPeakFactor)
+        XCTAssertEqual(gate.factor, SessionItemEditService.nextMesoPeakFactor, "no same-letter pair: the default start (95% of the best), no reason")
+        XCTAssertNil(gate.reason)
+    }
+
+    func test_sameLetterPairs_decide() throws {
+        let down = try verdict([("a", 100, 8), ("b", 100, 8), ("a", 85, 8), ("b", 85, 8)])
+        XCTAssertEqual(down.verdict, .declining, "each letter fell 15%")
+        let up = try verdict([("a", 100, 8), ("b", 100, 8), ("a", 110, 8), ("b", 110, 8)])
+        XCTAssertEqual(up.verdict, .progressing)
+    }
+
+    func test_aLiftWhoseLatestDecisionWasAnIncrease_isNeverDeclining() throws {
+        // each letter is down on its first exposure, but the latest session stepped the load up
+        let s = try verdict([("a", 100, 8), ("b", 100, 8), ("a", 85, 8), ("b", 90, 8)])
+        XCTAssertNotEqual(s.verdict, .declining)
+        // and a closing next load above the load lifted counts as an increase too
+        let ctx = ModelContext(try BackupTestSupport.makeContainer())
+        let meso = MesoBlock(id: UUID(), name: "M", startDate: day(0), status: .active, totalWeeks: 12)
+        ctx.insert(meso)
+        for (n, e) in [("a", 100.0, 8, Double?.none), ("a", 85, 8, Double?.some(90))].enumerated() {
+            let s = Session(date: day(n * 7), status: .completed, weekIndex: n + 1, dayLabel: "D", items: [item(e.0, load: e.1, reps: e.2, next: e.3)])
+            s.meso = meso; meso.sessions.append(s); ctx.insert(s)
+        }
+        let a = try XCTUnwrap(MesoPerformanceAnalyzer.analyze(meso: meso, allPriorSessions: []))
+        XCTAssertNotEqual(a.exerciseSummaries.first?.verdict, .declining)
+    }
+
+    /// A block with no wave letters is one line, as before.
+    func test_aBlockWithNoLetters_isUnchanged() throws {
+        let s = try verdict([(nil, 100, 8), (nil, 95, 8), (nil, 85, 8)])
+        XCTAssertEqual(s.verdict, .declining)
+    }
+}

@@ -212,6 +212,42 @@ enum MesoPerformanceAnalyzer {
     /// Progressing / Declining at +/-3% or more of trend, else Holding. Nil change: not enough to say.
     static let verdictThreshold = 0.03
 
+    /// The wave letter an exposure was trained at (nil: no letter, or a deload).
+    static func waveLetter(of item: SessionItem) -> String? {
+        guard let w = item.waveRaw?.trimmingCharacters(in: .whitespaces).lowercased(), !w.isEmpty, w != "deload" else { return nil }
+        return w
+    }
+
+    /// The trend of a lift's per-exposure series. In a wave block the waves are not the same workout (A, B and C ask for different
+    /// reps), so only exposures of the SAME letter are compared: the trend is the median of the per-letter trends (letters with two or more
+    /// exposures), and the series the row shows is the longest same-letter one. A lift with no same-letter pair has no trend (nil).
+    /// Outside a wave block the whole series is one line, as always.
+    static func likeWithLikeTrend(_ points: [(letter: String?, value: Double)], waveBlock: Bool) -> (change: Double?, shown: [Double]) {
+        let all = points.map(\.value)
+        guard waveBlock else { return (trendChange(of: all), all) }
+        var groups: [String: [Double]] = [:]
+        var order: [String] = []
+        for p in points {
+            let key = p.letter ?? "-"
+            if groups[key] == nil { order.append(key) }
+            groups[key, default: []].append(p.value)
+        }
+        let pairs = order.compactMap { groups[$0] }.filter { $0.count >= 2 }
+        guard !pairs.isEmpty else { return (nil, []) }
+        let changes = pairs.compactMap { trendChange(of: $0) }
+        guard !changes.isEmpty else { return (nil, []) }
+        return (median(changes), pairs.max(by: { $0.count < $1.count }) ?? [])
+    }
+
+    /// The lift's most recent decision was an increase: its last exposure carried a heavier load than the one before it, or it
+    /// closed with a next load above the one it lifted. Such a lift is never read as Declining.
+    static func lastDecisionWasIncrease(_ items: [SessionItem]) -> Bool {
+        guard let last = items.last, let lastLoad = representativeLoad(of: last) else { return false }
+        if let next = last.nextSuggestedLoad, next > lastLoad { return true }
+        guard items.count >= 2, let prev = representativeLoad(of: items[items.count - 2]) else { return false }
+        return lastLoad > prev
+    }
+
     /// Analyze a completed or near-complete meso block.
     ///
     /// - Parameters:
@@ -275,6 +311,8 @@ enum MesoPerformanceAnalyzer {
         // "last" can flip a genuinely progressing meso to a false declining
         // verdict via the first-vs-last delta below.
         let nonDeloadCompletedSessions = completedSessions.filter { !$0.isDeloadWeek }
+        // A wave block (A / B / C letters): its exposures are compared with the same letter only (`likeWithLikeTrend`).
+        let waveBlock = nonDeloadCompletedSessions.contains { $0.items.contains { Self.waveLetter(of: $0) != nil } }
 
         // Collect all exercise IDs that appeared in this meso
         var exerciseIds: [String] = []
@@ -314,7 +352,7 @@ enum MesoPerformanceAnalyzer {
             // Working rows per session. Warm-ups are excluded: a row counts only if its load is >= 50% of that session's own
             // max load for this exercise (the threshold CoachingEngine uses), else a light high-rep warm-up could win.
             struct Row { let load: Double; let reps: Int }
-            var rowsBySession: [(weekIndex: Int, date: Date, rows: [Row])] = []
+            var rowsBySession: [(weekIndex: Int, date: Date, rows: [Row], letter: String?)] = []
             for (session, item) in sessionsWithExercise {
                 let setCount = min(item.actualLoads.count, item.actualReps.count)
                 let sessionMaxLoad = (0..<setCount)
@@ -328,14 +366,15 @@ enum MesoPerformanceAnalyzer {
                     guard load > 0, reps > 0, load >= 0.50 * sessionMaxLoad else { continue }
                     rows.append(Row(load: load, reps: reps))
                 }
-                if !rows.isEmpty { rowsBySession.append((session.weekIndex, session.date, rows)) }
+                if !rows.isEmpty { rowsBySession.append((session.weekIndex, session.date, rows, Self.waveLetter(of: item))) }
             }
 
             // e1RM only from sets of 12 reps or fewer (BestSetRule): a 20-rep set does not predict a 1RM.
             var e1rmBySession: [(weekIndex: Int, date: Date, e1rm: Double)] = []
+            var e1rmPoints: [(letter: String?, value: Double)] = []
             for s in rowsBySession {
                 let peak = s.rows.map { BestSetRule.e1RM(load: $0.load, reps: $0.reps) }.max() ?? 0
-                if peak > 0 { e1rmBySession.append((s.weekIndex, s.date, peak)) }
+                if peak > 0 { e1rmBySession.append((s.weekIndex, s.date, peak)); e1rmPoints.append((s.letter, peak)) }
             }
             let peakE1RM = e1rmBySession.map { $0.e1rm }.max()
             let allRows = rowsBySession.flatMap { $0.rows }
@@ -348,13 +387,15 @@ enum MesoPerformanceAnalyzer {
             var shownSeries: [Double] = []
             if !e1rmBySession.isEmpty {
                 trendBasis = .e1RM
-                shownSeries = e1rmBySession.map(\.e1rm)
-                trendChange = Self.trendChange(of: shownSeries)
+                let t = Self.likeWithLikeTrend(e1rmPoints, waveBlock: waveBlock)
+                shownSeries = t.shown
+                trendChange = t.change
             } else if let closing = rowsBySession.last?.rows.max(by: { ($0.load, $0.reps) < ($1.load, $1.reps) }) {
                 trendBasis = .loadAtReps(closing.reps)
-                let series = rowsBySession.map { BestSetRule.bestLoad(atLeast: closing.reps, in: $0.rows.map { (load: $0.load, reps: $0.reps) }) }.filter { $0 > 0 }
-                shownSeries = series
-                trendChange = Self.trendChange(of: series)
+                let points = rowsBySession.map { (letter: $0.letter, value: BestSetRule.bestLoad(atLeast: closing.reps, in: $0.rows.map { (load: $0.load, reps: $0.reps) })) }.filter { $0.value > 0 }
+                let t = Self.likeWithLikeTrend(points, waveBlock: waveBlock)
+                shownSeries = t.shown
+                trendChange = t.change
             }
 
 
@@ -377,16 +418,22 @@ enum MesoPerformanceAnalyzer {
                 let reps = (0..<min(item.actualLoads.count, item.actualReps.count)).map { item.actualReps[$0] }.filter { $0 > 0 }
                 return reps.isEmpty ? nil : Double(reps.reduce(0, +)) / Double(reps.count)
             }
-            let repSeries = repsBased ? sessionsWithExercise.compactMap { meanReps($0.item) } : []
+            let repPoints: [(letter: String?, value: Double)] = repsBased
+                ? sessionsWithExercise.compactMap { pair in meanReps(pair.item).map { (letter: Self.waveLetter(of: pair.item), value: $0) } } : []
+            let repSeries = repPoints.map(\.value)
             let openingReps = repSeries.first, closingReps = repSeries.last
-            let repsChange: Double? = Self.trendChange(of: repSeries)
-            let seriesShown = repsBased ? repSeries : shownSeries
+            let repsTrend = Self.likeWithLikeTrend(repPoints, waveBlock: waveBlock)
+            let repsChange: Double? = repsTrend.change
+            let seriesShown = repsBased ? repsTrend.shown : shownSeries
 
             // Verdict: the trend across every session of the block (`trendChange(of:)`), +-3%.
             let verdict: ExerciseVerdict = {
                 guard let delta = repsBased ? repsChange : trendChange else { return .insufficient }
                 if delta >= Self.verdictThreshold { return .progressing }
-                if delta <= -Self.verdictThreshold { return .declining }
+                if delta <= -Self.verdictThreshold {
+                    // A lift whose latest decision was an increase is never Declining.
+                    return Self.lastDecisionWasIncrease(sessionsWithExercise.map(\.item)) ? .plateaued : .declining
+                }
                 return .plateaued
             }()
 
