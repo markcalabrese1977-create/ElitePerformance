@@ -44,11 +44,9 @@ struct SessionView: View {
         _viewModel = StateObject(wrappedValue: viewModel)
     }
 
-    /// Opening a session by itself (History): never asks how the lifter feels.
+    /// Opening a session by itself (History). A completed session is never asked; a planned, unstarted one is, like on every other path.
     init(session: Session) {
-        let vm = SessionScreenViewModel(session: session)
-        vm.allowsReadinessPrompt = false
-        _viewModel = StateObject(wrappedValue: vm)
+        _viewModel = StateObject(wrappedValue: SessionScreenViewModel(session: session))
     }
 
     init() {
@@ -64,6 +62,8 @@ struct SessionView: View {
 
                 if viewModel.shouldShowReadinessRow(asks: asksReadiness) {
                     ReadinessRow(viewModel: viewModel, context: modelContext)
+                } else if viewModel.shouldShowReadinessSummary(asks: asksReadiness) {
+                    ReadinessSummaryLine(viewModel: viewModel)
                 }
 
                 // ✅ Warm-up card (toggle hide/show)
@@ -1600,48 +1600,71 @@ final class SessionScreenViewModel: ObservableObject {
 
     // MARK: Readiness prompt ("How are you today?") — informational; nothing here changes a load, a set count or a decision.
 
-    /// What the row shows before anything is saved. Stressed / Poor sleep / Run down / Short on time toggle here; they are saved when the first set is logged.
-    @Published var pendingReasons: Set<ReadinessReason> = []
-    @Published var pendingShortOnTime = false
-    /// The row was dismissed (x) or answered: it stays collapsed while this screen is open.
-    @Published var readinessCollapsed = false
-    /// False when the screen was opened from History: past sessions are never asked.
+    /// The x was tapped on the question: it stays hidden while this screen is open. Nothing is saved (nil stays nil).
+    @Published var readinessDismissed = false
+    /// "Change" was tapped on the one-line answer: the chips are open again (every tap still saves at once).
+    @Published var readinessEditing = false
+    /// Bumped after every write so the row re-reads the session.
+    @Published private(set) var readinessRevision = 0
+    /// False only for a screen that must never ask (previews). A planned, unstarted session asks on every path that opens it.
     var allowsReadinessPrompt = true
 
-    /// The row shows only on an unstarted planned session that was never answered, for a lifter who has not switched it off.
+    var selectedReasons: Set<ReadinessReason> { Set(session.readinessReasons) }
+    var shortOnTimeSelected: Bool { session.shortOnTime == true }
+    var readinessAnswered: Bool { session.readinessReasonsRaw != nil }
+
+    private func readinessEligible(asks: Bool) -> Bool {
+        allowsReadinessPrompt && asks && !readinessDismissed && session.status != .completed && session.skippedAt == nil
+    }
+
+    /// The QUESTION (the chips): an unstarted planned session that was never answered, or an answer being changed.
     func shouldShowReadinessRow(asks: Bool) -> Bool {
-        allowsReadinessPrompt && asks && !readinessCollapsed
-            && session.status == .planned && session.startedAt == nil && session.skippedAt == nil && session.readinessReasonsRaw == nil
+        guard readinessEligible(asks: asks) else { return false }
+        if readinessEditing { return true }
+        return session.status == .planned && session.startedAt == nil && !readinessAnswered
+    }
+
+    /// The ANSWER as one line ("Feeling: Normal · Change"), from the moment something is saved.
+    func shouldShowReadinessSummary(asks: Bool) -> Bool {
+        readinessEligible(asks: asks) && readinessAnswered && !readinessEditing
+    }
+
+    var readinessSummaryLine: String {
+        ReadinessText.confirmationLine(reasons: session.readinessReasons, shortOnTime: shortOnTimeSelected)
+    }
+
+    private func saveReadiness(_ context: ModelContext) {
+        readinessRevision += 1
+        try? context.save()
     }
 
     /// Normal: saved at once as the empty answer; clears Stressed / Poor sleep / Run down, leaves Short on time as it is.
     func answerNormal(using context: ModelContext) {
-        pendingReasons = []
         session.readinessReasonsRaw = []
-        session.shortOnTime = pendingShortOnTime ? true : nil
-        readinessCollapsed = true
-        try? context.save()
+        saveReadiness(context)
     }
 
-    func toggle(_ reason: ReadinessReason) {
-        if pendingReasons.contains(reason) { pendingReasons.remove(reason) } else { pendingReasons.insert(reason) }
+    /// A reason chip: saved at once, in chip order. Turning the last one off leaves the answer as Normal (it was answered).
+    func toggle(_ reason: ReadinessReason, using context: ModelContext) {
+        var chosen = selectedReasons
+        if chosen.contains(reason) { chosen.remove(reason) } else { chosen.insert(reason) }
+        session.readinessReasonsRaw = ReadinessReason.allCases.filter { chosen.contains($0) }.map(\.rawValue)
+        saveReadiness(context)
     }
 
-    /// x: collapse, answer nothing (nil stays nil).
+    /// Short on time: saved at once; on its own it answers the question (no reasons).
+    func toggleShortOnTime(using context: ModelContext) {
+        session.shortOnTime = shortOnTimeSelected ? nil : true
+        if session.readinessReasonsRaw == nil { session.readinessReasonsRaw = [] }
+        saveReadiness(context)
+    }
+
+    /// x: hide the question, answer nothing. While changing an answer it is "Done": the saved answer stays.
     func dismissReadiness() {
-        pendingReasons = []; pendingShortOnTime = false
-        readinessCollapsed = true
+        if readinessEditing { readinessEditing = false } else { readinessDismissed = true }
     }
 
-    /// Called when the first set is logged: the toggles are saved and the row collapses. Short on time alone does not answer the readiness question.
-    func commitPendingReadiness() {
-        defer { readinessCollapsed = true }
-        guard session.readinessReasonsRaw == nil, session.startedAt == nil else { return }
-        if !pendingReasons.isEmpty {
-            session.readinessReasonsRaw = ReadinessReason.allCases.filter { pendingReasons.contains($0) }.map(\.rawValue)
-        }
-        if pendingShortOnTime { session.shortOnTime = true }
-    }
+    func beginChangingReadiness() { readinessEditing = true }
 
     /// The recap line for what was flagged (nil when nothing was).
     var readinessRecapLine: String? {
@@ -1749,8 +1772,6 @@ final class SessionScreenViewModel: ObservableObject {
                 return set.plannedLoad
             }()
 
-            // The readiness answers are saved with the start (before the stamp: the row is only open on an unstarted session).
-            commitPendingReadiness()
             // The session starts when its first working set is logged; stamped once, never overwritten.
             session.stampStartIfNeeded()
 
@@ -3471,30 +3492,35 @@ struct UISessionSet: Identifiable {
 
         // MARK: - Readiness row
 
-/// "How are you today?" — one tap, no sheet. Normal answers at once; the others toggle and are saved with the first set.
+/// "How are you today?" — one tap, no sheet. Every tap is saved at once; the row then becomes the one-line answer.
 private struct ReadinessRow: View {
     @ObservedObject var viewModel: SessionScreenViewModel
     let context: ModelContext
 
     var body: some View {
+        let _ = viewModel.readinessRevision
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("How are you today?")
+                Text(viewModel.readinessEditing ? "Change how you feel" : "How are you today?")
                     .font(.subheadline.weight(.semibold))
                 Spacer()
                 Button { viewModel.dismissReadiness() } label: {
-                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                    if viewModel.readinessEditing {
+                        Text("Done").font(.subheadline.weight(.semibold))
+                    } else {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                    }
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Dismiss")
+                .accessibilityLabel(viewModel.readinessEditing ? "Done" : "Dismiss")
             }
             // Wraps under itself on the narrowest screens and at the largest text sizes.
             ChipFlowLayout {
-                chip("Normal", on: false) { viewModel.answerNormal(using: context) }
-                chip(ReadinessReason.stressed.label, on: viewModel.pendingReasons.contains(.stressed)) { viewModel.toggle(.stressed) }
-                chip(ReadinessReason.poorSleep.label, on: viewModel.pendingReasons.contains(.poorSleep)) { viewModel.toggle(.poorSleep) }
-                chip(ReadinessReason.runDown.label, on: viewModel.pendingReasons.contains(.runDown)) { viewModel.toggle(.runDown) }
-                chip("Short on time", on: viewModel.pendingShortOnTime) { viewModel.pendingShortOnTime.toggle() }
+                chip("Normal", on: viewModel.readinessAnswered && viewModel.selectedReasons.isEmpty && !viewModel.shortOnTimeSelected) { viewModel.answerNormal(using: context) }
+                chip(ReadinessReason.stressed.label, on: viewModel.selectedReasons.contains(.stressed)) { viewModel.toggle(.stressed, using: context) }
+                chip(ReadinessReason.poorSleep.label, on: viewModel.selectedReasons.contains(.poorSleep)) { viewModel.toggle(.poorSleep, using: context) }
+                chip(ReadinessReason.runDown.label, on: viewModel.selectedReasons.contains(.runDown)) { viewModel.toggle(.runDown, using: context) }
+                chip("Short on time", on: viewModel.shortOnTimeSelected) { viewModel.toggleShortOnTime(using: context) }
             }
             Text("Just a note on today: the plan doesn't change for it.")
                 .font(.caption2).foregroundStyle(.secondary)
@@ -3514,6 +3540,38 @@ private struct ReadinessRow: View {
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(on ? .isSelected : [])
+    }
+}
+
+/// The saved answer as one line: "Feeling: Normal · Change". It stacks at accessibility text sizes.
+private struct ReadinessSummaryLine: View {
+    @ObservedObject var viewModel: SessionScreenViewModel
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    var body: some View {
+        let _ = viewModel.readinessRevision
+        let change = Button("Change") { viewModel.beginChangingReadiness() }
+            .font(.subheadline.weight(.semibold))
+            .accessibilityIdentifier("readinessChange")
+        Group {
+            if typeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(viewModel.readinessSummaryLine).font(.subheadline).fixedSize(horizontal: false, vertical: true)
+                    change
+                }
+            } else {
+                HStack(spacing: 6) {
+                    Text(viewModel.readinessSummaryLine).font(.subheadline).fixedSize(horizontal: false, vertical: true)
+                    Text("·").foregroundStyle(.secondary)
+                    change
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 12).padding(.vertical, 8)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Color(.secondarySystemBackground)))
+        .accessibilityIdentifier("readinessSummary")
     }
 }
 

@@ -66,6 +66,15 @@ enum ReadinessText {
         return "You flagged \(list(items)) — the plan didn't change for \(them)."
     }
 
+    /// The one-line answer on the session screen: "Feeling: Normal", "Feeling: Stressed, Poor sleep", "Feeling: Run down, Short on time".
+    /// No reasons and no Short on time reads as Normal (the answer was given).
+    static func confirmationLine(reasons: [ReadinessReason], shortOnTime: Bool) -> String {
+        var items = reasons.map(\.label)
+        if items.isEmpty && !shortOnTime { items = ["Normal"] }
+        if shortOnTime { items.append("Short on time") }
+        return "Feeling: " + items.joined(separator: ", ")
+    }
+
     /// The History suffix: "· Poor sleep · Short on time" (nil when nothing was flagged).
     static func historySuffix(reasons: [ReadinessReason], shortOnTime: Bool) -> String? {
         let items = reasons.map(\.label) + (shortOnTime ? ["Short on time"] : [])

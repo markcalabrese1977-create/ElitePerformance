@@ -93,7 +93,7 @@ final class ReadinessPromptTests: XCTestCase {
         return (SessionScreenViewModel(session: s), s, ctx)
     }
 
-    func test_rowShowsOnlyOnAnUnstartedUnansweredPlannedSession_whenAsking() throws {
+    func test_questionShowsOnlyOnAnUnstartedUnansweredPlannedSession_whenAsking() throws {
         let (vm, s, _) = try make()
         XCTAssertTrue(vm.shouldShowReadinessRow(asks: true))
         XCTAssertFalse(vm.shouldShowReadinessRow(asks: false), "toggle off")
@@ -104,51 +104,116 @@ final class ReadinessPromptTests: XCTestCase {
         XCTAssertFalse(vm.shouldShowReadinessRow(asks: true), "skipped")
         s.skippedAt = nil
         s.readinessReasonsRaw = []
-        XCTAssertFalse(vm.shouldShowReadinessRow(asks: true), "already answered")
+        XCTAssertFalse(vm.shouldShowReadinessRow(asks: true), "already answered: the question is gone")
+        XCTAssertTrue(vm.shouldShowReadinessSummary(asks: true), "the answer shows as one line instead")
         let (done, _, _) = try make(.completed)
         XCTAssertFalse(done.shouldShowReadinessRow(asks: true), "completed")
-        let (hist, _, _) = try make()
-        hist.allowsReadinessPrompt = false
-        XCTAssertFalse(hist.shouldShowReadinessRow(asks: true), "opened from History")
+        XCTAssertFalse(done.shouldShowReadinessSummary(asks: true), "completed: nothing")
     }
 
-    func test_normal_savesEmptyAnswer_clearsReasons_leavesShortOnTime() throws {
+    func test_normal_isSavedAtOnce_andBecomesOneLine() throws {
         let (vm, s, ctx) = try make()
-        vm.toggle(.stressed); vm.toggle(.poorSleep); vm.pendingShortOnTime = true
         vm.answerNormal(using: ctx)
         XCTAssertEqual(s.readinessReasonsRaw, [])
-        XCTAssertTrue(vm.pendingReasons.isEmpty)
-        XCTAssertEqual(s.shortOnTime, true, "Short on time is independent of Normal")
-        XCTAssertFalse(vm.shouldShowReadinessRow(asks: true), "collapses at once")
-    }
-
-    func test_toggles_stayOpen_thenFirstSetSavesAndCollapses() throws {
-        let (vm, s, _) = try make()
-        vm.toggle(.poorSleep); vm.pendingShortOnTime = true
-        XCTAssertTrue(vm.shouldShowReadinessRow(asks: true))
-        XCTAssertNil(s.readinessReasonsRaw, "nothing saved before the first set")
-        vm.commitPendingReadiness()
-        XCTAssertEqual(s.readinessReasonsRaw, ["poorSleep"])
-        XCTAssertEqual(s.shortOnTime, true)
+        XCTAssertFalse(ctx.hasChanges, "saved, not pending")
         XCTAssertFalse(vm.shouldShowReadinessRow(asks: true))
+        XCTAssertTrue(vm.shouldShowReadinessSummary(asks: true))
+        XCTAssertEqual(vm.readinessSummaryLine, "Feeling: Normal")
     }
 
-    func test_shortOnTimeAlone_doesNotAnswerTheReadinessQuestion() throws {
-        let (vm, s, _) = try make()
-        vm.pendingShortOnTime = true
-        vm.commitPendingReadiness()
-        XCTAssertNil(s.readinessReasonsRaw)
+    func test_aReasonIsSavedTheMomentItIsTapped_inChipOrder_andNothingWaitsForTheFirstSet() throws {
+        let (vm, s, ctx) = try make()
+        vm.toggle(.runDown, using: ctx)
+        XCTAssertEqual(s.readinessReasonsRaw, ["runDown"], "answered at once")
+        XCTAssertFalse(ctx.hasChanges)
+        XCTAssertNil(s.startedAt, "answering does not start the session")
+        XCTAssertEqual(vm.readinessSummaryLine, "Feeling: Run down")
+        vm.beginChangingReadiness()
+        XCTAssertTrue(vm.shouldShowReadinessRow(asks: true), "Change opens the chips again")
+        vm.toggle(.poorSleep, using: ctx)
+        XCTAssertEqual(s.readinessReasonsRaw, ["poorSleep", "runDown"], "multi-select, stored in the chip order")
+        XCTAssertEqual(vm.readinessSummaryLine, "Feeling: Poor sleep, Run down")
+        vm.dismissReadiness()   // Done
+        XCTAssertFalse(vm.shouldShowReadinessRow(asks: true))
+        XCTAssertTrue(vm.shouldShowReadinessSummary(asks: true))
+        XCTAssertEqual(s.readinessReasonsRaw, ["poorSleep", "runDown"], "Done keeps the saved answer")
+    }
+
+    func test_turningTheLastReasonOff_leavesTheAnswerAsNormal() throws {
+        let (vm, s, ctx) = try make()
+        vm.toggle(.stressed, using: ctx); vm.toggle(.stressed, using: ctx)
+        XCTAssertEqual(s.readinessReasonsRaw, [])
+        XCTAssertEqual(vm.readinessSummaryLine, "Feeling: Normal")
+    }
+
+    func test_shortOnTimeAlone_answersTheQuestion_andReadsAsItself() throws {
+        let (vm, s, ctx) = try make()
+        vm.toggleShortOnTime(using: ctx)
+        XCTAssertEqual(s.readinessReasonsRaw, [])
         XCTAssertEqual(s.shortOnTime, true)
+        XCTAssertEqual(vm.readinessSummaryLine, "Feeling: Short on time")
+        XCTAssertFalse(vm.shouldShowReadinessRow(asks: true))
+        vm.toggle(.stressed, using: ctx)
+        XCTAssertEqual(vm.readinessSummaryLine, "Feeling: Stressed, Short on time")
+        vm.answerNormal(using: ctx)
+        XCTAssertEqual(s.readinessReasonsRaw, []); XCTAssertEqual(s.shortOnTime, true, "Short on time is independent of Normal")
     }
 
-    func test_dismiss_leavesNil_andCollapses() throws {
+    func test_dismiss_savesNothing_andHidesTheQuestionForThisScreen() throws {
         let (vm, s, _) = try make()
-        vm.toggle(.stressed)
         vm.dismissReadiness()
-        vm.commitPendingReadiness()
         XCTAssertNil(s.readinessReasonsRaw)
         XCTAssertNil(s.shortOnTime)
         XCTAssertFalse(vm.shouldShowReadinessRow(asks: true))
+        XCTAssertFalse(vm.shouldShowReadinessSummary(asks: true), "nothing was answered: no summary either")
+    }
+
+    // MARK: every way an answer could have been lost
+
+    func test_selectionThenLeavingTheScreen_isNotLost() throws {
+        let (vm, s, ctx) = try make()
+        vm.toggle(.poorSleep, using: ctx)
+        // the screen goes away (the view model with it); the next open builds a new one
+        let reopened = SessionScreenViewModel(session: s)
+        XCTAssertFalse(reopened.shouldShowReadinessRow(asks: true), "answered: not asked again")
+        XCTAssertTrue(reopened.shouldShowReadinessSummary(asks: true))
+        XCTAssertEqual(reopened.readinessSummaryLine, "Feeling: Poor sleep")
+    }
+
+    func test_selectionThenTheAppIsBackgroundedOrKilled_isOnDisk() throws {
+        let (vm, s, ctx) = try make()
+        vm.toggle(.stressed, using: ctx)
+        XCTAssertFalse(ctx.hasChanges, "nothing left unsaved for a backgrounded app to lose")
+        XCTAssertEqual(s.readinessReasonsRaw, ["stressed"])
+    }
+
+    func test_selectionThenTheFirstSet_keepsTheAnswer_andStillShowsIt() throws {
+        let (vm, s, ctx) = try make()
+        vm.toggle(.runDown, using: ctx)
+        s.stampStartIfNeeded()          // what logging the first set does
+        s.status = .inProgress
+        XCTAssertEqual(s.readinessReasonsRaw, ["runDown"])
+        XCTAssertFalse(vm.shouldShowReadinessRow(asks: true))
+        XCTAssertTrue(vm.shouldShowReadinessSummary(asks: true), "the line stays while the session is in progress")
+        s.status = .completed
+        XCTAssertFalse(vm.shouldShowReadinessSummary(asks: true), "a finished session shows no row")
+    }
+
+    func test_everyWayToOpenAPlannedSession_showsTheQuestion() throws {
+        // Today's Start Session, an Upcoming row, a Missed card's "Do today", and SessionView(session:) all build the same view model.
+        let (_, s, _) = try make()
+        for open in [SessionScreenViewModel(session: s),
+                     SessionScreenViewModel(session: s, title: "t", subtitle: "s", exercises: [])] {
+            XCTAssertTrue(open.allowsReadinessPrompt)
+            XCTAssertTrue(open.shouldShowReadinessRow(asks: true))
+        }
+        // reopening a session that is still unstarted and unanswered asks again
+        _ = SessionScreenViewModel(session: s)
+        XCTAssertTrue(SessionScreenViewModel(session: s).shouldShowReadinessRow(asks: true))
+        // and nothing about opening, refreshing or answering starts it
+        let vm = SessionScreenViewModel(session: s)
+        vm.refreshFromSession()
+        XCTAssertNil(s.startedAt)
     }
 
     func test_answering_isNotLoggedWork_andDoesNotTouchAnyLoad() throws {
@@ -160,10 +225,10 @@ final class ReadinessPromptTests: XCTestCase {
         let s = Session(date: Date(), status: .planned, weekIndex: 1, items: [item])
         ctx.insert(s)
         let vm = SessionScreenViewModel(session: s)
-        vm.toggle(.stressed); vm.toggle(.poorSleep); vm.pendingShortOnTime = true
-        vm.commitPendingReadiness()
+        vm.toggle(.stressed, using: ctx); vm.toggle(.poorSleep, using: ctx); vm.toggleShortOnTime(using: ctx)
         XCTAssertFalse(SessionEditSafety.hasLoggedData(s))
         XCTAssertTrue(SessionEditSafety.isSafeToModify(s))
+        XCTAssertNil(s.startedAt)
         XCTAssertEqual(item.suggestedLoad, 100)
         XCTAssertEqual(item.targetSets, 3)
         XCTAssertEqual(item.targetReps, 8)
@@ -188,19 +253,22 @@ final class ReadinessPromptTests: XCTestCase {
         XCTAssertEqual(ReadinessReason.runDown.label, "Run down")
         XCTAssertEqual(ReadinessReason.runDown.rawValue, "runDown")
         let (vm, s, ctx) = try make()
-        vm.toggle(.runDown)
-        XCTAssertTrue(vm.pendingReasons.contains(.runDown))
-        vm.toggle(.runDown)
-        XCTAssertFalse(vm.pendingReasons.contains(.runDown), "a second tap clears it")
-        vm.toggle(.runDown); vm.toggle(.poorSleep)
-        vm.commitPendingReadiness()
+        vm.toggle(.runDown, using: ctx)
+        XCTAssertTrue(vm.selectedReasons.contains(.runDown))
+        vm.toggle(.runDown, using: ctx)
+        XCTAssertFalse(vm.selectedReasons.contains(.runDown), "a second tap clears it")
+        vm.toggle(.runDown, using: ctx); vm.toggle(.poorSleep, using: ctx)
         XCTAssertEqual(s.readinessReasonsRaw, ["poorSleep", "runDown"], "multi-select, stored in the chip order")
-        let (vm2, s2, ctx2) = try make()
-        vm2.toggle(.runDown); vm2.toggle(.stressed); vm2.pendingShortOnTime = true
-        vm2.answerNormal(using: ctx2)
-        XCTAssertTrue(vm2.pendingReasons.isEmpty, "Normal clears Run down like the other reasons")
-        XCTAssertEqual(s2.readinessReasonsRaw, []); XCTAssertEqual(s2.shortOnTime, true, "Short on time unchanged")
-        _ = ctx
+        vm.answerNormal(using: ctx)
+        XCTAssertTrue(vm.selectedReasons.isEmpty, "Normal clears Run down like the other reasons")
+        XCTAssertEqual(s.readinessReasonsRaw, [])
+    }
+
+    func test_confirmationLine_wording() {
+        XCTAssertEqual(ReadinessText.confirmationLine(reasons: [], shortOnTime: false), "Feeling: Normal")
+        XCTAssertEqual(ReadinessText.confirmationLine(reasons: [.stressed, .runDown], shortOnTime: false), "Feeling: Stressed, Run down")
+        XCTAssertEqual(ReadinessText.confirmationLine(reasons: [], shortOnTime: true), "Feeling: Short on time")
+        XCTAssertEqual(ReadinessText.confirmationLine(reasons: [.poorSleep], shortOnTime: true), "Feeling: Poor sleep, Short on time")
     }
 
     func test_runDown_recapAndHistoryText() {
