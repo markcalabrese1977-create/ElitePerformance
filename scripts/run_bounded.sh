@@ -7,14 +7,14 @@
 #        OUT_DIR    logs + DerivedData (default ${TMPDIR:-/tmp}/ep_bounded; keep it outside the repo)
 #        TEST_RUNNER_*  forwarded to the test host by xcodebuild
 #
-# Test phase: log silent 2 min -> sample; silent 4 min -> sample + kill; 8 min total cap -> sample + kill.
+# Test phase: log silent 2 min -> sample; silent 4 min -> sample + kill; 8 min total cap (TEST_CAP seconds, default 480; raise it on a loaded machine) -> sample + kill.
 # Crash = a new ElitePerformance-*.ips in DiagnosticReports, or a "Restarting after" message in the log.
 # Always samples before killing. Last line is "VERDICT: <PASS|FAIL|CRASH|HANG|TIMEOUT|BUILD_FAILED|BUILD_TIMEOUT>".
 # Exit: 0 PASS, 1 FAIL, 2 CRASH/HANG/TIMEOUT, 3 build problem.
 
 cd "$(dirname "$0")/.." || exit 3
 OUT_DIR="${OUT_DIR:-${TMPDIR:-/tmp}/ep_bounded}"
-BUILD_CAP=1200; TEST_CAP=480; SAMPLE_SILENCE=120; KILL_SILENCE=240
+BUILD_CAP=1200; TEST_CAP="${TEST_CAP:-480}"; SAMPLE_SILENCE=120; KILL_SILENCE=240
 EXTRA=(); [ "${1:-}" = "--" ] && { shift; EXTRA=("$@"); }
 mkdir -p "$OUT_DIR"; DD="$OUT_DIR/DD"; BLOG="$OUT_DIR/build.log"; TLOG="$OUT_DIR/test.log"
 DIAG="$HOME/Library/Logs/DiagnosticReports"
