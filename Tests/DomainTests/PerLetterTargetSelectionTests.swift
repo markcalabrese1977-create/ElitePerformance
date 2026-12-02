@@ -1571,10 +1571,10 @@ final class SessionRecapComparisonTests: XCTestCase {
     }
 }
 
-// MARK: - W2: overload aim per set (display and prefill only)
+// MARK: - Overload prefill removed: the Reps field starts at the planned reps
 
 @MainActor
-final class OverloadAimTests: XCTestCase {
+final class RepsFieldStartsAtPlanTests: XCTestCase {
 
     private var container: ModelContainer?
 
@@ -1608,116 +1608,25 @@ final class OverloadAimTests: XCTestCase {
         return (ctx, t)
     }
 
-    // MARK: the rule
+    // MARK: the Reps field starts at the planned reps
 
-    func test_sameLoad_isLastRepsPlusOne_cappedAtRepMax() {
-        let a = OverloadAimRule.aim(plannedLoad: 100, isBodyweight: false, repMin: 8, repMax: 10, lastReps: 9, lastLoad: 100)
-        XCTAssertEqual(a, OverloadAim(aim: 10, lastReps: 9, isNewLoad: false))
-        XCTAssertEqual(a.caption, "Last 9 · aim 10")
-        XCTAssertEqual(OverloadAimRule.aim(plannedLoad: 100, isBodyweight: false, repMin: 8, repMax: 10, lastReps: 10, lastLoad: 100).aim, 10, "at the top: capped, never above repMax")
-        XCTAssertEqual(OverloadAimRule.aim(plannedLoad: 100, isBodyweight: false, repMin: 8, repMax: 10, lastReps: 14, lastLoad: 100).aim, 10)
-        XCTAssertEqual(OverloadAimRule.aim(plannedLoad: 100, isBodyweight: false, repMin: 8, repMax: 10, lastReps: 8, lastLoad: 100).aim, 9)
-    }
-
-    func test_aHeavierLoad_startsAtRepMin_andNeverInheritsLastTimesReps() {
-        let a = OverloadAimRule.aim(plannedLoad: 105, isBodyweight: false, repMin: 8, repMax: 10, lastReps: 10, lastLoad: 100)
-        XCTAssertEqual(a, OverloadAim(aim: 8, lastReps: nil, isNewLoad: true))
-        XCTAssertEqual(a.caption, "New load · aim 8")
-        XCTAssertNil(a.lastReps)
-        XCTAssertEqual(OverloadAimRule.aim(plannedLoad: 95, isBodyweight: false, repMin: 8, repMax: 10, lastReps: 10, lastLoad: 100).aim, 8, "a step down is a new load too")
-    }
-
-    func test_noHistoryForTheSet_isRepMin() {
-        let a = OverloadAimRule.aim(plannedLoad: 100, isBodyweight: false, repMin: 8, repMax: 10, lastReps: nil, lastLoad: nil)
-        XCTAssertEqual(a, OverloadAim(aim: 8, lastReps: nil, isNewLoad: false))
-        XCTAssertEqual(a.caption, "aim 8")
-        XCTAssertEqual(OverloadAimRule.aim(plannedLoad: 100, isBodyweight: false, repMin: 8, repMax: 10, lastReps: 0, lastLoad: 0).aim, 8, "a set skipped last time has no history")
-        XCTAssertEqual(OverloadAimRule.aim(plannedLoad: 0, isBodyweight: false, repMin: 8, repMax: 10, lastReps: 9, lastLoad: 100).aim, 8, "no planned load to compare")
-    }
-
-    func test_bodyweightUsesReps_plusOne_cappedAtRepMax() {
-        XCTAssertEqual(OverloadAimRule.aim(plannedLoad: 0, isBodyweight: true, repMin: 8, repMax: 12, lastReps: 9, lastLoad: 0).aim, 10)
-        XCTAssertEqual(OverloadAimRule.aim(plannedLoad: 0, isBodyweight: true, repMin: 8, repMax: 12, lastReps: 12, lastLoad: 0).aim, 12)
-        XCTAssertEqual(OverloadAimRule.aim(plannedLoad: 0, isBodyweight: true, repMin: 8, repMax: 12, lastReps: nil, lastLoad: nil).aim, 8)
-    }
-
-    func test_aimNeverExceedsRepMax_forAnyInput() {
-        for last in 0...40 { for lo in 1...12 { for hi in lo...(lo + 6) {
-            let a = OverloadAimRule.aim(plannedLoad: 100, isBodyweight: false, repMin: lo, repMax: hi, lastReps: last, lastLoad: 100)
-            XCTAssertLessThanOrEqual(a.aim, hi)
-            let b = OverloadAimRule.aim(plannedLoad: 0, isBodyweight: true, repMin: lo, repMax: hi, lastReps: last, lastLoad: 0)
-            XCTAssertLessThanOrEqual(b.aim, hi)
-        } } }
-    }
-
-    // MARK: the history
-
-    func test_perSet_fromTheLastSameWaveExposure() throws {
-        let last = item(wave: "a", logged: [(9, 100), (8, 100), (10, 100)])
-        let today = item(wave: "a", load: 100)
-        let (ctx, t) = try setup(last: last, today: today)
-        let aims = try XCTUnwrap(OverloadAimRule.aims(for: today, in: t, allSessions: try ctx.fetch(FetchDescriptor<Session>())))
-        XCTAssertEqual(aims[0]?.caption, "Last 9 · aim 10")
-        XCTAssertEqual(aims[1]?.caption, "Last 8 · aim 9")
-        XCTAssertEqual(aims[2]?.caption, "Last 10 · aim 10", "capped at repMax")
-    }
-
-    func test_anIncrease_isNewLoad_onEverySet() throws {
-        let last = item(wave: "a", logged: [(10, 100), (10, 100), (10, 100)])
-        let today = item(wave: "a", load: 105)
-        let (ctx, t) = try setup(last: last, today: today)
-        let aims = try XCTUnwrap(OverloadAimRule.aims(for: today, in: t, allSessions: try ctx.fetch(FetchDescriptor<Session>())))
-        XCTAssertEqual(Set(aims.values.map(\.caption)), ["New load · aim 8"])
-    }
-
-    func test_anotherWaveLetter_isNotHistory() throws {
-        let last = item(wave: "b", logged: [(10, 100), (10, 100), (10, 100)])
-        let today = item(wave: "a", load: 100)
-        let (ctx, t) = try setup(last: last, today: today)
-        let aims = try XCTUnwrap(OverloadAimRule.aims(for: today, in: t, allSessions: try ctx.fetch(FetchDescriptor<Session>())))
-        XCTAssertEqual(Set(aims.values.map(\.caption)), ["aim 8"])
-    }
-
-    func test_waveless_deload_andMaintenance_keepTodaysPrefill() throws {
-        let today = item(wave: "")
-        let (ctx, t) = try setup(last: nil, today: today)
-        XCTAssertNil(OverloadAimRule.aims(for: today, in: t, allSessions: try ctx.fetch(FetchDescriptor<Session>())))
-        let d = item(wave: "deload")
-        let (ctx2, t2) = try setup(last: nil, today: d)
-        XCTAssertNil(OverloadAimRule.aims(for: d, in: t2, allSessions: try ctx2.fetch(FetchDescriptor<Session>())))
-    }
-
-    func test_bodyweightLift_usesLastReps() throws {
-        let last = item("pull_up", wave: "a", load: 0, logged: [(9, 0), (8, 0), (7, 0)], repMin: 6, repMax: 12)
-        let today = item("pull_up", wave: "a", load: 0, repMin: 6, repMax: 12)
-        let (ctx, t) = try setup(last: last, today: today)
-        let aims = try XCTUnwrap(OverloadAimRule.aims(for: today, in: t, allSessions: try ctx.fetch(FetchDescriptor<Session>())))
-        XCTAssertEqual(aims[0]?.aim, 10); XCTAssertEqual(aims[1]?.aim, 9); XCTAssertEqual(aims[2]?.aim, 8)
-    }
-
-    // MARK: prefill, not plan
-
-    func test_theRepsFieldStartsAtTheAim_thePlanIsUnchanged() throws {
+    func test_theRepsFieldStartsAtThePlannedReps_whateverTheHistory() throws {
         let last = item(wave: "a", logged: [(9, 100), (8, 100), (8, 100)])
         let today = item(wave: "a", load: 100)
-        let (_, t) = try setup(last: last, today: today)
-        let vm = SessionScreenViewModel(session: t)
-        let sets = try XCTUnwrap(vm.exercises.first).sets
-        XCTAssertEqual(sets[0].actualRepsText, "10")
-        XCTAssertEqual(sets[1].actualRepsText, "9")
-        XCTAssertEqual(sets[0].plannedReps, 8, "planned reps never change")
-        XCTAssertEqual(today.plannedRepsBySet, [8, 8, 8], "the stored plan is untouched")
-        XCTAssertEqual(today.actualReps, [], "nothing is logged by showing an aim")
-    }
-
-    func test_aLoggedSet_keepsWhatWasLogged_notTheAim() throws {
-        let last = item(wave: "a", logged: [(9, 100), (8, 100), (8, 100)])
-        let today = item(wave: "a", load: 100)
-        today.actualReps = [8, 0, 0]; today.actualLoads = [100, 0, 0]
         let (_, t) = try setup(last: last, today: today)
         let sets = try XCTUnwrap(SessionScreenViewModel(session: t).exercises.first).sets
-        XCTAssertEqual(sets[0].actualRepsText, "8")
-        XCTAssertNil(sets[0].aim, "a logged set shows no aim")
-        XCTAssertEqual(sets[1].actualRepsText, "9")
+        XCTAssertEqual(sets.prefix(3).map(\.actualRepsText), ["8", "8", "8"], "no aim prefill: the field starts at the planned reps")
+        XCTAssertEqual(today.plannedRepsBySet, [8, 8, 8])
+        XCTAssertEqual(today.actualReps, [], "nothing is logged by opening the card")
+    }
+
+    func test_aLoggedSet_keepsWhatWasLogged() throws {
+        let last = item(wave: "a", logged: [(9, 100), (8, 100), (8, 100)])
+        let today = item(wave: "a", load: 100)
+        today.actualReps = [10, 0, 0]; today.actualLoads = [100, 0, 0]
+        let (_, t) = try setup(last: last, today: today)
+        let sets = try XCTUnwrap(SessionScreenViewModel(session: t).exercises.first).sets
+        XCTAssertEqual(sets[0].actualRepsText, "10")
+        XCTAssertEqual(sets[1].actualRepsText, "8")
     }
 }

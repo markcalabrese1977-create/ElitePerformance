@@ -4303,3 +4303,40 @@ final class PropagationSourceScanTests: XCTestCase {
         XCTAssertEqual(hits, [], "propagation pairs items by exercise, not by position")
     }
 }
+
+// MARK: - Collapse is manual
+
+final class DoneCollapseTests: XCTestCase {
+    func test_nothingIsCollapsedUntilTheLifterFoldsIt() {
+        // a finished exercise starts open: the state is empty, so the last logged set folds nothing
+        let finished: Set<Int> = [1, 2]
+        XCTAssertTrue(DoneCollapse.anyOpen(finished: finished, collapsed: []))
+        XCTAssertFalse(DoneCollapse.anyOpen(finished: Set<Int>(), collapsed: Set<Int>()))
+    }
+
+    func test_collapseDone_foldsEveryFinishedExercise_thenShowAllOpensThem() {
+        var state: Set<Int> = []
+        state = DoneCollapse.toggledAll(finished: [1, 2], collapsed: state)
+        XCTAssertEqual(state, [1, 2])
+        XCTAssertFalse(DoneCollapse.anyOpen(finished: [1, 2], collapsed: state))
+        state = DoneCollapse.toggledAll(finished: [1, 2], collapsed: state)
+        XCTAssertEqual(state, [])
+    }
+
+    func test_oneFoldedByHand_collapseDoneFoldsTheRest() {
+        XCTAssertEqual(DoneCollapse.toggledAll(finished: [1, 2, 3], collapsed: [2]), [1, 2, 3])
+    }
+
+    func test_anExerciseThatIsNoLongerFinished_dropsOut() {
+        XCTAssertEqual(DoneCollapse.pruned(finished: [1], collapsed: [1, 2]), [1])
+    }
+}
+
+extension ExerciseCollapseTests {
+    func test_coachVerdictIsPartOfTheFoldedRow() {
+        var e = exercise([set(1, .completed, load: 135, reps: 10)])
+        e.coachMessage = "Hold at 135."
+        XCTAssertEqual(e.coachMessage, "Hold at 135.")
+        XCTAssertTrue(e.isCollapsible)
+    }
+}

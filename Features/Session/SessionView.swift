@@ -33,10 +33,10 @@ struct SessionView: View {
     private var asksReadiness: Bool { (try? modelContext.fetch(FetchDescriptor<UserProfile>()).first)?.asksReadinessOn ?? true }
     /// "Last A: 315 x 5, 6, 5, 5" per exerciseId — computed once when the screen loads.
     @State private var lastLetterCaptions: [String: String] = [:]
-    /// Finished exercises collapse to one summary row. Per-view state, never stored: "Show all" expands every card; a tapped
-    /// summary row expands just that one.
-    @State private var showAllExercises = false
-    @State private var expandedDone: Set<UUID> = []
+    /// Collapsing a finished exercise is manual: nothing folds by itself when the last set is logged. "Collapse" on a finished card
+    /// folds that one, "Collapse done" at the top folds every finished one, a tapped summary row (or "Show all") opens them again.
+    /// Per-view state, never stored.
+    @State private var collapsedDone: Set<UUID> = []
 
     // MARK: - Initializers
 
@@ -113,14 +113,15 @@ struct SessionView: View {
                 if viewModel.exercises.contains(where: \.isCollapsible) {
                     HStack {
                         Spacer()
+                        let finished = Set(viewModel.exercises.filter(\.isCollapsible).map(\.id))
+                        let anyOpen = DoneCollapse.anyOpen(finished: finished, collapsed: collapsedDone)
                         Button {
                             withAnimation(.easeInOut(duration: 0.2)) {
-                                showAllExercises.toggle()
-                                if !showAllExercises { expandedDone.removeAll() }
+                                collapsedDone = DoneCollapse.toggledAll(finished: finished, collapsed: collapsedDone)
                             }
                         } label: {
-                            Label(showAllExercises ? "Collapse done" : "Show all",
-                                  systemImage: showAllExercises ? "rectangle.compress.vertical" : "rectangle.expand.vertical")
+                            Label(anyOpen ? "Collapse done" : "Show all",
+                                  systemImage: anyOpen ? "rectangle.compress.vertical" : "rectangle.expand.vertical")
                                 .font(.caption)
                                 .fontWeight(.semibold)
                         }
@@ -134,10 +135,10 @@ struct SessionView: View {
                     SessionExerciseCardView(
                         exercise: exercise,
                         lastLetterCaption: lastLetterCaptions[exercise.exerciseId],
-                        isCollapsed: exercise.isCollapsible && !showAllExercises && !expandedDone.contains(exercise.id),
+                        isCollapsed: exercise.isCollapsible && collapsedDone.contains(exercise.id),
                         onToggleCollapsed: { [exerciseId = exercise.id] in
                             withAnimation(.easeInOut(duration: 0.2)) {
-                                if expandedDone.contains(exerciseId) { expandedDone.remove(exerciseId) } else { expandedDone.insert(exerciseId) }
+                                if collapsedDone.contains(exerciseId) { collapsedDone.remove(exerciseId) } else { collapsedDone.insert(exerciseId) }
                             }
                         },
                         onLoadChanged: { setIndex, text in
@@ -307,9 +308,9 @@ struct SessionView: View {
             lastLetterCaptions = viewModel.lastLetterCaptions(context: modelContext)
         }
         .onDisappear(perform: restoreIdleTimerIfNeeded)
-        // An exercise that stops being finished (a set was added) forgets that it was expanded, so it collapses again when done.
+        // An exercise that stops being finished (a set was added) opens again, and stays open until it is collapsed by hand.
         .onChange(of: viewModel.exercises.filter(\.isCollapsible).map(\.id)) { ids in
-            expandedDone.formIntersection(Set(ids))
+            collapsedDone = DoneCollapse.pruned(finished: Set(ids), collapsed: collapsedDone)
         }
         .onChange(of: isWarmupHidden) { hidden in
             AppStateBridge.setWarmupHidden(hidden, in: modelContext)
@@ -809,6 +810,7 @@ private struct SessionExerciseCardView: View {
                             Image(systemName: "chevron.down").font(.caption).foregroundStyle(.secondary)
                         }
                         collapsedSummaryText
+                        collapsedCoachText
                     }
                 } else {
                     HStack(alignment: .top, spacing: 10) {
@@ -816,6 +818,7 @@ private struct SessionExerciseCardView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             collapsedName
                             collapsedSummaryText
+                            collapsedCoachText
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         Image(systemName: "chevron.down").font(.caption).foregroundStyle(.secondary)
@@ -828,7 +831,7 @@ private struct SessionExerciseCardView: View {
         }
         .buttonStyle(.plain)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(exercise.name), \(exercise.collapsedSummary). Done. Double tap to expand.")
+        .accessibilityLabel("\(exercise.name), \(exercise.collapsedSummary). \(exercise.coachMessage.trimmingCharacters(in: .whitespacesAndNewlines)) Done. Double tap to expand.")
         .accessibilityIdentifier("collapsedExercise")
     }
 
@@ -839,6 +842,19 @@ private struct SessionExerciseCardView: View {
             .foregroundStyle(.primary)
             .frame(maxWidth: .infinity, alignment: .leading)
             .fixedSize(horizontal: false, vertical: true)
+    }
+
+    /// The coach's verdict for the finished exercise stays on the folded row.
+    @ViewBuilder private var collapsedCoachText: some View {
+        let note = exercise.coachMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !note.isEmpty {
+            Text(note)
+                .font(.caption)
+                .foregroundStyle(.blue)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("collapsedCoachNote")
+        }
     }
 
     private var collapsedSummaryText: some View {
@@ -1430,16 +1446,6 @@ private struct SessionSetRowView: View {
                 .foregroundStyle(!isExtraSet && uiSet.plannedLoad > 0 ? Color.blue.opacity(0.8) : Color.secondary)
                 .lineLimit(2)
                 .minimumScaleFactor(0.8)
-
-            // The overload aim for this set (unlogged planned sets only): "Last 9 · aim 10" / "New load · aim 8".
-            if let aim = uiSet.aim, !isExtraSet, !isLocked, repRange.min != repRange.max {
-                Text(aim.caption)
-                    .font(.caption)
-                    .fontWeight(.semibold)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityIdentifier("overloadAim")
-            }
 
             // ACTUAL inputs row: the three inputs get the whole width; at the largest text sizes RIR drops under Load/Reps.
             // Every input has a fixed (Dynamic-Type-scaled) width, so which layout fits depends only on the text size and the
@@ -2879,13 +2885,8 @@ extension SessionScreenViewModel {
         // Legacy items may predate SessionItem.id; the UI rows key on it, so backfill (saved with the next persist).
         for item in items where item.id == nil { item.id = UUID() }
 
-        // History for the overload aim: read once per build (the same fetch the "Last A:" captions make).
-        let aimSessions: [Session] = session.modelContext.flatMap { try? $0.fetch(FetchDescriptor<Session>()) } ?? []
-        let aimCustoms: [CustomExercise] = session.modelContext.flatMap { try? $0.fetch(FetchDescriptor<CustomExercise>()) } ?? []
-
         let exercises: [UISessionExercise] = items.map { item in
             let catalogExercise = ExerciseCatalog.all.first(where: { $0.id == item.exerciseId })
-            let aims = OverloadAimRule.aims(for: item, in: session, allSessions: aimSessions, customExercises: aimCustoms)
             let name = {
                 if let snapshot = item.exerciseNameSnapshot?
                     .trimmingCharacters(in: .whitespacesAndNewlines),
@@ -3035,8 +3036,7 @@ extension SessionScreenViewModel {
                                         dropSets: dropEntries,
                                         pumpRating: pumpRating,
                                         isTop: isTop,
-                                        unit: unit,
-                                        aim: (isPlannedWorkingSet && actualReps == nil) ? aims?[idx] : nil
+                                        unit: unit
                                     )
                                 )
             }
@@ -3330,8 +3330,6 @@ struct UISessionSet: Identifiable {
     var plannedRepsText: String
     var actualLoadText: String
     var actualRepsText: String
-    /// Display and prefill only: the reps this set aims for ("Last 9 · aim 10"). The planned reps above never change.
-    var aim: OverloadAim?
 
     /// The set as logged, held while "Edit set" is open (nil otherwise). See `SessionViewModel.editSet`.
     struct EditSnapshot {
@@ -3391,11 +3389,9 @@ struct UISessionSet: Identifiable {
         dropSets: [DropSetEntry] = [],
         pumpRating: PumpRating = .none,
         isTop: Bool = false,
-        unit: LoadUnit = .lb,
-        aim: OverloadAim? = nil
+        unit: LoadUnit = .lb
     ) {
         self.unit = unit
-        self.aim = aim
         self.isTop = isTop
         self.index = index
         self.plannedLoad = plannedLoad
@@ -3432,8 +3428,6 @@ struct UISessionSet: Identifiable {
         
         if let actualReps {
             self.actualRepsText = "\(actualReps)"
-        } else if let aim {
-            self.actualRepsText = "\(aim.aim)"   // the Reps field starts at the aim; what is logged is what the lifter confirms
         } else {
             self.actualRepsText = "\(plannedReps)"
         }
@@ -4055,6 +4049,18 @@ private struct SessionNoteField: View {
 
 
 // MARK: - Finished exercises collapse to one row (display only)
+
+/// The manual collapse state of finished exercises: nothing is collapsed until the lifter folds it ("Collapse" on a card, "Collapse done" at the top).
+enum DoneCollapse {
+    /// At least one finished exercise is still open (the top button then says "Collapse done").
+    static func anyOpen<ID: Hashable>(finished: Set<ID>, collapsed: Set<ID>) -> Bool { !finished.isSubset(of: collapsed) }
+    /// "Collapse done" folds every finished exercise; with all of them folded the same button ("Show all") opens them again.
+    static func toggledAll<ID: Hashable>(finished: Set<ID>, collapsed: Set<ID>) -> Set<ID> {
+        anyOpen(finished: finished, collapsed: collapsed) ? collapsed.union(finished) : []
+    }
+    /// An exercise that is no longer finished (a set was added) drops out of the folded set.
+    static func pruned<ID: Hashable>(finished: Set<ID>, collapsed: Set<ID>) -> Set<ID> { collapsed.intersection(finished) }
+}
 
 extension UISessionExercise {
     /// Every planned row is logged or skipped and no row is open for editing. Nothing collapses while a set remains, and an
