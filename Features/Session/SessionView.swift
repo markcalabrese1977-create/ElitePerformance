@@ -33,6 +33,10 @@ struct SessionView: View {
     private var asksReadiness: Bool { (try? modelContext.fetch(FetchDescriptor<UserProfile>()).first)?.asksReadinessOn ?? true }
     /// "Last A: 315 x 5, 6, 5, 5" per exerciseId — computed once when the screen loads.
     @State private var lastLetterCaptions: [String: String] = [:]
+    /// Finished exercises collapse to one summary row. Per-view state, never stored: "Show all" expands every card; a tapped
+    /// summary row expands just that one.
+    @State private var showAllExercises = false
+    @State private var expandedDone: Set<UUID> = []
 
     // MARK: - Initializers
 
@@ -106,10 +110,36 @@ struct SessionView: View {
                     completionBanner
                 }
 
+                if viewModel.exercises.contains(where: \.isCollapsible) {
+                    HStack {
+                        Spacer()
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                showAllExercises.toggle()
+                                if !showAllExercises { expandedDone.removeAll() }
+                            }
+                        } label: {
+                            Label(showAllExercises ? "Collapse done" : "Show all",
+                                  systemImage: showAllExercises ? "rectangle.compress.vertical" : "rectangle.expand.vertical")
+                                .font(.caption)
+                                .fontWeight(.semibold)
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.blue)
+                        .accessibilityIdentifier("collapseDoneToggle")
+                    }
+                }
+
                 ForEach(Array(viewModel.exercises.enumerated()), id: \.element.id) { index, exercise in
                     SessionExerciseCardView(
                         exercise: exercise,
                         lastLetterCaption: lastLetterCaptions[exercise.exerciseId],
+                        isCollapsed: exercise.isCollapsible && !showAllExercises && !expandedDone.contains(exercise.id),
+                        onToggleCollapsed: { [exerciseId = exercise.id] in
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                if expandedDone.contains(exerciseId) { expandedDone.remove(exerciseId) } else { expandedDone.insert(exerciseId) }
+                            }
+                        },
                         onLoadChanged: { setIndex, text in
                             viewModel.updateActualLoad(
                                 exerciseID: exercise.id,
@@ -277,6 +307,10 @@ struct SessionView: View {
             lastLetterCaptions = viewModel.lastLetterCaptions(context: modelContext)
         }
         .onDisappear(perform: restoreIdleTimerIfNeeded)
+        // An exercise that stops being finished (a set was added) forgets that it was expanded, so it collapses again when done.
+        .onChange(of: viewModel.exercises.filter(\.isCollapsible).map(\.id)) { ids in
+            expandedDone.formIntersection(Set(ids))
+        }
         .onChange(of: isWarmupHidden) { hidden in
             AppStateBridge.setWarmupHidden(hidden, in: modelContext)
         }
@@ -564,6 +598,9 @@ private struct SessionExerciseCardView: View {
     let exercise: UISessionExercise
     /// Last same-letter performance caption; nil hides the line.
     let lastLetterCaption: String?
+    /// A finished exercise shows as one summary row; tapping it (or the Collapse row of an expanded one) toggles.
+    let isCollapsed: Bool
+    let onToggleCollapsed: () -> Void
 
     let onLoadChanged: (_ setIndex: Int, _ text: String) -> Void
     let onRepsChanged: (_ setIndex: Int, _ text: String) -> Void
@@ -758,7 +795,48 @@ private struct SessionExerciseCardView: View {
         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
     }
 
+    @ViewBuilder
     var body: some View {
+        if isCollapsed {
+            collapsedRow
+        } else {
+            fullCard
+        }
+    }
+
+    /// One row for a finished exercise: check, name, "3 sets · 135 × 10·9·8" (or "skipped"). Tap expands.
+    private var collapsedRow: some View {
+        Button(action: onToggleCollapsed) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(exercise.name)
+                        .font(.subheadline)
+                        .fontWeight(.semibold)
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(exercise.collapsedSummary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                Image(systemName: "chevron.down")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(12)
+            .background(RoundedRectangle(cornerRadius: 16).fill(Color(.systemBackground)).shadow(radius: 2, y: 1))
+            .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.green.opacity(0.4), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(exercise.name), \(exercise.collapsedSummary). Done. Double tap to expand.")
+        .accessibilityIdentifier("collapsedExercise")
+    }
+
+    private var fullCard: some View {
         VStack(alignment: .leading, spacing: 8) {
             // The title column and the controls (sets / note / history / Swap) are laid out by Dynamic Type, never by content:
             // from XXXL up the controls drop BELOW the title, so the card can never be pushed wider than the screen.
@@ -867,6 +945,17 @@ private struct SessionExerciseCardView: View {
                     .font(.caption)
                     .foregroundStyle(.blue)
                     .padding(.top, 4)
+            }
+
+            if exercise.isCollapsible {
+                Button(action: onToggleCollapsed) {
+                    Label("Collapse", systemImage: "chevron.up")
+                        .font(.caption)
+                        .fontWeight(.semibold)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.blue)
+                .accessibilityIdentifier("collapseExercise")
             }
         }
         .padding(12)
@@ -3868,5 +3957,33 @@ private struct SessionNoteField: View {
         }
         .padding(.top, 6)
         .onAppear { draft = text }
+    }
+}
+
+
+// MARK: - Finished exercises collapse to one row (display only)
+
+extension UISessionExercise {
+    /// Every planned row is logged or skipped and no row is open for editing. Nothing collapses while a set remains, and an
+    /// exercise being edited stays open.
+    var isCollapsible: Bool { isComplete && !sets.contains { $0.isEditing } }
+
+    /// "3 sets · 135 × 10·9·8" (loads that differ: "135/130 × 10·9·8"; no external load: "10·9·8 reps"), "· 1 skipped" when some planned
+    /// sets were skipped, "skipped" when none was logged. Reads the logged sets only.
+    var collapsedSummary: String {
+        let logged = displaySets.filter { $0.status == .completed }
+        let skipped = sets.filter { isPlannedRow($0) && $0.status.isAnySkip }.count
+        guard !logged.isEmpty else { return "skipped" }
+        let reps = logged.map { String($0.actualReps ?? 0) }.joined(separator: "·")
+        var loads: [String] = []
+        for set in logged {
+            guard let load = set.actualLoad, load > 0 else { continue }
+            let text = LoadFormatter(unit: set.unit).compact(load)
+            if !loads.contains(text) { loads.append(text) }
+        }
+        let work = loads.isEmpty ? "\(reps) reps" : "\(loads.joined(separator: "/")) × \(reps)"
+        var parts = ["\(logged.count) set\(logged.count == 1 ? "" : "s")", work]
+        if skipped > 0 { parts.append("\(skipped) skipped") }
+        return parts.joined(separator: " · ")
     }
 }

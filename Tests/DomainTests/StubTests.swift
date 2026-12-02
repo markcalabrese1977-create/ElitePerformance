@@ -4066,3 +4066,69 @@ final class PropagationBySlotTests: XCTestCase {
         XCTAssertEqual(Set(slots.values.map(\.label)).count, slots.count, "every label in the week appears once: each is occurrence 1")
     }
 }
+
+// MARK: - Finished exercises collapse to one summary row (display only)
+
+final class ExerciseCollapseTests: XCTestCase {
+    private func set(_ i: Int, _ status: SetStatus, load: Double? = nil, reps: Int? = nil, id: String = "bench_press") -> UISessionSet {
+        UISessionSet(index: i, exerciseId: id, plannedLoad: 135, plannedReps: 10, plannedRIR: 2, actualLoad: load, actualReps: reps, status: status)
+    }
+    private func exercise(_ sets: [UISessionSet], id: String = "bench_press", name: String = "Bench Press", targetSets: Int? = nil) -> UISessionExercise {
+        UISessionExercise(exerciseId: id, name: name, detail: "", weekInMeso: 1, targetSets: targetSets ?? sets.count, sets: sets)
+    }
+
+    func test_collapseRule_allLogged_allSkipped_partial() {
+        let logged = exercise([set(1, .completed, load: 135, reps: 10), set(2, .completed, load: 135, reps: 9), set(3, .completed, load: 135, reps: 8)])
+        XCTAssertTrue(logged.isCollapsible)
+        let skipped = exercise([set(1, .skipped), set(2, .skippedPain), set(3, .skippedFatigue)])
+        XCTAssertTrue(skipped.isCollapsible, "every planned set skipped counts as finished")
+        let mixed = exercise([set(1, .completed, load: 135, reps: 10), set(2, .skipped), set(3, .completed, load: 135, reps: 9)])
+        XCTAssertTrue(mixed.isCollapsible)
+        let partial = exercise([set(1, .completed, load: 135, reps: 10), set(2, .notStarted), set(3, .notStarted)])
+        XCTAssertFalse(partial.isCollapsible, "nothing collapses while a set remains")
+        let started = exercise([set(1, .completed, load: 135, reps: 10), set(2, .inProgress), set(3, .completed, load: 135, reps: 9)])
+        XCTAssertFalse(started.isCollapsible)
+        XCTAssertFalse(exercise([set(1, .notStarted), set(2, .notStarted)]).isCollapsible)
+    }
+
+    func test_anOpenEdit_keepsTheExerciseExpanded() {
+        var s1 = set(1, .completed, load: 135, reps: 10)
+        s1.beginEdit()
+        let e = exercise([s1, set(2, .completed, load: 135, reps: 9)])
+        XCTAssertTrue(e.isComplete)
+        XCTAssertFalse(e.isCollapsible, "editing requires the expanded card")
+    }
+
+    func test_addingASet_uncollapses_thenLoggingIt_collapsesAgain() {
+        var sets = [set(1, .completed, load: 135, reps: 10), set(2, .completed, load: 135, reps: 9)]
+        XCTAssertTrue(exercise(sets, targetSets: 2).isCollapsible)
+        sets.append(set(3, .notStarted))
+        XCTAssertFalse(exercise(sets, targetSets: 3).isCollapsible)
+        sets[2].status = .completed; sets[2].actualLoad = 135; sets[2].actualReps = 8
+        XCTAssertTrue(exercise(sets, targetSets: 3).isCollapsible)
+    }
+
+    func test_summaryText() {
+        XCTAssertEqual(exercise([set(1, .completed, load: 135, reps: 10), set(2, .completed, load: 135, reps: 9), set(3, .completed, load: 135, reps: 8)]).collapsedSummary,
+                       "3 sets · 135 × 10·9·8")
+        XCTAssertEqual(exercise([set(1, .completed, load: 135, reps: 10), set(2, .completed, load: 130, reps: 9)]).collapsedSummary,
+                       "2 sets · 135/130 × 10·9")
+        XCTAssertEqual(exercise([set(1, .completed, load: 52.5, reps: 12)]).collapsedSummary, "1 set · 52.5 × 12")
+        XCTAssertEqual(exercise([set(1, .skipped), set(2, .skipped)]).collapsedSummary, "skipped")
+        XCTAssertEqual(exercise([set(1, .completed, load: 135, reps: 10), set(2, .skippedPain), set(3, .completed, load: 135, reps: 9)]).collapsedSummary,
+                       "2 sets · 135 × 10·9 · 1 skipped")
+    }
+
+    func test_summary_bodyweightRowsShowRepsOnly() {
+        let pullUps = exercise([set(1, .completed, load: 0, reps: 8, id: "pull_up"), set(2, .completed, load: 0, reps: 7, id: "pull_up")], id: "pull_up", name: "Pull-Up")
+        XCTAssertEqual(pullUps.collapsedSummary, "2 sets · 8·7 reps")
+        let noLoad = exercise([set(1, .completed, load: nil, reps: 12, id: "pull_up")], id: "pull_up", name: "Pull-Up")
+        XCTAssertEqual(noLoad.collapsedSummary, "1 set · 12 reps")
+    }
+
+    func test_summary_extraLoggedSetsAreCounted_notStartedExtrasAreNot() {
+        let e = exercise([set(1, .completed, load: 135, reps: 10), set(2, .completed, load: 135, reps: 9), set(3, .completed, load: 135, reps: 8)], targetSets: 2)
+        XCTAssertTrue(e.isCollapsible)
+        XCTAssertEqual(e.collapsedSummary, "3 sets · 135 × 10·9·8")
+    }
+}
