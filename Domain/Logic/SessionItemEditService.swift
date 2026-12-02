@@ -2755,31 +2755,45 @@ extension SessionItemEditService {
         // session. The completed session keeps its letter (it is history), so it is read as wave-less for the replay and restored right after.
         let engine = PlanMemoryEngine(context: context)
         let days = Dictionary(grouping: order.filter { !unmatchedIDs.contains($0.1.persistentModelID) }.map { $0.0 }, by: { ($0.dayLabel ?? "").trimmingCharacters(in: .whitespaces).lowercased() })
-        for (_, remaining) in days {
+        /// What an item plans now (its suggested load, or its heaviest slot).
+        func plannedLoad(_ i: SessionItem) -> Double { max(i.suggestedLoad, i.plannedLoadsBySet.max() ?? 0) }
+        for (_, group) in days {
+            // `order` has one entry per ITEM, so a session shows up once per exercise: one entry per session here.
+            var seenSessions = Set<PersistentIdentifier>()
+            let remaining = group.filter { seenSessions.insert($0.persistentModelID).inserted }
             guard let sample = remaining.first,
                   let source = meso.sessions.filter({ $0.status == .completed && SessionDayLabelMatcher.matches($0.dayLabel, sample.dayLabel) })
                     .max(by: { $0.date < $1.date }) else { continue }
             let firstRemaining = remaining.sorted { $0.date < $1.date }
+            // Loads ALREADY WRITTEN on this day's unstarted sessions before anything below runs, per exercise: the week-1 increase the
+            // rotation parked on the next A week sits here. The conversion never lowers a load below it.
+            func converted(_ i: SessionItem) -> Bool { i.waveRaw == nil && !isDeloadItem(i) && !i.planEdited }
+            var written: [String: Double] = [:]
+            for s in firstRemaining { for i in s.items where converted(i) {
+                let c = ExerciseCatalog.canonicalExerciseId(for: i.exerciseId)
+                written[c] = max(written[c] ?? 0, plannedLoad(i))
+            } }
             let waveBackup = source.items.map { ($0, $0.waveRaw) }
             for item in source.items where item.waveRaw?.lowercased() != "deload" { item.waveRaw = nil }
-            // Plan loads on the first remaining session before the replay, to see what it wrote.
-            let first = firstRemaining[0]
-            let loadsBefore = Dictionary(uniqueKeysWithValues: first.items.map { ($0.persistentModelID, ($0.suggestedLoad, $0.plannedLoadsBySet)) })
             // The source is a completed session: history. No baseline is adopted into it (the targets are filled afterwards by the same
             // placeholder rule a launch runs), so the replay cannot write to it.
             engine.carryForwardPlans(from: source, adoptBaseline: false)
             for (item, wave) in waveBackup { item.waveRaw = wave }
-            // Every later remaining session of that day takes the load the first one was given (planEdited ones keep theirs).
-            for firstItem in first.items {
-                guard let was = loadsBefore[firstItem.persistentModelID],
-                      was.0 != firstItem.suggestedLoad || was.1 != firstItem.plannedLoadsBySet else { continue }
+            // The decision lands on the NEXT planned session of the day (increase: +step, hold: the same load), never below a load already
+            // written on that day's sessions; every later unstarted session takes that load unless it is lower-than-written or hand-edited.
+            let first = firstRemaining[0]
+            for firstItem in first.items where converted(firstItem) {
                 let canonical = ExerciseCatalog.canonicalExerciseId(for: firstItem.exerciseId)
+                let floor = written[canonical] ?? 0
+                let top = firstItem.hasTopSet ? firstItem.topValues(firstItem.plannedLoadsBySet, fallback: 0).first : nil
+                if floor > plannedLoad(firstItem) + 0.001 {
+                    PlanMemoryEngine.applyPropagatedLoad(floor, top: top, to: firstItem)
+                }
+                let decided = max(plannedLoad(firstItem), floor)
                 for later in firstRemaining.dropFirst() {
                     guard let dst = later.items.first(where: { ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) == canonical }),
-                          dst.waveRaw == nil, !isDeloadItem(dst) else { continue }
-                    if dst.planEdited { continue }
-                    let top = firstItem.hasTopSet ? firstItem.topValues(firstItem.plannedLoadsBySet, fallback: 0).first : nil
-                    PlanMemoryEngine.applyPropagatedLoad(firstItem.suggestedLoad, top: top, to: dst)
+                          converted(dst), plannedLoad(dst) + 0.001 < decided else { continue }
+                    PlanMemoryEngine.applyPropagatedLoad(decided, top: top, to: dst)
                 }
             }
         }

@@ -197,12 +197,17 @@ enum PlaceholderRefresh {
                 let letter = letterKey(item)
                 let canonical = ExerciseCatalog.canonicalExerciseId(for: item.exerciseId)
 
+                // A wave-less target (a converted block, or a program the lifter wrote) chains to the day's previous session of this exercise
+                // whatever letter that session carried: history keeps its week letter after "Make every week the same", the target does not.
+                func sameSlot(_ i: SessionItem) -> Bool {
+                    ExerciseCatalog.canonicalExerciseId(for: i.exerciseId) == canonical && (letter.isEmpty ? letterKey(i) != "deload" : letterKey(i) == letter)
+                }
                 let predecessor = all.last { s in
                     s.date < target.date && s.meso?.persistentModelID == meso.persistentModelID
                         && SessionDayLabelMatcher.matches(s.dayLabel, target.dayLabel)
-                        && s.items.contains { ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) == canonical && letterKey($0) == letter }
+                        && s.items.contains(where: sameSlot)
                 }
-                let predItem = predecessor?.items.first { ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) == canonical && letterKey($0) == letter }
+                let predItem = predecessor?.items.first(where: sameSlot)
 
                 var outcome: Outcome = .leave
                 if let predecessor, let predItem {
@@ -424,7 +429,13 @@ enum PlaceholderRefresh {
         }.sorted { $0.date > $1.date }
         if let o = derive(for: item, from: sameDay, crossDay: false, why: why, ctx: ctx) { return o }
 
-        let otherDays = completed.filter { s in
+        // Another day's session is evidence only when this day has never done the exercise: with history of its own, the day keeps
+        // the load its own sessions wrote (a converted block's Lower B calf raise is not re-estimated from Lower A).
+        let dayHasHistory = completed.contains { s in
+            s.date < target.date && s.meso?.persistentModelID == meso.persistentModelID && SessionDayLabelMatcher.matches(s.dayLabel, target.dayLabel)
+                && s.items.contains { ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) == canonical && letterKey($0) != "deload" }
+        }
+        let otherDays = dayHasHistory ? [] : completed.filter { s in
             s.date < target.date && s.meso?.persistentModelID == meso.persistentModelID
                 && (calendar.dateComponents([.day], from: calendar.startOfDay(for: s.date), to: targetDay).day ?? Int.max) <= windowDays
         }.sorted { $0.date > $1.date }

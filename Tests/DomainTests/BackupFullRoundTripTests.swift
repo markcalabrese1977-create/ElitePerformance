@@ -6963,3 +6963,52 @@ final class RepGoalTextTests: XCTestCase {
         XCTAssertEqual(ProgramDayDetailView.planRepsText(for: b), "10 reps")
     }
 }
+
+// MARK: - X: Angela's Nov 25 backup, converted with "Make every week the same"
+
+/// LOCAL fixture (health data, not committed): TEST_RUNNER_EP_ANGELA_1125 = the backup taken before she converted (Nov 27, build 34). Skipped when absent.
+final class SameEveryWeekAngelaTests: XCTestCase {
+    private var keep: [ModelContainer] = []
+
+    func test_convertedBlock_keepsTheParkedLoads_andTheLaunchPassKeepsThem() throws {
+        guard let p = ProcessInfo.processInfo.environment["EP_ANGELA_1125"], FileManager.default.fileExists(atPath: p) else {
+            throw XCTSkip("set TEST_RUNNER_EP_ANGELA_1125 to Angela's Nov 25 backup")
+        }
+        EffortTracking.mode = .detailed
+        let container = try ModelContainer(for: AppSchema.makeSchema(), configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none))
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: p), modelContainer: container)
+        FixtureClock.pin(p, in: self)
+        keep.append(container)
+        let ctx = ModelContext(container)
+        ctx.autosaveEnabled = false
+        let meso = try XCTUnwrap(try ctx.fetch(FetchDescriptor<MesoBlock>()).first { $0.status == .active })
+        func load(_ i: SessionItem) -> Double { max(i.suggestedLoad, i.plannedLoadsBySet.max() ?? 0) }
+        var before: [PersistentIdentifier: Double] = [:]
+        for s in meso.sessions where s.status == .planned { for i in s.items { before[i.persistentModelID] = load(i) } }
+
+        let undo = FileManager.default.temporaryDirectory.appendingPathComponent("angela_x_\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: undo) }
+        let plan = SessionItemEditService.planSameEveryWeek(meso: meso, keep: "a", context: ctx)
+        _ = try SessionItemEditService.applySameEveryWeek(plan, backupTaken: true, in: ctx, undoDirectory: undo)
+        // the next launch's placeholder pass
+        _ = PlaceholderRefresh.run(in: ctx)
+
+        func w2(_ day: String, _ name: String) -> Double? {
+            meso.sessions.first { $0.weekIndex == 2 && $0.dayLabel == day }?.items.first { ($0.exerciseNameSnapshot ?? "") == name }.map(load)
+        }
+        XCTAssertEqual(w2("Upper A", "Machine Shoulder Press"), 38.5)
+        XCTAssertEqual(w2("Upper A", "Seated Cable Row"), 145)
+        XCTAssertEqual(w2("Upper A", "Kettle Balance Abs"), 27.5)
+        XCTAssertEqual(w2("Lower B", "Barbell RDL"), 123.5)
+        XCTAssertEqual(w2("Lower B", "Seated Calf Raise"), 153.5)
+
+        // no planned load is lower than it was (no week-4 drop), anywhere
+        var lowered: [String] = []
+        for s in meso.sessions where s.status == .planned {
+            for i in s.items where i.waveRaw?.lowercased() != "deload" {
+                if let b = before[i.persistentModelID], load(i) + 0.001 < b { lowered.append("W\(s.weekIndex) \(s.dayLabel ?? "?") \(i.exerciseNameSnapshot ?? i.exerciseId): \(b) -> \(load(i))") }
+            }
+        }
+        XCTAssertEqual(lowered, [], "no conversion lowers a planned load")
+    }
+}

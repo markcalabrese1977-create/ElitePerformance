@@ -1415,3 +1415,70 @@ final class SameEveryWeekReferenceTests: XCTestCase {
         XCTAssertGreaterThan(checked, 0)
     }
 }
+
+// MARK: - X: "Make every week the same" keeps the loads already written
+
+extension SameEveryWeekTests {
+
+    private func loadOf(_ s: Session?) -> Double { s.map { max($0.items[0].suggestedLoad, $0.items[0].plannedLoadsBySet.max() ?? 0) } ?? -1 }
+
+    /// Week 1 held (not every set at the top), while the rotation had parked an increase (110) on the next A week (week 4).
+    private func parkedBlock(_ c: ModelContext) throws -> (MesoBlock, [String: Session]) {
+        let (b, s) = try block(c)
+        for label in ["Push", "Legs"] {
+            let i = s["1\(label)"]!.items[0]
+            i.actualReps = Array(repeating: (i.repMax ?? 15) - 3, count: i.targetSets)   // a hold: below the top of the range
+        }
+        let w4 = s["4Push"]!.items[0]; w4.suggestedLoad = 110; w4.plannedLoadsBySet = Array(repeating: 110, count: w4.targetSets)
+        try c.save()
+        return (b, s)
+    }
+
+    func test_aParkedIncrease_isNotLowered_andLandsOnTheNextSession() throws {
+        let c = try ctx(); let (b, s) = try parkedBlock(c)
+        let plan = Service.planSameEveryWeek(meso: b, keep: "a", context: c)
+        try Service.applySameEveryWeek(plan, backupTaken: true, in: c, undoDirectory: undoDir)
+        XCTAssertEqual(loadOf(s["4Push"]), 110, "the week-4 load written by the rotation is not reset")
+        XCTAssertEqual(loadOf(s["2Push"]), 110, "the parked increase is the next session's load")
+        XCTAssertEqual(loadOf(s["3Push"]), 110, "later sessions take it")
+        XCTAssertEqual(loadOf(s["2Legs"]), 200, "a day with nothing parked keeps its decision (hold at 200)")
+    }
+
+    func test_aHandEditedLaterSession_keepsItsLoad() throws {
+        let c = try ctx(); let (b, s) = try parkedBlock(c)
+        let w3 = s["3Push"]!.items[0]; w3.planEdited = true; w3.suggestedLoad = 95; w3.plannedLoadsBySet = Array(repeating: 95, count: w3.targetSets)
+        try c.save()
+        try Service.applySameEveryWeek(Service.planSameEveryWeek(meso: b, keep: "a", context: c), backupTaken: true, in: c, undoDirectory: undoDir)
+        XCTAssertEqual(loadOf(s["3Push"]), 95)
+        XCTAssertEqual(loadOf(s["2Push"]), 110)
+    }
+
+    func test_noConversion_lowersAPlannedLoad_belowTheLatestPerformedLoad() throws {
+        for parked in [false, true] {
+            let c = try ctx(); let (b, s) = parked ? try parkedBlock(c) : try block(c)
+            var before: [String: Double] = [:]
+            for sess in b.sessions where sess.status == .planned { before["\(sess.weekIndex)\(sess.dayLabel ?? "")"] = loadOf(sess) }
+            try Service.applySameEveryWeek(Service.planSameEveryWeek(meso: b, keep: "a", context: c), backupTaken: true, in: c, undoDirectory: undoDir)
+            for sess in b.sessions where sess.status == .planned && sess.items[0].waveRaw?.lowercased() != "deload" {
+                let key = "\(sess.weekIndex)\(sess.dayLabel ?? "")"
+                let performed = (key.hasSuffix("Push") ? 100.0 : 200.0)
+                XCTAssertGreaterThanOrEqual(loadOf(sess), min(before[key] ?? 0, loadOf(sess)), key)
+                XCTAssertGreaterThanOrEqual(loadOf(sess), before[key] ?? 0, "\(key): a load already written is never lowered (parked=\(parked))")
+                XCTAssertGreaterThanOrEqual(loadOf(sess), performed - 0.001, "\(key): never below the latest performed load")
+            }
+            _ = s
+        }
+    }
+
+    func test_theLaunchPass_doesNotReEstimateAConvertedLoad() throws {
+        let c = try ctx(); let (b, s) = try parkedBlock(c)
+        try Service.applySameEveryWeek(Service.planSameEveryWeek(meso: b, keep: "a", context: c), backupTaken: true, in: c, undoDirectory: undoDir)
+        // a day with history of its own is never re-estimated from another day, and a wave-less target chains to the day's lettered history
+        let now = date(1)
+        PlaceholderRefresh.clock = { now }
+        defer { PlaceholderRefresh.clock = { Date() } }
+        let changes = PlaceholderRefresh.plan(in: c, now: now).filter { $0.oldLoad != $0.newLoad && $0.session.items[0].waveRaw?.lowercased() != "deload" }
+        XCTAssertEqual(changes.map { "\($0.session.weekIndex)\($0.session.dayLabel ?? "") \($0.oldLoad)->\($0.newLoad)" }, [], "no converted load is rewritten")
+        XCTAssertEqual(loadOf(s["2Push"]), 110)
+    }
+}
