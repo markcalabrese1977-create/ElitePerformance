@@ -590,6 +590,22 @@ enum LastSameLetterPerformance {
         allSessions: [Session],
         customExercises: [CustomExercise] = []
     ) -> LastLetterPerformance? {
+        guard let last = lastExposure(for: item, in: session, allSessions: allSessions, customExercises: customExercises) else { return nil }
+        return LastLetterPerformance(
+            waveRaw: last.wave, date: last.session.date, weekIndex: last.session.weekIndex,
+            sets: last.sets, isBodyweight: ExerciseCatalog.isBodyweight(exerciseId: item.exerciseId, customExercises: customExercises)
+        )
+    }
+
+    /// The exposure `find` describes, with the matched item itself (per-set reps AND loads by row): the most recent earlier completed
+    /// same-slot session whose matched item (same canonical exercise, same wave letter) has logged working sets. One matcher for the
+    /// "Last A:" caption and the overload aim, so they can never name different sessions.
+    static func lastExposure(
+        for item: SessionItem,
+        in session: Session,
+        allSessions: [Session],
+        customExercises: [CustomExercise] = []
+    ) -> (session: Session, item: SessionItem, wave: String, sets: [LastLetterPerformance.SetEntry])? {
         guard let wave = item.waveRaw?.trimmingCharacters(in: .whitespaces).lowercased(),
               !wave.isEmpty, wave != "deload" else { return nil }
         guard let meso = session.meso, !meso.isMaintenance else { return nil }
@@ -599,7 +615,7 @@ enum LastSameLetterPerformance {
         let canonicalId = ExerciseCatalog.canonicalExerciseId(for: item.exerciseId)
         let isBodyweight = ExerciseCatalog.isBodyweight(exerciseId: item.exerciseId, customExercises: customExercises)
 
-        var best: (session: Session, sets: [LastLetterPerformance.SetEntry])?
+        var best: (session: Session, item: SessionItem, sets: [LastLetterPerformance.SetEntry])?
         for candidate in allSessions {
             guard isEarlierCompletedSameSlot(candidate, of: session, mesoID: mesoID, day: day) else { continue }
             if let b = best, b.session.date >= candidate.date { continue }
@@ -611,16 +627,14 @@ enum LastSameLetterPerformance {
                 else { continue }
                 let sets = workingSets(of: candidateItem, isBodyweight: isBodyweight)
                 guard !sets.isEmpty else { continue }
-                best = (candidate, sets)
+                best = (candidate, candidateItem, sets)
                 break
             }
         }
         guard let best else { return nil }
-        return LastLetterPerformance(
-            waveRaw: wave, date: best.session.date, weekIndex: best.session.weekIndex,
-            sets: best.sets, isBodyweight: isBodyweight
-        )
+        return (best.session, best.item, wave, best.sets)
     }
+
 
     /// Logged working sets in set order: reps > 0, and load > 0 unless bodyweight (zero-rep padding
     /// rows are ignored). A 4-row top-set pattern (290, 290, 290, 315) is kept as logged.
@@ -1051,5 +1065,65 @@ enum BodyweightCoachLine {
         if total > before { return "\(total) reps, up from \(before)." }
         if total < before { return "\(total) reps, down from \(before)." }
         return "\(total) reps, the same as last time."
+    }
+}
+
+// MARK: - Overload aim per set (display and prefill only)
+
+/// The reps a set aims for, and how the card says so. Never stored and never read by the coach: planned reps are unchanged, and only
+/// what the lifter logs reaches the engine.
+struct OverloadAim: Equatable {
+    /// The Reps field's starting value.
+    let aim: Int
+    /// This set's logged reps last time, when the planned load is the same as last time's (nil otherwise).
+    let lastReps: Int?
+    /// The planned load differs from last time's (an increase, or a step down): the set starts a new load, so it never inherits last time's reps.
+    let isNewLoad: Bool
+
+    /// "Last 9 · aim 10", "New load · aim 8", or just "aim 8" with no history for the set.
+    var caption: String {
+        if isNewLoad { return "New load · aim \(aim)" }
+        if let lastReps { return "Last \(lastReps) · aim \(aim)" }
+        return "aim \(aim)"
+    }
+}
+
+enum OverloadAimRule {
+    /// One set. Same load as the last same-slot, same-wave exposure: that set's logged reps + 1, capped at repMax. A different planned
+    /// load: repMin. No history for the set (or no planned load to compare): repMin. Bodyweight has no load, so history alone decides:
+    /// last reps + 1, capped at repMax.
+    static func aim(plannedLoad: Double, isBodyweight: Bool, repMin: Int, repMax: Int, lastReps: Int?, lastLoad: Double?) -> OverloadAim {
+        let hi = max(repMin, repMax)
+        guard let lastReps, lastReps > 0 else { return OverloadAim(aim: repMin, lastReps: nil, isNewLoad: false) }
+        if isBodyweight { return OverloadAim(aim: min(lastReps + 1, hi), lastReps: lastReps, isNewLoad: false) }
+        guard plannedLoad > 0, let lastLoad, lastLoad > 0 else { return OverloadAim(aim: repMin, lastReps: nil, isNewLoad: false) }
+        if abs(plannedLoad - lastLoad) < 0.01 { return OverloadAim(aim: min(lastReps + 1, hi), lastReps: lastReps, isNewLoad: false) }
+        return OverloadAim(aim: repMin, lastReps: nil, isNewLoad: true)
+    }
+
+    /// The aim of every planned row of `item`, by row index (0-based). Nil when the item has no wave letter, is a deload, or sits in a
+    /// maintenance block: those keep today's prefill. History is the last same-slot, same-wave exposure (the "Last A:" matcher).
+    static func aims(
+        for item: SessionItem,
+        in session: Session,
+        allSessions: [Session],
+        customExercises: [CustomExercise] = []
+    ) -> [Int: OverloadAim]? {
+        guard let wave = item.waveRaw?.trimmingCharacters(in: .whitespaces).lowercased(), !wave.isEmpty, wave != "deload",
+              let meso = session.meso, !meso.isMaintenance else { return nil }
+        let isBodyweight = ExerciseCatalog.isBodyweight(exerciseId: item.exerciseId, customExercises: customExercises)
+        let last = LastSameLetterPerformance.lastExposure(for: item, in: session, allSessions: allSessions, customExercises: customExercises)?.item
+        var out: [Int: OverloadAim] = [:]
+        for idx in 0..<max(item.targetSets + item.topCount, 0) {
+            let isTop = item.isTopRow(idx)
+            let lo = isTop ? (item.topRepMin ?? item.repMin ?? item.targetReps) : (item.repMin ?? item.targetReps)
+            let hi = isTop ? (item.topRepMax ?? item.repMax ?? item.targetReps) : (item.repMax ?? item.targetReps)
+            let reps = last.flatMap { idx < $0.actualReps.count ? $0.actualReps[idx] : nil }
+            let load = last.flatMap { idx < $0.actualLoads.count ? $0.actualLoads[idx] : nil }
+            let planned = idx < item.plannedLoadsBySet.count ? item.plannedLoadsBySet[idx] : 0
+            let plannedLoad = planned > 0 ? planned : (isTop ? 0 : item.suggestedLoad)
+            out[idx] = aim(plannedLoad: plannedLoad, isBodyweight: isBodyweight, repMin: lo, repMax: hi, lastReps: reps, lastLoad: load)
+        }
+        return out
     }
 }

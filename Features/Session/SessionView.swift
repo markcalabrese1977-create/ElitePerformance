@@ -1439,6 +1439,16 @@ private struct SessionSetRowView: View {
                 .lineLimit(2)
                 .minimumScaleFactor(0.8)
 
+            // The overload aim for this set (unlogged planned sets only): "Last 9 · aim 10" / "New load · aim 8".
+            if let aim = uiSet.aim, !isExtraSet, !isLocked, repRange.min != repRange.max {
+                Text(aim.caption)
+                    .font(.caption)
+                    .fontWeight(.semibold)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("overloadAim")
+            }
+
             // ACTUAL inputs row: the three inputs get the whole width; at the largest text sizes RIR drops under Load/Reps.
             // Every input has a fixed (Dynamic-Type-scaled) width, so which layout fits depends only on the text size and the
             // screen width, never on a row's contents: all rows on a screen pick the same one.
@@ -2856,8 +2866,13 @@ extension SessionScreenViewModel {
         // Legacy items may predate SessionItem.id; the UI rows key on it, so backfill (saved with the next persist).
         for item in items where item.id == nil { item.id = UUID() }
 
+        // History for the overload aim: read once per build (the same fetch the "Last A:" captions make).
+        let aimSessions: [Session] = session.modelContext.flatMap { try? $0.fetch(FetchDescriptor<Session>()) } ?? []
+        let aimCustoms: [CustomExercise] = session.modelContext.flatMap { try? $0.fetch(FetchDescriptor<CustomExercise>()) } ?? []
+
         let exercises: [UISessionExercise] = items.map { item in
             let catalogExercise = ExerciseCatalog.all.first(where: { $0.id == item.exerciseId })
+            let aims = OverloadAimRule.aims(for: item, in: session, allSessions: aimSessions, customExercises: aimCustoms)
             let name = {
                 if let snapshot = item.exerciseNameSnapshot?
                     .trimmingCharacters(in: .whitespacesAndNewlines),
@@ -3007,7 +3022,8 @@ extension SessionScreenViewModel {
                                         dropSets: dropEntries,
                                         pumpRating: pumpRating,
                                         isTop: isTop,
-                                        unit: unit
+                                        unit: unit,
+                                        aim: (isPlannedWorkingSet && actualReps == nil) ? aims?[idx] : nil
                                     )
                                 )
             }
@@ -3301,6 +3317,8 @@ struct UISessionSet: Identifiable {
     var plannedRepsText: String
     var actualLoadText: String
     var actualRepsText: String
+    /// Display and prefill only: the reps this set aims for ("Last 9 · aim 10"). The planned reps above never change.
+    var aim: OverloadAim?
 
     /// The set as logged, held while "Edit set" is open (nil otherwise). See `SessionViewModel.editSet`.
     struct EditSnapshot {
@@ -3360,9 +3378,11 @@ struct UISessionSet: Identifiable {
         dropSets: [DropSetEntry] = [],
         pumpRating: PumpRating = .none,
         isTop: Bool = false,
-        unit: LoadUnit = .lb
+        unit: LoadUnit = .lb,
+        aim: OverloadAim? = nil
     ) {
         self.unit = unit
+        self.aim = aim
         self.isTop = isTop
         self.index = index
         self.plannedLoad = plannedLoad
@@ -3399,6 +3419,8 @@ struct UISessionSet: Identifiable {
         
         if let actualReps {
             self.actualRepsText = "\(actualReps)"
+        } else if let aim {
+            self.actualRepsText = "\(aim.aim)"   // the Reps field starts at the aim; what is logged is what the lifter confirms
         } else {
             self.actualRepsText = "\(plannedReps)"
         }
