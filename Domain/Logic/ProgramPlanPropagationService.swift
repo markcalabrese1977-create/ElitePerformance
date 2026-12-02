@@ -157,7 +157,7 @@ struct ProgramPlanPropagationService {
     }
 }
 
-// MARK: - Apply to the block (by position)
+// MARK: - Apply to the block (by exercise)
 
 extension ProgramPlanPropagationService {
     /// Future planned sessions of the SOURCE's meso with the same (trimmed) dayLabel. Never another meso.
@@ -183,40 +183,32 @@ extension ProgramPlanPropagationService {
         return Preview(sessionsToChange: targets.count, editedItemsSkipped: skipped, sessionsWithSkippedItems: sessionsSkipping)
     }
 
-    /// Copies the source's plan onto each block target by position. Items the lifter edited by hand are skipped, never
-    /// overwritten or deleted. Callers save.
+    /// Copies the source's plan onto each block target, BY EXERCISE: a source lift is paired with the target's item of the same canonical
+    /// exerciseId (a lift done twice in a session pairs first with first, second with second). A lift the target does not have is
+    /// skipped: never added, never put in another lift's place; a target lift the source does not have is left exactly as it is.
+    /// Hand-edited items (`planEdited`) keep their prescription and their place. The order of the paired lifts follows the source's.
+    /// Never touches an item's exerciseId. Callers save.
     @discardableResult
     static func applyToBlock(from source: Session, in context: ModelContext) -> Preview {
         let result = blockPreview(from: source, in: context)
         let sourceItems = source.items.sorted { $0.order < $1.order }
         for other in blockTargets(from: source, in: context) {
-            let sorted = other.items.sorted { $0.order < $1.order }
-            if sorted.count > sourceItems.count {
-                for extra in sorted[sourceItems.count...] where !extra.planEdited { context.delete(extra) }
+            let targetItems = other.items.sorted { $0.order < $1.order }
+            var available: [String: [SessionItem]] = [:]
+            for t in targetItems where !t.planEdited {
+                available[ExerciseCatalog.canonicalExerciseId(for: t.exerciseId), default: []].append(t)
             }
-            if sorted.count < sourceItems.count {
-                for idx in sorted.count..<sourceItems.count {
-                    let src = sourceItems[idx]
-                    let n = SessionItem(
-                        order: idx + 1, exerciseId: src.exerciseId, exerciseNameSnapshot: src.exerciseNameSnapshot,
-                        targetReps: src.targetReps, targetSets: src.targetSets, targetRIR: src.targetRIR, suggestedLoad: src.suggestedLoad,
-                        waveRaw: src.waveRaw, priorityRaw: src.priorityRaw, setMin: src.setMin, setMax: src.setMax,
-                        repMin: src.repMin, repMax: src.repMax, targetRIRMin: src.targetRIRMin, targetRIRMax: src.targetRIRMax,
-                        intensifierRaw: src.intensifierRaw, intensifierNotes: src.intensifierNotes, prescriptionNotes: src.prescriptionNotes,
-                        plannedRepsBySet: src.plannedRepsBySet, plannedLoadsBySet: src.plannedLoadsBySet)
-                    context.insert(n)
-                    other.items.append(n)
-                }
+            var pairs: [(src: SessionItem, dst: SessionItem)] = []
+            for src in sourceItems {
+                let key = ExerciseCatalog.canonicalExerciseId(for: src.exerciseId)
+                guard var queue = available[key], !queue.isEmpty else { continue }
+                pairs.append((src, queue.removeFirst()))
+                available[key] = queue
             }
-            let aligned = other.items.sorted { $0.order < $1.order }
-            for (idx, src) in sourceItems.enumerated() where idx < aligned.count {
-                let dst = aligned[idx]
-                guard !dst.planEdited else { continue }
+            for pair in pairs {
+                let src = pair.src, dst = pair.dst
                 let fingerprint = dst.writeFingerprint()
                 defer { dst.stampIfChanged(since: fingerprint) }
-                dst.order = idx + 1
-                dst.exerciseId = src.exerciseId
-                dst.exerciseNameSnapshot = src.exerciseNameSnapshot
                 dst.targetReps = src.targetReps
                 dst.targetSets = src.effectivePrescribedSets
                 dst.prescribedSets = src.effectivePrescribedSets
@@ -229,6 +221,18 @@ extension ProgramPlanPropagationService {
                 dst.prescriptionNotes = src.prescriptionNotes
                 dst.plannedRepsBySet = src.plannedRepsBySet
                 dst.plannedLoadsBySet = src.plannedLoadsBySet
+            }
+            // Order: the paired lifts take the places the paired lifts held, in the source's order; every other item keeps its place.
+            let pairedIDs = Set(pairs.map { $0.dst.persistentModelID })
+            var inSourceOrder = pairs.map { $0.dst }[...]
+            var arranged: [SessionItem] = []
+            for t in targetItems {
+                if pairedIDs.contains(t.persistentModelID), let next = inSourceOrder.popFirst() { arranged.append(next) } else { arranged.append(t) }
+            }
+            var place = 0
+            for item in arranged {
+                place += 1
+                if item.order != place { item.order = place }
             }
         }
         return result

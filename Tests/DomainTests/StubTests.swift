@@ -4153,3 +4153,153 @@ final class HistoryCoachNoteTests: XCTestCase {
         XCTAssertEqual(SessionScreenViewModel(session: s).exercises.first?.coachMessage, "", "no saved note, nothing shown")
     }
 }
+
+// MARK: - Apply to block matches by exercise, never by list position
+
+@MainActor
+final class ApplyToBlockByExerciseTests: XCTestCase {
+
+    private func makeContext() throws -> ModelContext {
+        let schema = Schema([Session.self, SessionItem.self, MesoBlock.self, UserProfile.self, User.self, CustomExercise.self])
+        return ModelContext(try ModelContainer(for: schema, configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none)))
+    }
+
+    private let bench = "bench_press", fly = "seated_cable_fly", rope = "cable_tricep_rope_pushdown", curl = "hammer_curl"
+
+    /// A lift as `(exercise, load, sets)`; the reps and the load are set so that every lift's plan is recognisably its own.
+    private func item(_ id: String, order: Int, load: Double, sets: Int, reps: Int, edited: Bool = false) -> SessionItem {
+        let i = SessionItem(order: order, exerciseId: id, targetReps: reps, targetSets: sets, targetRIR: 2, suggestedLoad: load, repMin: reps, repMax: reps + 2)
+        i.plannedLoadsBySet = Array(repeating: load, count: sets)
+        i.plannedRepsBySet = Array(repeating: reps, count: sets)
+        i.planEdited = edited
+        return i
+    }
+
+    private func session(_ ctx: ModelContext, _ meso: MesoBlock, days: Int, items: [SessionItem]) -> Session {
+        let s = Session(date: Calendar.current.date(byAdding: .day, value: days, to: Date())!, status: .planned, weekIndex: 1 + days / 7, dayLabel: "Push B", items: items)
+        s.meso = meso; ctx.insert(s); meso.sessions.append(s)
+        return s
+    }
+
+    private func block(_ ctx: ModelContext) -> MesoBlock {
+        let m = MesoBlock(name: "Block", startDate: Date(), totalWeeks: 8); ctx.insert(m); return m
+    }
+
+    private func byLift(_ s: Session) -> [String: SessionItem] { Dictionary(s.items.map { ($0.exerciseId, $0) }, uniquingKeysWith: { a, _ in a }) }
+
+    func test_aReorderedSource_neverRewritesAnotherLiftsPrescription() throws {
+        let ctx = try makeContext(); let m = block(ctx)
+        // the source, after Rope Pushdown was dragged from last to third
+        let src = session(ctx, m, days: 1, items: [item(bench, order: 1, load: 325, sets: 4, reps: 4), item(fly, order: 2, load: 90, sets: 3, reps: 8),
+                                                    item(rope, order: 3, load: 85, sets: 3, reps: 10), item(curl, order: 4, load: 35, sets: 3, reps: 8)])
+        // the targets still have the old order
+        let t = session(ctx, m, days: 8, items: [item(bench, order: 1, load: 310, sets: 4, reps: 6), item(fly, order: 2, load: 85, sets: 3, reps: 10),
+                                                  item(curl, order: 3, load: 32.5, sets: 3, reps: 10), item(rope, order: 4, load: 90, sets: 3, reps: 10)])
+        try ctx.save()
+        let before = Dictionary(uniqueKeysWithValues: t.items.map { ($0.exerciseId, $0.persistentModelID) })
+        ProgramPlanPropagationService.applyToBlock(from: src, in: ctx)
+        let l = byLift(t)
+        XCTAssertEqual(Set(l.keys), [bench, fly, rope, curl], "no lift added, none replaced")
+        for (id, pid) in before { XCTAssertEqual(l[id]?.persistentModelID, pid, "\(id) is still the same item") }
+        XCTAssertEqual(l[rope]?.suggestedLoad, 85); XCTAssertEqual(l[rope]?.targetReps, 10)
+        XCTAssertEqual(l[curl]?.suggestedLoad, 35); XCTAssertEqual(l[curl]?.targetReps, 8, "Hammer Curl got the curl's plan, not the rope's")
+        XCTAssertEqual(l[bench]?.suggestedLoad, 325); XCTAssertEqual(l[bench]?.targetSets, 4)
+        XCTAssertEqual(l[fly]?.suggestedLoad, 90)
+        XCTAssertEqual(t.items.sorted { $0.order < $1.order }.map(\.exerciseId), [bench, fly, rope, curl], "the order follows the source")
+        XCTAssertEqual(t.items.map(\.order).sorted(), [1, 2, 3, 4], "orders stay 1...n")
+    }
+
+    func test_aTargetMissingALift_skipsIt_neverSubstitutes() throws {
+        let ctx = try makeContext(); let m = block(ctx)
+        let src = session(ctx, m, days: 1, items: [item(bench, order: 1, load: 325, sets: 4, reps: 4), item(fly, order: 2, load: 90, sets: 3, reps: 8),
+                                                    item(rope, order: 3, load: 85, sets: 3, reps: 10)])
+        // no fly here, and a curl the source does not have
+        let t = session(ctx, m, days: 8, items: [item(bench, order: 1, load: 310, sets: 4, reps: 6), item(curl, order: 2, load: 32.5, sets: 3, reps: 10),
+                                                  item(rope, order: 3, load: 90, sets: 3, reps: 10)])
+        try ctx.save()
+        let curlItem = t.items.first { $0.exerciseId == curl }!
+        let curlBefore = (curlItem.suggestedLoad, curlItem.targetReps, curlItem.targetSets)
+        ProgramPlanPropagationService.applyToBlock(from: src, in: ctx)
+        let l = byLift(t)
+        XCTAssertEqual(Set(l.keys), [bench, curl, rope], "Seated Cable Fly is not added to a session that does not have it")
+        XCTAssertEqual(t.items.count, 3)
+        XCTAssertEqual(l[bench]?.suggestedLoad, 325)
+        XCTAssertEqual(l[rope]?.suggestedLoad, 85)
+        XCTAssertEqual(l[curl]?.suggestedLoad, curlBefore.0); XCTAssertEqual(l[curl]?.targetReps, curlBefore.1); XCTAssertEqual(l[curl]?.targetSets, curlBefore.2,
+                       "a lift only the target has is left exactly as it was")
+        XCTAssertEqual(t.items.sorted { $0.order < $1.order }.map(\.exerciseId), [bench, curl, rope], "unpaired lifts keep their place")
+    }
+
+    func test_aLiftDoneTwiceInASession_pairsFirstWithFirst() throws {
+        let ctx = try makeContext(); let m = block(ctx)
+        let src = session(ctx, m, days: 1, items: [item(curl, order: 1, load: 35, sets: 3, reps: 8), item(fly, order: 2, load: 90, sets: 3, reps: 8),
+                                                    item(curl, order: 3, load: 20, sets: 2, reps: 15)])
+        let t = session(ctx, m, days: 8, items: [item(fly, order: 1, load: 85, sets: 3, reps: 10), item(curl, order: 2, load: 30, sets: 3, reps: 10),
+                                                  item(curl, order: 3, load: 15, sets: 2, reps: 12)])
+        try ctx.save()
+        let firstCurl = t.items.first { $0.order == 2 }!, secondCurl = t.items.first { $0.order == 3 }!
+        ProgramPlanPropagationService.applyToBlock(from: src, in: ctx)
+        XCTAssertEqual(firstCurl.suggestedLoad, 35); XCTAssertEqual(firstCurl.targetReps, 8)
+        XCTAssertEqual(secondCurl.suggestedLoad, 20); XCTAssertEqual(secondCurl.targetReps, 15); XCTAssertEqual(secondCurl.targetSets, 2)
+        XCTAssertEqual(t.items.sorted { $0.order < $1.order }.map(\.exerciseId), [curl, fly, curl])
+        XCTAssertEqual(t.items.sorted { $0.order < $1.order }.first?.persistentModelID, firstCurl.persistentModelID, "the first curl stays the first curl")
+    }
+
+    func test_aSourceLiftTheTargetHasOnce_whenTheSourceHasItTwice_updatesTheOneItem_andAddsNothing() throws {
+        let ctx = try makeContext(); let m = block(ctx)
+        let src = session(ctx, m, days: 1, items: [item(curl, order: 1, load: 35, sets: 3, reps: 8), item(curl, order: 2, load: 20, sets: 2, reps: 15)])
+        let t = session(ctx, m, days: 8, items: [item(curl, order: 1, load: 30, sets: 3, reps: 10)])
+        try ctx.save()
+        ProgramPlanPropagationService.applyToBlock(from: src, in: ctx)
+        XCTAssertEqual(t.items.count, 1)
+        XCTAssertEqual(t.items[0].suggestedLoad, 35)
+    }
+
+    func test_aHandEditedLift_keepsItsPrescriptionAndItsPlace() throws {
+        let ctx = try makeContext(); let m = block(ctx)
+        let src = session(ctx, m, days: 1, items: [item(rope, order: 1, load: 85, sets: 3, reps: 10), item(bench, order: 2, load: 325, sets: 4, reps: 4)])
+        let t = session(ctx, m, days: 8, items: [item(bench, order: 1, load: 999, sets: 5, reps: 3, edited: true), item(rope, order: 2, load: 90, sets: 3, reps: 10)])
+        try ctx.save()
+        ProgramPlanPropagationService.applyToBlock(from: src, in: ctx)
+        let l = byLift(t)
+        XCTAssertEqual(l[bench]?.suggestedLoad, 999); XCTAssertEqual(l[bench]?.targetSets, 5)
+        XCTAssertEqual(l[rope]?.suggestedLoad, 85)
+        XCTAssertEqual(t.items.sorted { $0.order < $1.order }.map(\.exerciseId), [bench, rope], "the edited lift stays where it was")
+    }
+}
+
+/// No positional matching anywhere in plan propagation: a source scan of the propagation service for index subscripts, zips and enumerated
+/// alignments. Items are paired by exercise (canonical id), never by where they sit in a list.
+final class PropagationSourceScanTests: XCTestCase {
+    func test_propagationNeverMatchesItemsByListPosition() throws {
+        var dir = URL(fileURLWithPath: "\(#filePath)").deletingLastPathComponent()
+        var file: URL?
+        while dir.path != "/" {
+            let candidate = dir.appendingPathComponent("Domain/Logic/ProgramPlanPropagationService.swift")
+            if FileManager.default.fileExists(atPath: candidate.path) { file = candidate; break }
+            dir.deleteLastPathComponent()
+        }
+        let url = try XCTUnwrap(file, "production source not found")
+        let text = try String(contentsOf: url, encoding: .utf8)
+        let banned: [(String, String)] = [
+            (#"\[\s*(idx|index|i|j|k|n|offset|position|pos)\s*\]"#, "an index subscript"),
+            (#"\[\s*\w+\s*[+-]\s*1\s*\]"#, "a neighbouring-index subscript"),
+            (#"\.enumerated\(\)"#, ".enumerated()"),
+            (#"\bzip\("#, "zip(..)"),
+            (#"\.indices\b"#, ".indices"),
+            (#"\.firstIndex\("#, ".firstIndex(..)"),
+            (#"\.suffix\(from"#, ".suffix(from:)"),
+            (#"\.dropFirst\(\s*\w+\s*\)"#, "dropFirst(n)"),
+            (#"\.prefix\(\s*\w+\s*\)"#, "prefix(n)"),
+        ]
+        var hits: [String] = []
+        for (n, raw) in text.components(separatedBy: "\n").enumerated() {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("//") || line.hasPrefix("///") { continue }
+            for (pattern, name) in banned where line.range(of: pattern, options: .regularExpression) != nil {
+                hits.append("ProgramPlanPropagationService.swift:\(n + 1): \(name): \(line)")
+            }
+        }
+        XCTAssertEqual(hits, [], "propagation pairs items by exercise, not by position")
+    }
+}
