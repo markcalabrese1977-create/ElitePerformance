@@ -880,3 +880,30 @@ final class NextMesoVerdictGateTests: XCTestCase {
         XCTAssertEqual(benchG.seed.truncatingRemainder(dividingBy: 2.5), 0, accuracy: 1e-9)
     }
 }
+
+// MARK: - The 4.4 start never exceeds the lift's current earned next load
+
+extension SessionItemEditServiceNextMesoTests {
+    func test_nextStart_neverExceedsTheEarnedNextLoad() throws {
+        let (ctx, block) = try makeBlock()
+        let p = try pick(block)
+        let all = sessions(block)
+        let mine = all.filter { $0.dayLabel == p.day && item($0, p.x) != nil }
+        XCTAssertGreaterThanOrEqual(mine.count, 3)
+        // two heavy finished exposures, then the coach has written a lighter next load on the rest of the lift's sessions
+        for s in mine.prefix(2) { complete(s, item: try XCTUnwrap(item(s, p.x)), load: 200) }
+        for s in mine.dropFirst(2) {
+            let it = try XCTUnwrap(item(s, p.x))
+            it.suggestedLoad = 100; it.plannedLoadsBySet = Array(repeating: 100, count: max(1, it.targetSets))
+        }
+        try ctx.save()
+        let now = date(2026, 9, 30)
+        let nextPlan = Service.planNextMeso(meso: block, name: "N", endOldMesoNow: true, context: ctx, now: now)
+        let seeds = nextPlan.sessions.flatMap(\.items).filter { ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) == ExerciseCatalog.canonicalExerciseId(for: p.x) }.map(\.seed)
+        XCTAssertFalse(seeds.isEmpty)
+        XCTAssertTrue(seeds.allSatisfy { $0 <= 100 }, "capped at the earned next load: \(seeds)")
+        let uncapped = Service.planNextMeso(meso: block, name: "N", endOldMesoNow: true, verdictGated: false, context: ctx, now: now)
+            .sessions.flatMap(\.items).filter { ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) == ExerciseCatalog.canonicalExerciseId(for: p.x) }.map(\.seed)
+        XCTAssertTrue(uncapped.contains { $0 > 100 }, "without the verdict gate the 200 lb history seeds higher: \(uncapped)")
+    }
+}

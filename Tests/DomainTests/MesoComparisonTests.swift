@@ -1126,6 +1126,25 @@ final class MesoVerdictLikeWithLikeTests: XCTestCase {
         XCTAssertNotNil(up.trendChange)
     }
 
+    /// Angela's Single Leg Extension: 15 (a) -> 10 -> 10x12/12/12, the coach wrote "increase earned: 12.5" on the next planned session.
+    func test_anEarnedIncreaseOnTheNextPlannedSession_meansNeverDeclining() throws {
+        let ctx = ModelContext(try BackupTestSupport.makeContainer())
+        let meso = MesoBlock(id: UUID(), name: "M", startDate: day(0), status: .active, totalWeeks: 12)
+        ctx.insert(meso)
+        for (n, e) in [("a", 15.0, 10), (nil, 10, 10), (nil, 10, 12)].enumerated() {
+            let s = Session(date: day(n * 7), status: .completed, weekIndex: n + 1, dayLabel: "D", items: [item(e.0, load: e.1, reps: e.2)])
+            s.meso = meso; meso.sessions.append(s); ctx.insert(s)
+        }
+        let planned = item(nil, load: 12.5, reps: 12)
+        planned.actualReps = []; planned.actualLoads = []; planned.actualRIRs = []; planned.isCompleted = false; planned.suggestedLoad = 12.5
+        let next = Session(date: day(21), status: .planned, weekIndex: 4, dayLabel: "D", items: [planned])
+        next.meso = meso; meso.sessions.append(next); ctx.insert(next)
+        let a = try XCTUnwrap(MesoPerformanceAnalyzer.analyze(meso: meso, allPriorSessions: []))
+        let e = try XCTUnwrap(a.exerciseSummaries.first)
+        XCTAssertEqual(e.earnedNextLoad, 12.5)
+        XCTAssertNotEqual(e.verdict, .declining)
+    }
+
     /// A block with no wave letters is one line, as before.
     func test_aBlockWithNoLetters_isUnchanged() throws {
         let s = try verdict([(nil, 100, 8), (nil, 95, 8), (nil, 85, 8)])
