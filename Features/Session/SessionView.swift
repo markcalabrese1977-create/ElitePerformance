@@ -1759,6 +1759,9 @@ final class SessionScreenViewModel: ObservableObject {
                                             currentStoredLb: set.actualLoad ?? set.plannedLoad)
         let parsedReps = Int(set.actualRepsText.trimmingCharacters(in: .whitespacesAndNewlines))
 
+        // A planned working set with no planned load and an empty Load field waits for a load: a 0 is never logged by default.
+        if set.requiresLoadEntry, parsedLoad == nil, set.actualLoad == nil, set.plannedLoad <= 0 { return }
+
         if let reps = parsedReps, reps > 0 {
             let loadToStore: Double = {
                 if let load = parsedLoad {
@@ -2029,7 +2032,7 @@ final class SessionScreenViewModel: ObservableObject {
         exercises[exerciseIdx].sets[setIdx].restPausePattern = ""
         exercises[exerciseIdx].sets[setIdx].usedDropSet = false
         exercises[exerciseIdx].sets[setIdx].dropSets = []
-        exercises[exerciseIdx].sets[setIdx].actualLoadText = "0"
+        exercises[exerciseIdx].sets[setIdx].actualLoadText = exercises[exerciseIdx].sets[setIdx].requiresLoadEntry && exercises[exerciseIdx].sets[setIdx].plannedLoad <= 0 ? "" : "0"
         exercises[exerciseIdx].sets[setIdx].actualRepsText = "\(exercises[exerciseIdx].sets[setIdx].plannedReps)"
         if let note = exercises[exerciseIdx].shortItemNote { exercises[exerciseIdx].coachMessage = note }
 
@@ -2155,9 +2158,12 @@ final class SessionScreenViewModel: ObservableObject {
             exercise.sets[i].actualRIR = nil
             exercise.sets[i].status = .notStarted
 
+            // a swap to a bodyweight lift never waits for a load
+            exercise.sets[i].requiresLoadEntry = exercise.sets[i].requiresLoadEntry && !ExerciseCatalog.isBodyweight(exerciseId: catalogExercise.id)
+
             // text fields shown in the UI
             exercise.sets[i].plannedLoadText = "0"
-            exercise.sets[i].actualLoadText = "0"
+            exercise.sets[i].actualLoadText = exercise.sets[i].requiresLoadEntry && exercise.sets[i].plannedLoad <= 0 ? "" : "0"
             exercise.sets[i].plannedRepsText = "\(exercise.sets[i].plannedReps)"
             exercise.sets[i].actualRepsText = "\(exercise.sets[i].plannedReps)"
         }
@@ -3045,7 +3051,8 @@ extension SessionScreenViewModel {
                                         dropSets: dropEntries,
                                         pumpRating: pumpRating,
                                         isTop: isTop,
-                                        unit: unit
+                                        unit: unit,
+                                        emptyLoadWhenUnplanned: isPlannedWorkingSet && !ExerciseCatalog.isBodyweight(exerciseId: item.exerciseId)
                                     )
                                 )
             }
@@ -3338,6 +3345,8 @@ struct UISessionSet: Identifiable {
     var plannedLoadText: String
     var plannedRepsText: String
     var actualLoadText: String
+    /// A planned working set of a loadable lift: with no planned load and nothing typed, Log waits for a load.
+    var requiresLoadEntry = false
     var actualRepsText: String
 
     /// The set as logged, held while "Edit set" is open (nil otherwise). See `SessionViewModel.editSet`.
@@ -3398,9 +3407,11 @@ struct UISessionSet: Identifiable {
         dropSets: [DropSetEntry] = [],
         pumpRating: PumpRating = .none,
         isTop: Bool = false,
-        unit: LoadUnit = .lb
+        unit: LoadUnit = .lb,
+        emptyLoadWhenUnplanned: Bool = false
     ) {
         self.unit = unit
+        self.requiresLoadEntry = emptyLoadWhenUnplanned
         self.isTop = isTop
         self.index = index
         self.plannedLoad = plannedLoad
@@ -3431,6 +3442,10 @@ struct UISessionSet: Identifiable {
             // BW: no external load entered = bodyweight-only. Store 0 so effectiveLoad() returns bodyweight at read time.
             // LANDMINE: weighted-BW (belt plate) support, when built, must seed the added-weight value here instead of 0.
             self.actualLoadText = "0"
+        } else if emptyLoadWhenUnplanned && plannedLoad <= 0 {
+            // A planned working set with no load: the Load field starts empty (the "No recent history" prompt shows), so a 0 is never
+            // logged by default; a lifter who means 0 types it.
+            self.actualLoadText = ""
         } else {
             self.actualLoadText = planLoadString
         }

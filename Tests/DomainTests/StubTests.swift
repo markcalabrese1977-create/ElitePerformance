@@ -4481,3 +4481,52 @@ final class WaveGuardConvertedBlockTests: XCTestCase {
         XCTAssertEqual(before, after, "nothing in Mark's backup changed")
     }
 }
+
+// MARK: - A planned load of 0 leaves the Load field empty
+
+@MainActor
+final class ZeroPlannedLoadTests: XCTestCase {
+    func test_angelaDec18_singleLegExtension_loadFieldIsEmpty_promptShows_andNoZeroIsLoggedByDefault() throws {
+        guard let path = ProcessInfo.processInfo.environment["EP_ANGELA_1203"] else { throw XCTSkip("set TEST_RUNNER_EP_ANGELA_1203") }
+        EffortTracking.mode = .detailed
+        let c = try ModelContainer(for: AppSchema.makeSchema(), configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none))
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: c)
+        let ctx = ModelContext(c)
+        let all = try ctx.fetch(FetchDescriptor<Session>())
+        let dec18 = try XCTUnwrap(all.first { $0.dayLabel == "Lower A" && $0.weekIndex == 5 && $0.status == .planned })
+        let item = try XCTUnwrap(dec18.items.first { $0.exerciseId.hasPrefix("custom_e6db") })
+        XCTAssertEqual(item.plannedLoadsBySet, [0, 0, 0])
+        let vm = SessionScreenViewModel(session: dec18)
+        let ex = try XCTUnwrap(vm.exercises.first { $0.exerciseId == item.exerciseId })
+        for set in ex.sets.prefix(3) {
+            XCTAssertEqual(set.actualLoadText, "", "the field is empty, so the 'No recent history' prompt shows")
+            XCTAssertTrue(set.plannedLoad <= 0 && set.actualLoadText.trimmingCharacters(in: .whitespaces).isEmpty, "the prompt's own condition")
+        }
+        // Log with an empty load does nothing
+        vm.handleSetLogged(exerciseID: ex.id, setIndex: 1, context: ctx)
+        XCTAssertEqual(item.actualReps.first { $0 > 0 }, nil, "nothing was logged")
+        XCTAssertEqual(vm.exercises.first { $0.id == ex.id }?.sets.first?.status, .notStarted)
+        // typing a load logs it
+        vm.updateActualLoad(exerciseID: ex.id, setIndex: 1, text: "12.5")
+        vm.handleSetLogged(exerciseID: ex.id, setIndex: 1, context: ctx)
+        XCTAssertEqual(item.actualLoads.first, 12.5)
+        XCTAssertEqual(item.actualReps.first, ex.sets[0].plannedReps)
+        // an explicit 0 is a choice: it logs
+        vm.updateActualLoad(exerciseID: ex.id, setIndex: 2, text: "0")
+        vm.handleSetLogged(exerciseID: ex.id, setIndex: 2, context: ctx)
+        XCTAssertGreaterThan(item.actualReps.count > 1 ? item.actualReps[1] : 0, 0)
+    }
+
+    func test_aSetWithAPlannedLoad_isUnchanged_andBodyweightNeverWaits() throws {
+        let s = UISessionSet(index: 1, exerciseId: "bench_press", plannedLoad: 100, plannedReps: 8, plannedRIR: 2, emptyLoadWhenUnplanned: true)
+        XCTAssertEqual(s.actualLoadText, "100")
+        let bw = UISessionSet(index: 1, exerciseId: "pull_up", plannedLoad: 0, plannedReps: 8, plannedRIR: 2, emptyLoadWhenUnplanned: false)
+        XCTAssertEqual(bw.actualLoadText, "0")
+        let loadable = UISessionSet(index: 1, exerciseId: "bench_press", plannedLoad: 0, plannedReps: 8, plannedRIR: 2, emptyLoadWhenUnplanned: true)
+        XCTAssertEqual(loadable.actualLoadText, "")
+        XCTAssertTrue(loadable.requiresLoadEntry)
+        // an extra set (not a planned working set) keeps today's "0"
+        let extra = UISessionSet(index: 5, exerciseId: "bench_press", plannedLoad: 0, plannedReps: 8, plannedRIR: 2, emptyLoadWhenUnplanned: false)
+        XCTAssertEqual(extra.actualLoadText, "0"); XCTAssertFalse(extra.requiresLoadEntry)
+    }
+}
