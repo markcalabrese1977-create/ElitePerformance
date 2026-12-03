@@ -90,8 +90,10 @@ struct ExercisePerformanceSummary {
         let totalVolume: Double
 
         /// The lift's current earned next load: the load the coach has written on its next planned session (nil: none planned).
-        /// The 4.4 next-block start never exceeds it.
         var earnedNextLoad: Double? = nil
+        /// The load its latest decision earned, set when that decision stopped the verdict from reading Declining (the row then says
+        /// "Holding · earned X" instead of a negative %).
+        var earnedHold: Double? = nil
 }
 
 /// Full end-of-meso analysis result.
@@ -246,12 +248,17 @@ enum MesoPerformanceAnalyzer {
     /// The lift's most recent decision was an increase: its last exposure carried a heavier load than the one before it, or it
     /// closed with a next load above the one it lifted. Such a lift is never read as Declining.
     static func lastDecisionWasIncrease(_ items: [SessionItem], earnedNext: Double? = nil) -> Bool {
-        guard let last = items.last, let lastLoad = representativeLoad(of: last) else { return false }
-        if let next = last.nextSuggestedLoad, next > lastLoad { return true }
+        increaseLoad(items, earnedNext: earnedNext) != nil
+    }
+
+    /// The load the latest increase decision reached (nil: the latest decision was not an increase).
+    static func increaseLoad(_ items: [SessionItem], earnedNext: Double? = nil) -> Double? {
+        guard let last = items.last, let lastLoad = representativeLoad(of: last) else { return nil }
+        if let next = last.nextSuggestedLoad, next > lastLoad { return next }
         // The coach's decision lives on the next planned session ("increase earned: next session 12.5"), not always on the item.
-        if let earnedNext, earnedNext > lastLoad + 0.001 { return true }
-        guard items.count >= 2, let prev = representativeLoad(of: items[items.count - 2]) else { return false }
-        return lastLoad > prev
+        if let earnedNext, earnedNext > lastLoad + 0.001 { return earnedNext }
+        guard items.count >= 2, let prev = representativeLoad(of: items[items.count - 2]) else { return nil }
+        return lastLoad > prev ? lastLoad : nil
     }
 
     /// Analyze a completed or near-complete meso block.
@@ -453,12 +460,14 @@ enum MesoPerformanceAnalyzer {
             }()
 
             // Verdict: the trend across every session of the block (`trendChange(of:)`), +-3%.
+            var earnedHold: Double? = nil
             let verdict: ExerciseVerdict = {
                 guard let delta = repsBased ? repsChange : trendChange else { return .insufficient }
                 if delta >= Self.verdictThreshold { return .progressing }
                 if delta <= -Self.verdictThreshold {
                     // A lift whose latest decision was an increase is never Declining.
-                    return Self.lastDecisionWasIncrease(sessionsWithExercise.map(\.item), earnedNext: earnedNextLoad) ? .plateaued : .declining
+                    if let load = Self.increaseLoad(sessionsWithExercise.map(\.item), earnedNext: earnedNextLoad) { earnedHold = load; return .plateaued }
+                    return .declining
                 }
                 return .plateaued
             }()
@@ -511,7 +520,8 @@ enum MesoPerformanceAnalyzer {
                             totalSets: exSets,
                             totalReps: exReps,
                             totalVolume: exVolume,
-                            earnedNextLoad: earnedNextLoad
+                            earnedNextLoad: earnedNextLoad,
+                            earnedHold: earnedHold
                         ))
         }
 
@@ -555,7 +565,9 @@ extension ExercisePerformanceSummary {
 
     /// The % line of a By-exercise row. Progressing / Declining (and any other case): the Theil-Sen %, "+6.2% e1RM", in step with the chip.
     /// Holding with a level change above +3%: "+17.1% this block · flat for the last 5 sessions".
-    func changeLine(basisLabel: String) -> String? {
+    func changeLine(basisLabel: String, unit: LoadUnit = .lb) -> String? {
+        // The latest decision was an increase: no negative % beside a Holding chip, the load it earned instead.
+        if let earned = earnedHold { return "Holding · earned \(LoadFormatter(unit: unit).compact(earned))" }
         guard let change = shownChange else { return nil }
         let pct = String(format: "%+.1f%%", change * 100)
         if showsFlatAfterRise { return "\(pct) this block · flat for the last \(flatForLast) sessions" }

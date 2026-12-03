@@ -627,10 +627,10 @@ struct MesoSummaryView: View {
                                                     .foregroundStyle(.secondary)
                                             }
 
-                                            if let change = summary.shownChange, let line = summary.changeLine(basisLabel: trendBasisLabel(summary.trendBasis)) {
+                                            if let change = summary.shownChange, let line = summary.changeLine(basisLabel: trendBasisLabel(summary.trendBasis), unit: unit) {
                                                 Text(line)
                                                     .font(.caption2)
-                                                    .foregroundStyle(change > 0.005 ? Color.green : (change < -0.005 ? Color.orange : Color.secondary))
+                                                    .foregroundStyle(summary.earnedHold != nil ? Color.secondary : (change > 0.005 ? Color.green : (change < -0.005 ? Color.orange : Color.secondary)))
                                             }
 
                                             if summary.totalSets > 0 {

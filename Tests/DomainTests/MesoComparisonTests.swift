@@ -1147,6 +1147,9 @@ final class MesoVerdictLikeWithLikeTests: XCTestCase {
         let e = try XCTUnwrap(a.exerciseSummaries.first)
         XCTAssertEqual(e.earnedNextLoad, 12.5)
         XCTAssertNotEqual(e.verdict, .declining)
+        XCTAssertEqual(e.verdict, .plateaued)
+        XCTAssertEqual(e.earnedHold, 12.5)
+        XCTAssertEqual(e.changeLine(basisLabel: "e1RM"), "Holding · earned 12.5", "no negative % beside the Holding chip")
     }
 
     /// A block with no wave letters is one line, as before.
