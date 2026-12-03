@@ -1132,7 +1132,11 @@ final class MesoVerdictLikeWithLikeTests: XCTestCase {
         let meso = MesoBlock(id: UUID(), name: "M", startDate: day(0), status: .active, totalWeeks: 12)
         ctx.insert(meso)
         for (n, e) in [("a", 15.0, 10), (nil, 10, 10), (nil, 10, 12)].enumerated() {
-            let s = Session(date: day(n * 7), status: .completed, weekIndex: n + 1, dayLabel: "D", items: [item(e.0, load: e.1, reps: e.2)])
+            // Her sequence: the plan said 15 every time; she chose 10 on Nov 25 and Nov 28 (planned-vs-chosen differ, no stored next load).
+            let it = item(e.0, load: e.1, reps: e.2)
+            it.plannedLoadsBySet = [15, 15, 15]; it.suggestedLoad = 15
+            it.coachNote = n == 2 ? "Every working set hit the top of your range — increase earned. Next session: 12.5." : nil
+            let s = Session(date: day(n * 7), status: .completed, weekIndex: n + 1, dayLabel: "Lower A", items: [it])
             s.meso = meso; meso.sessions.append(s); ctx.insert(s)
         }
         let planned = item(nil, load: 12.5, reps: 12)
