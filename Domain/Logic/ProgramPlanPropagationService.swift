@@ -13,8 +13,40 @@ struct ProgramPlanPropagationService {
         var sessionsWithSkippedItems: Int
     }
 
+    /// The wave letters of a session. `deload` is not a letter: a deload week of a letterless block is still a Lower C of that block.
     private static func waveLetters(_ session: Session) -> Set<String> {
-        Set(session.items.compactMap { $0.waveRaw?.trimmingCharacters(in: .whitespaces).lowercased() }.filter { !$0.isEmpty })
+        Set(session.items.compactMap { $0.waveRaw?.trimmingCharacters(in: .whitespaces).lowercased() }.filter { !$0.isEmpty && $0 != "deload" })
+    }
+
+    /// A scheduled or inserted deload week: its items are on the deload wave, with their own sets, reps and RIR. A working prescription
+    /// is never copied onto them.
+    static func isDeloadSession(_ session: Session) -> Bool {
+        session.items.contains { $0.waveRaw?.trimmingCharacters(in: .whitespaces).lowercased() == "deload" }
+    }
+
+    /// A new exercise for a deload week: the week's own deload prescription (read off one of its deload items: sets, rep band, RIR, no
+    /// intensifier), on the deload wave, with no load. The scheduled-deload pass sizes the load from the lift's history.
+    static func deloadItem(for src: SessionItem, in target: Session) -> SessionItem? {
+        guard let t = target.items.first(where: { $0.waveRaw?.trimmingCharacters(in: .whitespaces).lowercased() == "deload" }) else { return nil }
+        let n = max(1, t.targetSets)
+        return SessionItem(
+            order: src.order, exerciseId: src.exerciseId, exerciseNameSnapshot: src.exerciseNameSnapshot,
+            targetReps: t.targetReps, targetSets: n, targetRIR: t.targetRIR, suggestedLoad: 0,
+            waveRaw: t.waveRaw, priorityRaw: src.priorityRaw, setMin: n, setMax: n,
+            repMin: t.repMin, repMax: t.repMax, targetRIRMin: t.targetRIRMin, targetRIRMax: t.targetRIRMax,
+            intensifierRaw: IntensifierType.none.rawValue,
+            plannedRepsBySet: Array(repeating: t.targetReps, count: n),
+            plannedLoadsBySet: Array(repeating: 0.0, count: n),
+            plannedRIRsBySet: Array(repeating: t.targetRIR, count: n),
+            actualReps: Array(repeating: 0, count: n),
+            actualLoads: Array(repeating: 0.0, count: n),
+            actualRIRs: RIREntry.unsetArray(count: n),
+            usedRestPauseFlags: Array(repeating: false, count: n),
+            restPausePatternsBySet: Array(repeating: "", count: n),
+            dropSetPatternsBySet: Array(repeating: "", count: n),
+            setFeedbackBySet: Array(repeating: "", count: n),
+            pumpRatingsBySet: Array(repeating: 0, count: n)
+        )
     }
 
     /// The sessions a propagation from `source` may change: future, planned, in a LATER week of the same meso, SAME day slot
@@ -88,8 +120,8 @@ struct ProgramPlanPropagationService {
                     context.delete(item)
                 }
 
-                // 2) Update matched items — plan fields only, never exerciseId
-                for src in sourceItems {
+                // 2) Update matched items — plan fields only, never exerciseId. A deload week keeps its own prescription.
+                for src in sourceItems where !isDeloadSession(future) {
                     if let dst = future.items.first(where: { $0.exerciseId == src.exerciseId }), !dst.planEdited {
                         let fingerprint = dst.writeFingerprint()
                         defer { dst.stampIfChanged(since: fingerprint) }
@@ -121,6 +153,12 @@ struct ProgramPlanPropagationService {
                 for src in sourceItems {
                     guard !futureIds.contains(src.exerciseId) else { continue }
 
+                    if isDeloadSession(future) {
+                        guard let deloadItem = deloadItem(for: src, in: future) else { continue }
+                        context.insert(deloadItem)
+                        future.items.append(deloadItem)
+                        continue
+                    }
                     let setCount = max(0, src.effectivePrescribedSets)
                     let newItem = SessionItem(
                         order: src.order,
@@ -167,7 +205,7 @@ extension ProgramPlanPropagationService {
         guard !label.isEmpty else { return [] }
         let today = Calendar.current.startOfDay(for: Date())
         return meso.sessions.filter {
-            $0.id != source.id && $0.status == .planned && $0.date > today &&
+            $0.id != source.id && $0.status == .planned && $0.date > today && !isDeloadSession($0) &&
             ($0.dayLabel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "") == label
         }
     }

@@ -2396,6 +2396,15 @@ final class SessionScreenViewModel: ObservableObject {
                 let alreadyExists = target.items.contains { $0.exerciseId == exerciseId }
                 if alreadyExists { continue }
 
+                // A deload week gets the lift as a deload item (its own sets, reps and RIR), never the working prescription.
+                if ProgramPlanPropagationService.isDeloadSession(target) {
+                    guard let deloadItem = ProgramPlanPropagationService.deloadItem(for: sourceItem, in: target) else { continue }
+                    for item in target.items where item.order >= sourceOrder { item.order += 1 }
+                    context.insert(deloadItem)
+                    target.items.append(deloadItem)
+                    continue
+                }
+
                 let newItem = SessionItem(
                     order: sourceOrder,
                     exerciseId: sourceItem.exerciseId,

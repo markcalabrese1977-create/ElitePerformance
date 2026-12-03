@@ -38,6 +38,10 @@ for f in "${PB1:-}" "${GATE_SW_MARK_1125:-$HOME/Downloads/ElitePerformance_Backu
   [ -f "$f" ] && LC_LIST="${LC_LIST:+$LC_LIST,}$f"
 done
 [ -n "$LC_LIST" ] && export TEST_RUNNER_EP_LAUNCH_BACKUPS="$LC_LIST"
+# WaveGuardConvertedBlockTests: Angela's Dec 3 backup (a converted block: Lower C propagation reaches Dec 10 .. the Jan 28 deload) and Mark's Dec 2 backup
+# (a wave block: every guarded path stays refused, nothing changes). Each test skips when its file is absent.
+A1203="${GATE_ANGELA_1203:-$HOME/Downloads/ElitePerformance_Backup_v1_2026-12-03_18-30-54.json}"; [ -f "$A1203" ] && export TEST_RUNNER_EP_ANGELA_1203="$A1203"
+M1202="${GATE_MARK_1202:-$HOME/Downloads/ElitePerformance_Backup_v1_2026-12-02_19-01-47.json}"; [ -f "$M1202" ] && export TEST_RUNNER_EP_MARK_1202="$M1202"
 scripts/run_bounded.sh > "$OUT_DIR/full.out" 2>&1
 grep -E "^\[phase\]|^== |^VERDICT" "$OUT_DIR/full.out"
 

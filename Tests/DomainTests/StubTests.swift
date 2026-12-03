@@ -4340,3 +4340,144 @@ extension ExerciseCollapseTests {
         XCTAssertTrue(e.isCollapsible)
     }
 }
+
+// MARK: - The wave guard ignores completed history (a converted block is not wave based)
+
+@MainActor
+final class WaveGuardConvertedBlockTests: XCTestCase {
+    private func day(_ n: Int) -> Date { Date(timeIntervalSince1970: 1_800_000_000 + Double(n) * 86_400) }
+
+    private func item(_ wave: String?) -> SessionItem {
+        SessionItem(order: 1, exerciseId: "bench_press", targetReps: 8, targetSets: 3, targetRIR: 2, suggestedLoad: 100, waveRaw: wave)
+    }
+
+    private func block(_ sessions: [(SessionStatus, String?)]) throws -> [Session] {
+        let ctx = ModelContext(try BackupTestSupport.makeContainer())
+        let meso = MesoBlock(id: UUID(), name: "M", startDate: day(0), status: .active, totalWeeks: 6)
+        ctx.insert(meso)
+        var out: [Session] = []
+        for (n, (status, wave)) in sessions.enumerated() {
+            let s = Session(date: day(n * 7), status: status, weekIndex: n + 1, dayLabel: "Lower C", items: [item(wave)])
+            s.meso = meso; meso.sessions.append(s); ctx.insert(s); out.append(s)
+        }
+        return out
+    }
+
+    func test_completedLetters_withNothingLetteredAhead_isNotWaveBased() throws {
+        let s = try block([(.completed, "a"), (.completed, "b"), (.planned, nil), (.planned, nil)])
+        XCTAssertFalse(WavePrescriptionGuard.isWaveBasedBlock(s[2]), "a planned, letterless session of a converted block")
+        XCTAssertFalse(WavePrescriptionGuard.isWaveBasedBlock(s[3]))
+    }
+
+    func test_plannedLetters_stillGuardTheBlock() throws {
+        let s = try block([(.completed, "a"), (.planned, "b"), (.planned, "c")])
+        for x in s { XCTAssertTrue(WavePrescriptionGuard.isWaveBasedBlock(x)) }
+        let inProgress = try block([(.completed, nil), (.inProgress, "a")])
+        XCTAssertTrue(WavePrescriptionGuard.isWaveBasedBlock(inProgress[0]), "an in-progress lettered session is still to come")
+    }
+
+    func test_aCompletedLetteredSession_isItselfWaveData() throws {
+        let s = try block([(.completed, "a"), (.planned, nil)])
+        XCTAssertTrue(WavePrescriptionGuard.isWaveBasedBlock(s[0]), "a lettered session is never a propagation source or target")
+    }
+
+    func test_deloadIsNotALetter() throws {
+        let s = try block([(.completed, nil), (.planned, "deload"), (.planned, "Deload")])
+        for x in s { XCTAssertFalse(WavePrescriptionGuard.isWaveBasedBlock(x)) }
+        XCTAssertFalse(WavePrescriptionGuard.isWaveLetter("deload")); XCTAssertFalse(WavePrescriptionGuard.isWaveLetter(" DELOAD "))
+        XCTAssertTrue(WavePrescriptionGuard.isWaveLetter("a"))
+    }
+
+    private func angela() throws -> (ModelContext, [Session]) {
+        guard let path = ProcessInfo.processInfo.environment["EP_ANGELA_1203"] else { throw XCTSkip("set TEST_RUNNER_EP_ANGELA_1203") }
+        let c = try ModelContainer(for: AppSchema.makeSchema(), configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none))
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: c)
+        let ctx = ModelContext(c)
+        keep.append(c)
+        return (ctx, try ctx.fetch(FetchDescriptor<Session>(sortBy: [SortDescriptor(\Session.date, order: .forward)])))
+    }
+    private var keep: [ModelContainer] = []
+
+    // Angela's Dec 3 backup: the block was converted; her next Lower C sessions are letterless.
+    func test_angelaDec3_applyToFutureLowerC_isOffered_andReachesTheDeload() throws {
+        let (ctx, all) = try angela()
+        let lowerC = all.filter { $0.dayLabel == "Lower C" && $0.status == .planned }
+        XCTAssertEqual(lowerC.count, 8, "Dec 10 through the Jan 28 deload")
+        XCTAssertTrue(WavePrescriptionGuard.isWaveBasedBlock(all.first { $0.dayLabel == "Lower A" && $0.status == .completed }!), "a lettered completed session is wave data")
+        for s in lowerC { XCTAssertFalse(WavePrescriptionGuard.isWaveBasedBlock(s), "\(s.date)") }
+        XCTAssertTrue(ProgramPlanPropagationService.isDeloadSession(try XCTUnwrap(lowerC.last)))
+        // the Program tab apply, from the last trained Lower C (Dec 3): Dec 10 through the Jan 28 deload
+        let dec3 = try XCTUnwrap(all.last { $0.dayLabel == "Lower C" && $0.status == .completed })
+        let targets = ProgramPlanPropagationService.targets(from: dec3, in: ctx)
+        XCTAssertEqual(targets.map(\.date), lowerC.map(\.date))
+        // the in-session add dialog on Dec 10
+        XCTAssertTrue(SessionScreenViewModel(session: try XCTUnwrap(lowerC.first)).addedExerciseCanPropagate)
+    }
+
+    func test_angelaDec3_programApply_addsTheLiftToEveryRemainingLowerC_deloadAsADeloadItem() throws {
+        let (ctx, all) = try angela()
+        let lowerC = all.filter { $0.dayLabel == "Lower C" && $0.status == .planned }
+        let dec10 = try XCTUnwrap(lowerC.first), deload = try XCTUnwrap(lowerC.last)
+        let lift = "single_leg_extension"
+        XCTAssertTrue(lowerC.allSatisfy { s in !s.items.contains { ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) == lift } })
+        let existing = deload.items.map { "\($0.exerciseId)|\($0.waveRaw ?? "-")|\($0.targetSets)|\($0.repMin ?? -1)|\($0.targetRIR)" }
+        let added = SessionItem(order: 9, exerciseId: lift, targetReps: 8, targetSets: 3, targetRIR: 2, suggestedLoad: 15, repMin: 8, repMax: 12,
+                                plannedRepsBySet: [8, 8, 8], plannedLoadsBySet: [15, 15, 15], plannedRIRsBySet: [2, 2, 2])
+        dec10.items.append(added)
+        let preview = ProgramPlanPropagationService.applyPlanEditsForward(from: dec10, in: ctx)
+        XCTAssertEqual(preview.sessionsToChange, 7, "Dec 17 .. Jan 28")
+        for s in lowerC.dropFirst() {
+            let it = try XCTUnwrap(s.items.first { $0.exerciseId == lift }, "\(s.date)")
+            if s === deload {
+                XCTAssertEqual(it.waveRaw, "deload"); XCTAssertEqual(it.targetSets, 2, "the week's own deload sets"); XCTAssertEqual(it.repMin, 10); XCTAssertEqual(it.targetRIR, 4)
+            } else {
+                XCTAssertNil(it.waveRaw); XCTAssertEqual(it.targetSets, 3)
+            }
+        }
+        XCTAssertEqual(deload.items.filter { $0.exerciseId != lift }.map { "\($0.exerciseId)|\($0.waveRaw ?? "-")|\($0.targetSets)|\($0.repMin ?? -1)|\($0.targetRIR)" }, existing, "the deload week's own items are untouched")
+    }
+
+    func test_angelaDec3_addInSession_reachesTheDeloadAsADeloadItem() throws {
+        let (ctx, all) = try angela()
+        let lowerC = all.filter { $0.dayLabel == "Lower C" && $0.status == .planned }
+        let dec10 = try XCTUnwrap(lowerC.first), deload = try XCTUnwrap(lowerC.last)
+        let vm = SessionScreenViewModel(session: dec10)
+        let used = Set(all.flatMap(\.items).map { ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) })
+        let catalog = try XCTUnwrap(ExerciseCatalog.all.first { !used.contains($0.id) && !ExerciseCatalog.isBodyweight(exerciseId: $0.id) })
+        vm.addExercise(catalog, context: ctx)
+        vm.propagateAddedExerciseForward(exerciseId: catalog.id, context: ctx)
+        for s in lowerC.dropFirst() { XCTAssertNotNil(s.items.first { $0.exerciseId == catalog.id }, "\(s.date)") }
+        XCTAssertEqual(deload.items.first { $0.exerciseId == catalog.id }?.waveRaw, "deload")
+        XCTAssertEqual(deload.items.first { $0.exerciseId == catalog.id }?.targetSets, 2)
+    }
+
+    // Mark's Dec 2 backup: a wave block. Every guarded path stays refused and nothing changes.
+    func test_markDec2_everyGuardedPathStaysRefused_andNothingChanges() throws {
+        guard let path = ProcessInfo.processInfo.environment["EP_MARK_1202"] else { throw XCTSkip("set TEST_RUNNER_EP_MARK_1202") }
+        let c = try ModelContainer(for: AppSchema.makeSchema(), configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none))
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: c)
+        keep.append(c)
+        let ctx = ModelContext(c)
+        let all = try ctx.fetch(FetchDescriptor<Session>(sortBy: [SortDescriptor(\Session.date, order: .forward)]))
+        func canon(_ o: [String: Any]) throws -> Data {
+            var o = o; o.removeValue(forKey: "exportedAt"); o.removeValue(forKey: "metadata")
+            return try JSONSerialization.data(withJSONObject: o, options: [.sortedKeys])
+        }
+        let before = try canon(try BackupTestSupport.exportJSON(ctx))
+        let active = all.filter { $0.meso?.status == .active }
+        XCTAssertFalse(active.isEmpty)
+        var checked = 0
+        for s in active where s.status == .planned || s.status == .completed {
+            XCTAssertTrue(WavePrescriptionGuard.isWaveBasedBlock(s), "\(s.date) \(s.dayLabel ?? "-")")
+            XCTAssertTrue(ProgramPlanPropagationService.targets(from: s, in: ctx).isEmpty)
+            XCTAssertTrue(ProgramPlanPropagationService.blockTargets(from: s, in: ctx).isEmpty)
+            XCTAssertEqual(ProgramPlanPropagationService.applyPlanEditsForward(from: s, in: ctx).sessionsToChange, 0)
+            XCTAssertEqual(ProgramPlanPropagationService.applyToBlock(from: s, in: ctx).sessionsToChange, 0)
+            XCTAssertFalse(SessionScreenViewModel(session: s).addedExerciseCanPropagate)
+            checked += 1
+        }
+        XCTAssertGreaterThan(checked, 20)
+        let after = try canon(try BackupTestSupport.exportJSON(ctx))
+        XCTAssertEqual(before, after, "nothing in Mark's backup changed")
+    }
+}

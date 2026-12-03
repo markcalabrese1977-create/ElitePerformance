@@ -31,9 +31,11 @@ enum WavePrescriptionGuard {
     /// Maintenance blocks are never wave-based — every session of a day type there is
     /// deliberately identical, which is exactly what propagation is for.
     ///
-    /// The check is block-wide, not session-local: the A week of a DUP meso must be
-    /// guarded just as hard as the B and C weeks, and it is the A week the user is
-    /// most likely to be editing when the flattening happens.
+    /// The check is block-wide over the sessions still to come (planned or in progress), plus the session itself: the A week of
+    /// a DUP meso must be guarded just as hard as the B and C weeks, and it is the A week the user is most likely to be editing
+    /// when the flattening happens. COMPLETED sessions of other weeks are history and do not count: a block converted by "Make every
+    /// week the same" keeps the letters on the weeks already trained, but nothing left to plan undulates, so it is not wave based.
+    /// `deload` is not a letter (`isWaveLetter`).
     ///
     /// Falls back to the session's own items when the session has no meso, so an
     /// orphaned wave-based session is still protected.
@@ -42,8 +44,9 @@ enum WavePrescriptionGuard {
             return session.items.contains { isWaveLetter($0.waveRaw) }
         }
         guard !meso.isMaintenance else { return false }
+        if session.items.contains(where: { isWaveLetter($0.waveRaw) }) { return true }
         return meso.sessions.contains { blockSession in
-            blockSession.items.contains { isWaveLetter($0.waveRaw) }
+            blockSession.status != .completed && blockSession.items.contains { isWaveLetter($0.waveRaw) }
         }
     }
 }
