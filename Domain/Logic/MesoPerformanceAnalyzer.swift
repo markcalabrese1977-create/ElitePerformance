@@ -311,8 +311,6 @@ enum MesoPerformanceAnalyzer {
         // "last" can flip a genuinely progressing meso to a false declining
         // verdict via the first-vs-last delta below.
         let nonDeloadCompletedSessions = completedSessions.filter { !$0.isDeloadWeek }
-        // A wave block (A / B / C letters): its exposures are compared with the same letter only (`likeWithLikeTrend`).
-        let waveBlock = nonDeloadCompletedSessions.contains { $0.items.contains { Self.waveLetter(of: $0) != nil } }
 
         // Collect all exercise IDs that appeared in this meso
         var exerciseIds: [String] = []
@@ -348,6 +346,11 @@ enum MesoPerformanceAnalyzer {
             }
 
             guard sessionsWithExercise.count >= 1 else { continue }
+
+            // A lift trained at wave letters throughout (A / B / C) is compared with the same letter only (`likeWithLikeTrend`). A lift
+            // with any letterless exposure is the same every week (waveless, or converted by "Make every week the same": letterless
+            // sessions beside the "a" ones from before): letters are ignored and every exposure compares.
+            let waveBlock = sessionsWithExercise.allSatisfy { Self.waveLetter(of: $0.item) != nil }
 
             // Working rows per session. Warm-ups are excluded: a row counts only if its load is >= 50% of that session's own
             // max load for this exercise (the threshold CoachingEngine uses), else a light high-rep warm-up could win.

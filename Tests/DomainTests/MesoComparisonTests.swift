@@ -1117,6 +1117,15 @@ final class MesoVerdictLikeWithLikeTests: XCTestCase {
         XCTAssertNotEqual(a.exerciseSummaries.first?.verdict, .declining)
     }
 
+    /// A converted block (letterless sessions beside "a" sessions from before the conversion) is the same every week: letters are ignored.
+    func test_aConvertedBlock_ignoresLetters() throws {
+        let down = try verdict([("a", 100, 8), ("a", 95, 8), (nil, 90, 8), (nil, 85, 8)])
+        XCTAssertEqual(down.verdict, .declining)
+        let up = try verdict([("a", 100, 8), (nil, 105, 8), (nil, 110, 8)])
+        XCTAssertEqual(up.verdict, .progressing)
+        XCTAssertNotNil(up.trendChange)
+    }
+
     /// A block with no wave letters is one line, as before.
     func test_aBlockWithNoLetters_isUnchanged() throws {
         let s = try verdict([(nil, 100, 8), (nil, 95, 8), (nil, 85, 8)])
