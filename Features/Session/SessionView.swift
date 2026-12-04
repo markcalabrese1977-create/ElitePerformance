@@ -37,6 +37,9 @@ struct SessionView: View {
     /// folds that one, "Collapse done" at the top folds every finished one, a tapped summary row (or "Show all") opens them again.
     /// Per-view state, never stored.
     @State private var collapsedDone: Set<UUID> = []
+    /// The Finish step's readiness question (shown before the recap when nothing was answered).
+    @State private var showFinishReadiness = false
+    @State private var finishReadinessContinues = false
 
     // MARK: - Initializers
 
@@ -273,8 +276,7 @@ struct SessionView: View {
 
                 // ✅ Session Complete → Recap → persistCompletion (History + Apple Health)
                 Button {
-                    let recap = viewModel.buildRecap(using: modelContext)
-                    activeSheet = .recap(recap)
+                    requestFinish()
                 } label: {
                     Label("Complete", systemImage: "checkmark.circle")
                 }
@@ -294,10 +296,7 @@ struct SessionView: View {
             if viewModel.isSessionComplete {
                 SessionCompleteBar(
                     isEnabled: true,
-                    onComplete: {
-                        let recap = viewModel.buildRecap(using: modelContext)
-                        activeSheet = .recap(recap)
-                    }
+                    onComplete: { requestFinish() }
                 )
             }
         }
@@ -328,6 +327,16 @@ struct SessionView: View {
         .sheet(item: $activeSheet) { sheet in
             sheetView(for: sheet)
         }
+        .sheet(isPresented: $showFinishReadiness, onDismiss: {
+            guard finishReadinessContinues else { return }
+            finishReadinessContinues = false
+            activeSheet = .recap(viewModel.buildRecap(using: modelContext))
+        }) {
+            ReadinessFinishSheet(viewModel: viewModel, context: modelContext) {
+                finishReadinessContinues = true
+                showFinishReadiness = false
+            }
+        }
         .confirmationDialog(
             "Added \(pendingAddedExerciseForPropagation?.exerciseName ?? "exercise")",
             isPresented: $showAddExercisePropagationDialog,
@@ -352,6 +361,16 @@ struct SessionView: View {
 
     
     
+    /// Finish: an unanswered readiness question is asked first (before the recap is built and the completion written); then the recap.
+    private func requestFinish() {
+        if viewModel.shouldAskReadinessAtFinish(asks: asksReadiness) {
+            finishReadinessContinues = false
+            showFinishReadiness = true
+        } else {
+            activeSheet = .recap(viewModel.buildRecap(using: modelContext))
+        }
+    }
+
     // MARK: - Sheets
 
     @ViewBuilder
@@ -515,7 +534,7 @@ struct SessionView: View {
             Spacer()
 
             Button {
-                activeSheet = .recap(viewModel.buildRecap(using: modelContext))
+                requestFinish()
             } label: {
                 Text("Recap")
                     .font(.caption2)
@@ -1611,20 +1630,34 @@ final class SessionScreenViewModel: ObservableObject {
     var shortOnTimeSelected: Bool { session.shortOnTime == true }
     var readinessAnswered: Bool { session.readinessReasonsRaw != nil }
 
+    /// True once the lifter has finished the session (`persistCompletion`). Until then the row stays on the screen, whatever has been logged.
+    @Published private(set) var readinessFinished = false
+    /// A screen opened on a session that was already completed (History) never shows the row. Read at the first use, so a session that
+    /// completes while the screen is open keeps its row until Finish.
+    private lazy var openedCompleted: Bool = session.status == .completed
+
     private func readinessEligible(asks: Bool) -> Bool {
-        allowsReadinessPrompt && asks && !readinessDismissed && session.status != .completed && session.skippedAt == nil
+        allowsReadinessPrompt && asks && !openedCompleted && !readinessFinished && session.skippedAt == nil
     }
 
-    /// The QUESTION (the chips): an unstarted planned session that was never answered, or an answer being changed.
+    /// The QUESTION (the chips): while the session is open and not answered (until the x is tapped), or an answer being changed.
     func shouldShowReadinessRow(asks: Bool) -> Bool {
         guard readinessEligible(asks: asks) else { return false }
         if readinessEditing { return true }
-        return session.status == .planned && session.startedAt == nil && !readinessAnswered
+        return !readinessDismissed && !readinessAnswered
     }
 
-    /// The ANSWER as one line ("Feeling: Normal · Change"), from the moment something is saved.
+    /// The ANSWER as one line ("Feeling: Normal · Change"), from the moment something is saved, until Finish. The x never hides it.
     func shouldShowReadinessSummary(asks: Bool) -> Bool {
         readinessEligible(asks: asks) && readinessAnswered && !readinessEditing
+    }
+
+    /// Finish: the row and the line go, and the answer stands as it was.
+    func markReadinessFinished() { readinessFinished = true }
+
+    /// The Finish step asks when nothing was answered (the x on the question included): before the completion is written.
+    func shouldAskReadinessAtFinish(asks: Bool) -> Bool {
+        readinessEligible(asks: asks) && !readinessAnswered
     }
 
     var readinessSummaryLine: String {
@@ -2797,6 +2830,7 @@ final class SessionScreenViewModel: ObservableObject {
             session.date = now
         }
         session.status = .completed
+        markReadinessFinished()       // the last answer before this point is the answer
 
         // Build the exercises payload for history
         let historyExercises = recap.exercises.enumerated().map { index, ex in
@@ -3506,23 +3540,27 @@ struct UISessionSet: Identifiable {
 private struct ReadinessRow: View {
     @ObservedObject var viewModel: SessionScreenViewModel
     let context: ModelContext
+    /// The Finish step's copy of the question: no x (the sheet has Skip and Continue).
+    var finishStep = false
 
     var body: some View {
         let _ = viewModel.readinessRevision
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text(viewModel.readinessEditing ? "Change how you feel" : "How are you today?")
+                Text(finishStep ? "How were you today?" : (viewModel.readinessEditing ? "Change how you feel" : "How are you today?"))
                     .font(.subheadline.weight(.semibold))
                 Spacer()
-                Button { viewModel.dismissReadiness() } label: {
-                    if viewModel.readinessEditing {
-                        Text("Done").font(.subheadline.weight(.semibold))
-                    } else {
-                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                if !finishStep {
+                    Button { viewModel.dismissReadiness() } label: {
+                        if viewModel.readinessEditing {
+                            Text("Done").font(.subheadline.weight(.semibold))
+                        } else {
+                            Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                        }
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(viewModel.readinessEditing ? "Done" : "Dismiss")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(viewModel.readinessEditing ? "Done" : "Dismiss")
             }
             // Wraps under itself on the narrowest screens and at the largest text sizes.
             ChipFlowLayout {
@@ -3530,6 +3568,7 @@ private struct ReadinessRow: View {
                 chip(ReadinessReason.stressed.label, on: viewModel.selectedReasons.contains(.stressed)) { viewModel.toggle(.stressed, using: context) }
                 chip(ReadinessReason.poorSleep.label, on: viewModel.selectedReasons.contains(.poorSleep)) { viewModel.toggle(.poorSleep, using: context) }
                 chip(ReadinessReason.runDown.label, on: viewModel.selectedReasons.contains(.runDown)) { viewModel.toggle(.runDown, using: context) }
+                chip(ReadinessReason.irritable.label, on: viewModel.selectedReasons.contains(.irritable)) { viewModel.toggle(.irritable, using: context) }
                 chip("Short on time", on: viewModel.shortOnTimeSelected) { viewModel.toggleShortOnTime(using: context) }
             }
             Text("Just a note on today: the plan doesn't change for it.")
@@ -3582,6 +3621,33 @@ private struct ReadinessSummaryLine: View {
         .padding(.horizontal, 12).padding(.vertical, 8)
         .background(RoundedRectangle(cornerRadius: 12).fill(Color(.secondarySystemBackground)))
         .accessibilityIdentifier("readinessSummary")
+    }
+}
+
+/// The Finish step's question, when nothing was answered: shown before the recap (and so before the completion is written).
+private struct ReadinessFinishSheet: View {
+    @ObservedObject var viewModel: SessionScreenViewModel
+    let context: ModelContext
+    let onContinue: () -> Void
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                Text("Before you finish").font(.headline)
+                ReadinessRow(viewModel: viewModel, context: context, finishStep: true)
+                HStack(spacing: 12) {
+                    Button("Skip") { viewModel.dismissReadiness(); onContinue() }
+                        .buttonStyle(.bordered)
+                        .accessibilityIdentifier("readinessFinishSkip")
+                    Button("Continue") { onContinue() }
+                        .buttonStyle(.borderedProminent)
+                        .accessibilityIdentifier("readinessFinishContinue")
+                }
+            }
+            .padding(16)
+        }
+        .presentationDetents([.medium, .large])
+        .accessibilityIdentifier("readinessFinishSheet")
     }
 }
 

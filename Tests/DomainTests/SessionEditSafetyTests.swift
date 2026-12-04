@@ -93,13 +93,13 @@ final class ReadinessPromptTests: XCTestCase {
         return (SessionScreenViewModel(session: s), s, ctx)
     }
 
-    func test_questionShowsOnlyOnAnUnstartedUnansweredPlannedSession_whenAsking() throws {
+    func test_questionShowsOnAnUnansweredSession_allSession_whenAsking() throws {
         let (vm, s, _) = try make()
         XCTAssertTrue(vm.shouldShowReadinessRow(asks: true))
         XCTAssertFalse(vm.shouldShowReadinessRow(asks: false), "toggle off")
-        s.startedAt = Date()
-        XCTAssertFalse(vm.shouldShowReadinessRow(asks: true), "started")
-        s.startedAt = nil
+        s.startedAt = Date(); s.status = .inProgress
+        XCTAssertTrue(vm.shouldShowReadinessRow(asks: true), "started: the question stays until it is answered or dismissed")
+        s.startedAt = nil; s.status = .planned
         s.skippedAt = Date()
         XCTAssertFalse(vm.shouldShowReadinessRow(asks: true), "skipped")
         s.skippedAt = nil
@@ -196,7 +196,53 @@ final class ReadinessPromptTests: XCTestCase {
         XCTAssertFalse(vm.shouldShowReadinessRow(asks: true))
         XCTAssertTrue(vm.shouldShowReadinessSummary(asks: true), "the line stays while the session is in progress")
         s.status = .completed
+        XCTAssertTrue(vm.shouldShowReadinessSummary(asks: true), "every set logged is not Finish: the line stays until the lifter finishes")
+        vm.markReadinessFinished()
         XCTAssertFalse(vm.shouldShowReadinessSummary(asks: true), "a finished session shows no row")
+        XCTAssertEqual(s.readinessReasonsRaw, ["runDown"], "and the answer stands")
+    }
+
+    func test_theX_hidesTheQuestion_neverTheAnswer() throws {
+        let (vm, s, ctx) = try make()
+        vm.toggle(.stressed, using: ctx)
+        vm.dismissReadiness()                                   // x
+        XCTAssertTrue(vm.shouldShowReadinessSummary(asks: true), "the answer stays after the x")
+        XCTAssertEqual(s.readinessReasonsRaw, ["stressed"])
+        let (fresh, _, _) = try make()
+        fresh.dismissReadiness()
+        XCTAssertFalse(fresh.shouldShowReadinessRow(asks: true)); XCTAssertFalse(fresh.shouldShowReadinessSummary(asks: true))
+    }
+
+    func test_finishAsksWhenUnanswered_evenAfterTheX_andNotWhenAnswered_andLastAnswerWins() throws {
+        let (vm, s, ctx) = try make(.inProgress)
+        XCTAssertTrue(vm.shouldAskReadinessAtFinish(asks: true))
+        XCTAssertFalse(vm.shouldAskReadinessAtFinish(asks: false), "toggle off: never asked")
+        vm.dismissReadiness()
+        XCTAssertTrue(vm.shouldAskReadinessAtFinish(asks: true), "the x hid the question, not the Finish ask")
+        vm.toggle(.irritable, using: ctx)                       // answered on the Finish step
+        XCTAssertFalse(vm.shouldAskReadinessAtFinish(asks: true))
+        vm.toggle(.poorSleep, using: ctx)                       // changed before Finish: the last answer wins
+        XCTAssertEqual(s.readinessReasonsRaw, ["poorSleep", "irritable"])
+        vm.markReadinessFinished()
+        XCTAssertFalse(vm.shouldAskReadinessAtFinish(asks: true), "after Finish nothing is asked")
+        XCTAssertEqual(s.readinessReasonsRaw, ["poorSleep", "irritable"])
+        let (done, _, _) = try make(.completed)
+        XCTAssertFalse(done.shouldAskReadinessAtFinish(asks: true), "a session opened already completed is never asked")
+    }
+
+    func test_irritable_isTheFourthReason_afterRunDown_andReadsInTheRecapAndHistory() throws {
+        XCTAssertEqual(ReadinessReason.allCases, [.stressed, .poorSleep, .runDown, .irritable])
+        XCTAssertEqual(ReadinessReason.irritable.rawValue, "irritable")
+        XCTAssertEqual(ReadinessReason.irritable.label, "Irritable")
+        XCTAssertEqual(ReadinessText.confirmationLine(reasons: [.runDown, .irritable], shortOnTime: true), "Feeling: Run down, Irritable, Short on time")
+        XCTAssertEqual(ReadinessText.historySuffix(reasons: [.irritable], shortOnTime: false), "· Irritable")
+        XCTAssertEqual(ReadinessText.recapLine(reasons: [.irritable], shortOnTime: false), "You flagged feeling irritable — the plan didn't change for it.")
+        let (vm, s, ctx) = try make()
+        vm.toggle(.irritable, using: ctx); vm.toggle(.stressed, using: ctx)
+        XCTAssertEqual(s.readinessReasonsRaw, ["stressed", "irritable"], "stored in the chip order")
+        // a value written by an older or newer build is kept
+        s.readinessReasonsRaw = ["stressed", "somethingNew"]
+        XCTAssertEqual(s.readinessReasons, [.stressed]); XCTAssertEqual(s.readinessReasonsRaw, ["stressed", "somethingNew"])
     }
 
     func test_everyWayToOpenAPlannedSession_showsTheQuestion() throws {
@@ -249,7 +295,7 @@ final class ReadinessPromptTests: XCTestCase {
     }
 
     func test_runDown_chipToggles_isClearedByNormal_andStoresItsRawValue() throws {
-        XCTAssertEqual(ReadinessReason.allCases, [.stressed, .poorSleep, .runDown], "Run down comes after Poor sleep")
+        XCTAssertEqual(ReadinessReason.allCases, [.stressed, .poorSleep, .runDown, .irritable], "Run down comes after Poor sleep")
         XCTAssertEqual(ReadinessReason.runDown.label, "Run down")
         XCTAssertEqual(ReadinessReason.runDown.rawValue, "runDown")
         let (vm, s, ctx) = try make()

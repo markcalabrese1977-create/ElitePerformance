@@ -24,12 +24,14 @@ enum ReadinessReason: String, Codable, CaseIterable {
     case stressed
     case poorSleep
     case runDown
+    case irritable
 
     var label: String {
         switch self {
         case .stressed: return "Stressed"
         case .poorSleep: return "Poor sleep"
         case .runDown: return "Run down"
+        case .irritable: return "Irritable"
         }
     }
 
@@ -39,6 +41,7 @@ enum ReadinessReason: String, Codable, CaseIterable {
         case .stressed: return "stress"
         case .poorSleep: return "poor sleep"
         case .runDown: return "feeling run down"
+        case .irritable: return "feeling irritable"
         }
     }
 }
