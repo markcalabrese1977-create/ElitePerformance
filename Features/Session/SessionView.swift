@@ -3636,13 +3636,19 @@ private struct ReadinessFinishSheet: View {
             VStack(alignment: .leading, spacing: 16) {
                 Text("Before you finish").font(.headline)
                 ReadinessRow(viewModel: viewModel, context: context, finishStep: true)
-                HStack(spacing: 12) {
-                    Button("Skip") { viewModel.dismissReadiness(); onContinue() }
-                        .buttonStyle(.bordered)
-                        .accessibilityIdentifier("readinessFinishSkip")
-                    Button("Continue") { onContinue() }
-                        .buttonStyle(.borderedProminent)
-                        .accessibilityIdentifier("readinessFinishContinue")
+                // Labels never wrap mid-word: at accessibility sizes the two buttons stack, each the full width.
+                let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 12)) : AnyLayout(HStackLayout(spacing: 12))
+                layout {
+                    Button { onContinue() } label: {
+                        Text("Continue").lineLimit(1).fixedSize().frame(maxWidth: typeSize.isAccessibilitySize ? .infinity : nil)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .accessibilityIdentifier("readinessFinishContinue")
+                    Button { viewModel.dismissReadiness(); onContinue() } label: {
+                        Text("Skip").lineLimit(1).fixedSize().frame(maxWidth: typeSize.isAccessibilitySize ? .infinity : nil)
+                    }
+                    .buttonStyle(.bordered)
+                    .accessibilityIdentifier("readinessFinishSkip")
                 }
             }
             .padding(16)
