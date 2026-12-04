@@ -3629,6 +3629,7 @@ private struct ReadinessFinishSheet: View {
     @ObservedObject var viewModel: SessionScreenViewModel
     let context: ModelContext
     let onContinue: () -> Void
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
         ScrollView {
@@ -3646,7 +3647,7 @@ private struct ReadinessFinishSheet: View {
             }
             .padding(16)
         }
-        .presentationDetents([.medium, .large])
+        .presentationDetents(typeSize.isAccessibilitySize ? [.large] : [.medium, .large])
         .accessibilityIdentifier("readinessFinishSheet")
     }
 }
