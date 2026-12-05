@@ -103,6 +103,8 @@ struct SetRecord: Equatable {
     let isWorkingSet: Bool
     /// Passed `WorkingSetFilter.hardSetRows` for its item (before the deload / maintenance exclusion).
     let isHardSetRow: Bool
+    /// The session was marked "Reduced session": its sets are not evidence for e1RM, PRs, chains or fatigue (volume still counts).
+    var isReduced: Bool = false
 
     // MARK: Derived
 
@@ -116,7 +118,7 @@ struct SetRecord: Equatable {
     var countsAsHardSet: Bool { isHardSetRow && isRegularCompleted }
 
     /// A working set of regular completed training: the sets e1RM, PRs and chains are built from.
-    var isPerformanceSet: Bool { isWorkingSet && isRegularCompleted }
+    var isPerformanceSet: Bool { isWorkingSet && isRegularCompleted && !isReduced }
 
     /// Raw Epley e1RM of this row on the effective load, ANY rep count (0 without load and reps). Only for comparing a lift
     /// with itself (stalls, fatigue, meso comparison); every displayed strength number uses `BestSetRule.e1RM`, which explains why.
@@ -128,7 +130,7 @@ struct SetRecord: Equatable {
 
     /// A working set of any completed session, maintenance and deload included: what records and lifetime history read.
     /// (Seeds, fatigue baselines and meso-over-meso comparisons use `isPerformanceSet`, which leaves those sessions out.)
-    var isRecordSet: Bool { isWorkingSet && status == .completed }
+    var isRecordSet: Bool { isWorkingSet && status == .completed && !isReduced }
 
     /// A hard set of any completed session (lifetime history). `countsAsHardSet` is the regular-training version.
     var isLifetimeHardSet: Bool { isHardSetRow && status == .completed }
@@ -246,7 +248,8 @@ enum SetRecordBuilder {
                         pump: at(item.pumpRatingsBySet, i) ?? 0,
                         loadOverride: item.loadOverrideReason, planEdited: item.planEdited,
                         readiness: session.readiness, readinessStars: session.readinessStars, hkDuration: session.hkDuration,
-                        isWorkingSet: working.contains(i), isHardSetRow: hard.contains(i)
+                        isWorkingSet: working.contains(i), isHardSetRow: hard.contains(i),
+                        isReduced: session.isReduced == true
                     ))
                 }
             }

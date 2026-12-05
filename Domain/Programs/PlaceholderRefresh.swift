@@ -171,7 +171,7 @@ enum PlaceholderRefresh {
     /// Without it every planned session from today on is covered, as at startup.
     static func plan(sessions all: [Session], ctx: Context, now: Date = PlaceholderRefresh.clock(), only: SessionItem? = nil) -> [Change] {
         let today = Calendar.current.startOfDay(for: now)
-        let completed = all.filter { $0.status == .completed }
+        let completed = all.filter { $0.status == .completed && $0.countsAsPerformance }
         var ctx = ctx
         ctx.ratingsUninformative = CoachingEngine.lifterRatingsUninformative(asOf: completed.max(by: { $0.date < $1.date }), allSessions: all, policy: ctx.policy)
         var changes: [Change] = []
@@ -212,7 +212,7 @@ enum PlaceholderRefresh {
                 var outcome: Outcome = .leave
                 if let predecessor, let predItem {
                     if hasPain(predItem) { continue }                       // pain holds
-                    if predecessor.status == .completed {
+                    if predecessor.status == .completed && predecessor.countsAsPerformance {
                         let performed = CoachingEngine.workingSetIndices(for: predItem)
                         if performed.isEmpty {
                             outcome = rule2(for: item, target: target, meso: meso, why: "the \(dayText(predecessor.date)) session had no performed sets",

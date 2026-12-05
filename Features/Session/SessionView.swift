@@ -68,6 +68,9 @@ struct SessionView: View {
                 } else if viewModel.shouldShowReadinessSummary(asks: asksReadiness) {
                     ReadinessSummaryLine(viewModel: viewModel)
                 }
+                if viewModel.shouldShowReducedToggle {
+                    ReducedSessionToggle(viewModel: viewModel, context: modelContext)
+                }
 
                 // ✅ Warm-up card (toggle hide/show)
                 if let first = viewModel.exercises.first {
@@ -365,6 +368,7 @@ struct SessionView: View {
     private func requestFinish() {
         if viewModel.shouldAskReadinessAtFinish(asks: asksReadiness) {
             finishReadinessContinues = false
+            viewModel.markReducedOffered()
             showFinishReadiness = true
         } else {
             activeSheet = .recap(viewModel.buildRecap(using: modelContext))
@@ -1655,10 +1659,33 @@ final class SessionScreenViewModel: ObservableObject {
     /// Finish: the row and the line go, and the answer stands as it was.
     func markReadinessFinished() { readinessFinished = true }
 
-    /// The Finish step asks when nothing was answered (the x on the question included): before the completion is written.
-    func shouldAskReadinessAtFinish(asks: Bool) -> Bool {
-        readinessEligible(asks: asks) && !readinessAnswered
+    // MARK: Reduced session (illness, travel): set any time before Finish; off again before Finish restores normal behaviour.
+
+    var isReduced: Bool { session.isReduced == true }
+    /// The Finish step has already offered "Reduced session" once (after Run down was chosen).
+    private var reducedOffered = false
+
+    /// The toggle stays on the screen until Finish (it does not depend on the readiness question or its setting).
+    var shouldShowReducedToggle: Bool {
+        allowsReadinessPrompt && !openedCompleted && !readinessFinished && session.skippedAt == nil
     }
+
+    func setReduced(_ on: Bool, using context: ModelContext) {
+        session.isReduced = on ? true : nil          // nil = normal, never false
+        // The in-session coach lines follow the flag: a reduced day holds the plan, a normal one is judged again.
+        refreshCoachLinesForReducedChange(using: context)
+        saveReadiness(context)
+    }
+
+    /// The Finish step asks when nothing was answered (the x on the question included): before the completion is written.
+    /// It also asks once when Run down was chosen and the session is not marked Reduced: the offer sits on that sheet.
+    func shouldAskReadinessAtFinish(asks: Bool) -> Bool {
+        if readinessEligible(asks: asks), !readinessAnswered { return true }
+        if shouldShowReducedToggle, selectedReasons.contains(.runDown), !isReduced, !reducedOffered { return true }
+        return false
+    }
+
+    func markReducedOffered() { reducedOffered = true }
 
     var readinessSummaryLine: String {
         ReadinessText.confirmationLine(reasons: session.readinessReasons, shortOnTime: shortOnTimeSelected)
@@ -1699,7 +1726,9 @@ final class SessionScreenViewModel: ObservableObject {
 
     /// The recap line for what was flagged (nil when nothing was).
     var readinessRecapLine: String? {
-        ReadinessText.recapLine(reasons: session.readinessReasons, shortOnTime: session.shortOnTime == true)
+        let base = ReadinessText.recapLine(reasons: session.readinessReasons, shortOnTime: session.shortOnTime == true)
+        guard isReduced else { return base }
+        return [base, "Reduced session — the plan holds, and it's left out of progress and records."].compactMap { $0 }.joined(separator: " ")
     }
 
     // UI state
@@ -1748,6 +1777,21 @@ final class SessionScreenViewModel: ObservableObject {
     // explicit `nonisolated deinit {}` emits 0. Nothing here needs the main actor on teardown (no
     // observers, timers or tasks; only stored values and the SwiftData model reference).
     nonisolated deinit {}
+
+    /// Reduced on: every exercise that already has a coach line reads "plan holds". Off: those lines go, and the next logged set (and the
+    /// completion write) judge the exercise normally again.
+    func refreshCoachLinesForReducedChange(using context: ModelContext) {
+        for i in exercises.indices {
+            if isReduced {
+                if !exercises[i].coachMessage.isEmpty || exercises[i].sets.contains(where: { $0.status == .completed }) {
+                    exercises[i].coachMessage = ReducedSession.coachLine
+                }
+            } else if exercises[i].coachMessage == ReducedSession.coachLine {
+                exercises[i].coachMessage = ""
+            }
+        }
+        persist(using: context)
+    }
 
     func refreshFromSession() {
         let refreshed = SessionScreenViewModel(session: session)
@@ -1907,7 +1951,9 @@ final class SessionScreenViewModel: ObservableObject {
                         customExercises: recCustomExercises,
                         ratingsUninformative: recRatingsUninformative
                     )
-                    if let recommendation = CoachingEngine.recommend(
+                    if !session.countsAsPerformance {
+                        exercise.coachMessage = ReducedSession.coachLine
+                    } else if let recommendation = CoachingEngine.recommend(
                         for: matchingItem,
                         minLoadIncrement: recLoadIncrement,
                         unit: recUnit,
@@ -3624,6 +3670,28 @@ private struct ReadinessSummaryLine: View {
     }
 }
 
+/// "Reduced session": one switch, on the screen until Finish. Saved at once.
+private struct ReducedSessionToggle: View {
+    @ObservedObject var viewModel: SessionScreenViewModel
+    let context: ModelContext
+
+    var body: some View {
+        let _ = viewModel.readinessRevision
+        VStack(alignment: .leading, spacing: 4) {
+            Toggle(isOn: Binding(get: { viewModel.isReduced }, set: { viewModel.setReduced($0, using: context) })) {
+                Text("Reduced session").font(.subheadline.weight(.semibold))
+            }
+            .accessibilityIdentifier("reducedSessionToggle")
+            if viewModel.isReduced {
+                Text(ReducedSession.explainer).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Color(.secondarySystemBackground)))
+        .accessibilityIdentifier("reducedSessionRow")
+    }
+}
+
 /// The Finish step's question, when nothing was answered: shown before the recap (and so before the completion is written).
 private struct ReadinessFinishSheet: View {
     @ObservedObject var viewModel: SessionScreenViewModel
@@ -3636,6 +3704,11 @@ private struct ReadinessFinishSheet: View {
             VStack(alignment: .leading, spacing: 16) {
                 Text("Before you finish").font(.headline)
                 ReadinessRow(viewModel: viewModel, context: context, finishStep: true)
+                // Run down chosen: the reduced-session offer sits here.
+                let _ = viewModel.readinessRevision
+                if viewModel.selectedReasons.contains(.runDown) {
+                    ReducedSessionToggle(viewModel: viewModel, context: context)
+                }
                 // Labels never wrap mid-word: at accessibility sizes the two buttons stack, each the full width.
                 let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 12)) : AnyLayout(HStackLayout(spacing: 12))
                 layout {

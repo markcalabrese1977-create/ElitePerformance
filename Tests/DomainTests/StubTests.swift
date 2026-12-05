@@ -4530,3 +4530,132 @@ final class ZeroPlannedLoadTests: XCTestCase {
         XCTAssertEqual(extra.actualLoadText, "0"); XCTAssertFalse(extra.requiresLoadEntry)
     }
 }
+
+// MARK: - Reduced session (illness): the plan holds; the day is evidence of nothing
+
+@MainActor
+final class ReducedSessionTests: XCTestCase {
+    private var keep: [ModelContainer] = []
+
+    private func markContainer() throws -> (ModelContext, [Session]) {
+        guard let path = ProcessInfo.processInfo.environment["EP_MARK_1202"] else { throw XCTSkip("set TEST_RUNNER_EP_MARK_1202") }
+        let c = try ModelContainer(for: AppSchema.makeSchema(), configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none))
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: c)
+        keep.append(c)
+        let ctx = ModelContext(c)
+        return (ctx, try ctx.fetch(FetchDescriptor<Session>(sortBy: [SortDescriptor(\Session.date, order: .forward)])))
+    }
+
+    /// Every plan of every OTHER session, as text: what a completion may or may not write forward.
+    private func planDump(_ all: [Session], except s: Session) -> [String] {
+        all.filter { $0 !== s }.flatMap { o in
+            o.items.sorted { $0.order < $1.order }.map { "\(o.date.timeIntervalSince1970)|\(o.dayLabel ?? "-")|\($0.exerciseId)|\($0.suggestedLoad)|\($0.plannedLoadsBySet)|\($0.coachNote ?? "-")|\($0.targetSets)" }
+        }
+    }
+
+    private func verdictDump(_ meso: MesoBlock, others: [Session]) -> [String] {
+        guard let a = MesoPerformanceAnalyzer.analyze(meso: meso, allPriorSessions: others) else { return [] }
+        return a.exerciseSummaries.map { "\($0.exerciseId)|\($0.verdict)|\($0.trendChange ?? -1)|\($0.blockChange ?? -1)|\($0.peakE1RM ?? -1)|\($0.isPR)|\($0.isNew)" } + ["records \(a.recordSessions)"]
+    }
+
+    private func run(pattern: String, reduced: Bool, toggleOnThenOff: Bool = false) throws -> (before: ([String], [String]), after: ([String], [String]), session: Session, all: [Session], vm: SessionScreenViewModel, ctx: ModelContext) {
+        EffortTracking.mode = .detailed
+        let (ctx, all) = try markContainer()
+        let s = try XCTUnwrap(all.first { $0.status == .planned && $0.meso?.status == .active && $0.items.contains { $0.suggestedLoad > 0 } })
+        let meso = try XCTUnwrap(s.meso)
+        let others = all.filter { $0.meso?.id != meso.id }
+        let before = (planDump(all, except: s), verdictDump(meso, others: others))
+        let vm = SessionScreenViewModel(session: s)
+        if reduced { vm.setReduced(true, using: ctx) }
+        if toggleOnThenOff { vm.setReduced(true, using: ctx); vm.setReduced(false, using: ctx) }
+        for ex in vm.exercises {
+            let planned = ex.sets.filter { ex.isPlannedRow($0) }
+            for (n, set) in planned.enumerated() {
+                switch pattern {
+                case "a":
+                    if set.plannedLoad > 0 { vm.updateActualLoad(exerciseID: ex.id, setIndex: set.index, text: String(format: "%g", max(5, (set.plannedLoad * 0.6 / 5).rounded() * 5))) }
+                case "b": if n >= (planned.count + 1) / 2 { continue }
+                default: vm.updateActualReps(exerciseID: ex.id, setIndex: set.index, text: "\(max(1, set.plannedReps - 3))")
+                }
+                vm.handleSetLogged(exerciseID: ex.id, setIndex: set.index, context: ctx)
+            }
+        }
+        let recap = vm.buildRecap(using: ctx)
+        try vm.persistCompletion(using: ctx, recap: recap)
+        vm.persist(using: ctx)
+        return (before, (planDump(all, except: s), verdictDump(meso, others: others)), s, all, vm, ctx)
+    }
+
+    func test_threePatterns_withTheFlagOn_writeNothingForward_andMoveNoVerdictPeakOrPR() throws {
+        for p in ["a", "b", "c"] {
+            let r = try run(pattern: p, reduced: true)
+            XCTAssertEqual(r.before.0, r.after.0, "pattern \(p): no plan of any other session changed")
+            XCTAssertEqual(r.before.1, r.after.1, "pattern \(p): no verdict, peak, PR or record count changed")
+            XCTAssertTrue(r.session.items.compactMap(\.coachNote).allSatisfy { $0 == ReducedSession.coachLine }, "pattern \(p): the coach says the plan holds")
+            XCTAssertEqual(r.session.isReduced, true)
+            let recap = r.vm.buildRecap(using: r.ctx)
+            XCTAssertNil(recap.comparison, "no recap comparison for a reduced session")
+            XCTAssertEqual(r.vm.readinessRecapLine?.contains("Reduced session"), true)
+            // The "Last A:" line of the next same-slot session never names it.
+            for it in r.session.items {
+                guard let t = PlanMemoryEngine.nextTargetItem(for: it, after: r.session, in: r.all),
+                      let ts = r.all.first(where: { $0.items.contains { $0 === t } }) else { continue }
+                let last = LastSameLetterPerformance.lastExposure(for: t, in: ts, allSessions: r.all)
+                XCTAssertTrue(last == nil || last!.session !== r.session, "pattern \(p): \(it.exerciseId)")
+            }
+        }
+    }
+
+    func test_turningTheFlagOffBeforeFinish_restoresNormalBehaviour() throws {
+        let normal = try run(pattern: "c", reduced: false)
+        let toggled = try run(pattern: "c", reduced: false, toggleOnThenOff: true)
+        XCTAssertNil(toggled.session.isReduced, "off = nil, never false")
+        XCTAssertEqual(normal.after.0, toggled.after.0)
+        XCTAssertEqual(normal.after.1, toggled.after.1)
+        XCTAssertNotEqual(normal.before.0, normal.after.0, "and a normal session does write forward (the simulation's finding)")
+    }
+
+    func test_flag_roundTripsThroughBackup_andIsNilByDefault() throws {
+        let (ctx, all) = try markContainer()
+        XCTAssertTrue(all.allSatisfy { $0.isReduced == nil })
+        let s = try XCTUnwrap(all.first { $0.status == .completed })
+        s.isReduced = true
+        try ctx.save()
+        let c2 = try ModelContainer(for: AppSchema.makeSchema(), configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none))
+        try BackupTestSupport.restore(from: ctx, into: c2)
+        keep.append(c2)
+        let back = try ModelContext(c2).fetch(FetchDescriptor<Session>())
+        XCTAssertEqual(back.filter { $0.isReduced == true }.count, 1)
+        XCTAssertEqual(back.filter { $0.isReduced == nil }.count, back.count - 1)
+    }
+
+    func test_finishSheet_offersReducedWhenRunDownIsChosen_once() throws {
+        let (ctx, all) = try markContainer()
+        let s = try XCTUnwrap(all.first { $0.status == .planned })
+        let vm = SessionScreenViewModel(session: s)
+        vm.toggle(.runDown, using: ctx)
+        XCTAssertTrue(vm.shouldAskReadinessAtFinish(asks: true), "answered Run down, not Reduced: the Finish sheet offers it")
+        vm.markReducedOffered()
+        XCTAssertFalse(vm.shouldAskReadinessAtFinish(asks: true), "offered once")
+        vm.setReduced(true, using: ctx)
+        XCTAssertFalse(vm.shouldAskReadinessAtFinish(asks: true))
+        XCTAssertTrue(vm.shouldShowReducedToggle)
+    }
+
+    func test_unflaggedBackups_areUnchanged() throws {
+        for key in ["EP_MARK_1202", "EP_ANGELA_1203"] {
+            guard let path = ProcessInfo.processInfo.environment[key] else { continue }
+            let c = try ModelContainer(for: AppSchema.makeSchema(), configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none))
+            _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: c)
+            keep.append(c)
+            let ctx = ModelContext(c)
+            let all = try ctx.fetch(FetchDescriptor<Session>())
+            XCTAssertTrue(all.allSatisfy { $0.isReduced == nil && $0.countsAsPerformance }, key)
+            let json = try JSONSerialization.data(withJSONObject: try BackupTestSupport.exportJSON(ctx))
+            XCTAssertFalse(String(decoding: json, as: UTF8.self).contains("\"isReduced\":true"), key)
+            // every set record counts exactly as before
+            let snap = SetRecordBuilder.build(sessions: all, bodyWeight: nil)
+            XCTAssertTrue(snap.sets.allSatisfy { !$0.isReduced }, key)
+        }
+    }
+}

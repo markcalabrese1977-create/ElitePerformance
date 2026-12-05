@@ -148,6 +148,7 @@ enum BackupSnapshotExporter {
                     skippedAt: session.skippedAt,
                     readinessReasonsRaw: session.readinessReasonsRaw,
                     shortOnTime: session.shortOnTime,
+                    isReduced: session.isReduced,
                     startedAt: session.startedAt,
                     hkWorkoutUUID: session.hkWorkoutUUID,
                     hkWorkoutStart: session.hkWorkoutStart,

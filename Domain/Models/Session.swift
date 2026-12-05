@@ -18,6 +18,13 @@ enum SessionReadiness: String, Codable {
     case compromised  // joint/injury issue — reduce load, shift reps up
 }
 
+/// Wording for a session marked "Reduced session" (illness, travel): the plan holds, and the day is evidence of nothing.
+enum ReducedSession {
+    static let label = "Reduced"
+    static let coachLine = "Reduced session — your plan holds."
+    static let explainer = "Counts as a reduced day: the plan holds, and it's left out of progress, records and comparisons."
+}
+
 /// Why the lifter said today may be off, from the one-tap prompt before a session. The plan does not change for any of them.
 /// "Normal" is not a reason (it is the empty answer) and "short on time" is a constraint (`Session.shortOnTime`), not a readiness state.
 enum ReadinessReason: String, Codable, CaseIterable {
@@ -79,8 +86,8 @@ enum ReadinessText {
     }
 
     /// The History suffix: "· Poor sleep · Short on time" (nil when nothing was flagged).
-    static func historySuffix(reasons: [ReadinessReason], shortOnTime: Bool) -> String? {
-        let items = reasons.map(\.label) + (shortOnTime ? ["Short on time"] : [])
+    static func historySuffix(reasons: [ReadinessReason], shortOnTime: Bool, reduced: Bool = false) -> String? {
+        let items = reasons.map(\.label) + (shortOnTime ? ["Short on time"] : []) + (reduced ? [ReducedSession.label] : [])
         return items.isEmpty ? nil : items.map { "· \($0)" }.joined(separator: " ")
     }
 }
@@ -151,6 +158,14 @@ final class Session {
 
     /// "Short on time" from the same prompt: a constraint on today, stored apart from the readiness reasons. Informational only.
     var shortOnTime: Bool?
+
+    /// "Reduced session": a deliberately cut-down day (illness, travel). nil = normal; true = reduced. While true the session is evidence of nothing:
+    /// coaching holds the plan, and it is left out of block verdicts, e1RM peaks, PRs, "Last A:" and the recap comparison.
+    /// Additive optional Bool: lightweight migration, no schema version bump.
+    var isReduced: Bool?
+
+    /// False for a reduced session: the one test every reader of past performance applies.
+    var countsAsPerformance: Bool { isReduced != true }
 
     /// The reasons as the enum, in stored order. An unknown raw value (a reason written by a newer build) is ignored here and kept in `readinessReasonsRaw`,
     /// so it never crashes a read, fails a restore, or is lost on the next export.

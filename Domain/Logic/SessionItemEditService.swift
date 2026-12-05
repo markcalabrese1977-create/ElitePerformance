@@ -1233,7 +1233,7 @@ extension SessionItemEditService {
     /// The most recent logged working load of a fixed-load exercise (deload items excluded), if any.
     static func lastCompletedLoad(for exerciseId: String, in sessions: [Session]) -> Double? {
         let canonical = ExerciseCatalog.canonicalExerciseId(for: exerciseId)
-        for s in sessions.filter({ $0.status == .completed }).sorted(by: { $0.date > $1.date }) {
+        for s in sessions.filter({ $0.status == .completed && $0.countsAsPerformance }).sorted(by: { $0.date > $1.date }) {
             guard let item = s.items.first(where: {
                 ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) == canonical
                     && $0.waveRaw?.lowercased() != deloadWaveRaw

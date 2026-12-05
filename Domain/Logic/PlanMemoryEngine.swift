@@ -80,7 +80,7 @@ struct PlanMemoryEngine {
         for sourceItem in session.items {
             // A plan with no load at all (a block the lifter wrote, a lift swapped in mid-block) has no baseline for the coach to
             // judge against: the load actually lifted becomes it, so the next session is written from what was done.
-            let adoptedBaseline = adoptBaseline && Self.adoptPerformedLoadAsBaseline(
+            let adoptedBaseline = adoptBaseline && session.countsAsPerformance && Self.adoptPerformedLoadAsBaseline(
                 sourceItem, isExempt: UserProfile.isProgressionExempt(exerciseId: sourceItem.exerciseId, profile: profile))
             // The step is per exercise: the lifter's own step for this lift, else the default load step.
             let loadIncrement = UserProfile.loadStep(for: sourceItem.exerciseId, profile: profile, unit: unit)
@@ -101,6 +101,17 @@ struct PlanMemoryEngine {
             // Whatever this iteration writes onto the target, it stamps (`updatedAt`, and `loadEverWritten` when a planned load moved).
             let targetFingerprint = targetItem.writeFingerprint()
             defer { targetItem.stampIfChanged(since: targetFingerprint) }
+
+            // Reduced session: the plan holds for every item. The same rule as a joint-tenderness source (no earned bump, no write onto a
+            // materialized plan), with no new progression logic: an empty target takes the source's PLAN (not what was lifted) and nothing
+            // else is written: no projection, no volume change, no coach note.
+            if !session.countsAsPerformance {
+                if isPlanEffectivelyEmpty(targetItem) && !targetItem.planEdited {
+                    targetItem.suggestedLoad = ExerciseCatalog.isBodyweight(exerciseId: sourceItem.exerciseId, customExercises: customExercises) ? 0 : sourceItem.suggestedLoad
+                    targetItem.plannedLoadsBySet = carriedPlan(from: sourceItem, to: targetItem)
+                }
+                continue
+            }
 
             // A write that exists only because of the adopted baseline never lands on a target the lifter edited by hand
             // (an edited plan with no load is a choice, not a gap).
@@ -344,7 +355,7 @@ struct PlanMemoryEngine {
             // Volume auto-regulation
             let recentItems: [SessionItem] = allSessions
                 .prefix(currentIndex)
-                .filter { $0.status == .completed }
+                .filter { $0.status == .completed && $0.countsAsPerformance }
                 .suffix(3)
                 .compactMap { $0.items.first { $0.exerciseId == sourceItem.exerciseId } }
 

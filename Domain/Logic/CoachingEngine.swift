@@ -276,7 +276,7 @@ struct CoachingEngine {
         let letter = item.waveRaw?.trimmingCharacters(in: .whitespaces).lowercased() ?? ""
         let mesoID = session.meso?.persistentModelID
         let previousItems = allSessions
-            .filter { $0 !== session && $0.status == .completed && $0.date < session.date && $0.meso?.persistentModelID == mesoID
+            .filter { $0 !== session && $0.status == .completed && $0.countsAsPerformance && $0.date < session.date && $0.meso?.persistentModelID == mesoID
                 && SessionDayLabelMatcher.matches($0.dayLabel, session.dayLabel) }
             .sorted { $0.date > $1.date }
             .lazy.compactMap { s in s.items.first { ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) == canonical
@@ -292,7 +292,7 @@ struct CoachingEngine {
     static func lifterRatingsUninformative(asOf session: Session?, allSessions: [Session], policy: CoachingPolicy) -> Bool {
         guard policy.uninformativeRule == .lifterLevel, EffortTracking.mode != .off, let session else { return false }
         let recent = allSessions
-            .filter { ($0 === session || $0.status == .completed) && $0.date <= session.date }
+            .filter { ($0 === session || ($0.status == .completed && $0.countsAsPerformance)) && $0.date <= session.date }
             .sorted { $0.date > $1.date }.prefix(2)
         var rated = 0
         for s in recent {
@@ -319,7 +319,7 @@ struct CoachingEngine {
     /// Non-nil only for the session at which the lifter-level mark first holds (no earlier completed session had it).
     static func lifterNoteDue(asOf session: Session?, allSessions: [Session], policy: CoachingPolicy, mode: EffortMode = EffortTracking.mode) -> String? {
         guard mode != .off, let session, lifterRatingsUninformative(asOf: session, allSessions: allSessions, policy: policy) else { return nil }
-        for s in allSessions where s !== session && s.status == .completed && s.date < session.date {
+        for s in allSessions where s !== session && s.status == .completed && s.countsAsPerformance && s.date < session.date {
             if lifterRatingsUninformative(asOf: s, allSessions: allSessions, policy: policy) { return nil }
         }
         return lifterNote(mode: mode)
@@ -1096,7 +1096,7 @@ extension CoachingEngine.LoadCap {
             let wave = item.waveRaw?.trimmingCharacters(in: .whitespaces).lowercased() ?? ""
             let mesoID = session.meso?.persistentModelID
             let earlier = allSessions
-                .filter { $0 !== session && $0.status == .completed && $0.date < session.date
+                .filter { $0 !== session && $0.status == .completed && $0.countsAsPerformance && $0.date < session.date
                     && $0.meso?.persistentModelID == mesoID
                     && SessionDayLabelMatcher.matches($0.dayLabel, session.dayLabel) }
                 .sorted { $0.date > $1.date }

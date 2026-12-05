@@ -310,7 +310,8 @@ enum MesoPerformanceAnalyzer {
         // load isn't a real performance data point, and including it as
         // "last" can flip a genuinely progressing meso to a false declining
         // verdict via the first-vs-last delta below.
-        let nonDeloadCompletedSessions = completedSessions.filter { !$0.isDeloadWeek }
+        // A reduced session (illness) is no performance data point either: it never enters a lift's trend, verdict, peak or PR.
+        let nonDeloadCompletedSessions = completedSessions.filter { !$0.isDeloadWeek && $0.countsAsPerformance }
 
         // Collect all exercise IDs that appeared in this meso
         var exerciseIds: [String] = []

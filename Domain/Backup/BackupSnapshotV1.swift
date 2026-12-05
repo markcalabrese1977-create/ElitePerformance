@@ -181,6 +181,8 @@ struct SessionBackupDTO: Codable {
     // Added with the readiness prompt. Optional so OLD backups decode with nil (never answered / no constraint).
     var readinessReasonsRaw: [String]? = nil
     var shortOnTime: Bool? = nil
+    // Added with "Reduced session". Optional so OLD backups decode with nil (a normal session).
+    var isReduced: Bool? = nil
     // Added with the recap duration. Optional so OLD backups decode with nil.
     var startedAt: Date? = nil
 

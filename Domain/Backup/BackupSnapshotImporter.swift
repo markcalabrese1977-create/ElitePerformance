@@ -207,6 +207,8 @@ enum BackupSnapshotImporter {
             // Old backups predate these keys → nil.
             session.readinessReasonsRaw = sessionDTO.readinessReasonsRaw
             session.shortOnTime = sessionDTO.shortOnTime
+            // Old backups predate this key → nil (a normal session).
+            session.isReduced = sessionDTO.isReduced
             // Old backups predate this key → nil (no app duration).
             session.startedAt = sessionDTO.startedAt
 

@@ -466,7 +466,7 @@ enum LoadProjectionService {
         let descriptor = FetchDescriptor<Session>(sortBy: [SortDescriptor(\Session.date, order: .reverse)])
         guard let fetched = try? context.fetch(descriptor) else { return 0 }
         let sessions = fetched.filter {
-            $0.status == .completed && $0.date < currentSession.date && $0.persistentModelID != currentSession.persistentModelID
+            $0.status == .completed && $0.countsAsPerformance && $0.date < currentSession.date && $0.persistentModelID != currentSession.persistentModelID
         }
         func load(in s: Session) -> Double? {
             guard let match = s.items.first(where: { ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) == canonical }) else { return nil }
@@ -549,6 +549,7 @@ enum LastSameLetterPerformance {
     /// and the recap comparison (`lastSession`) both use it.
     static func isEarlierCompletedSameSlot(_ candidate: Session, of session: Session, mesoID: PersistentIdentifier?, day: String) -> Bool {
         candidate.status == .completed
+            && candidate.countsAsPerformance
             && candidate.persistentModelID != session.persistentModelID
             && candidate.date < session.date
             && candidate.meso?.persistentModelID == mesoID
@@ -732,7 +733,7 @@ enum HistorySeedLoad {
         let canonicalId = ExerciseCatalog.canonicalExerciseId(for: exerciseId)
 
         var candidates: [(e1rm: Double, date: Date)] = []
-        for session in sessions where session.status == .completed {
+        for session in sessions where session.status == .completed && session.countsAsPerformance {
             guard let match = session.items.first(where: {
                 ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) == canonicalId
             }) else { continue }
@@ -802,7 +803,7 @@ enum HistorySeedLoad {
     static func peakE1RM(for exerciseId: String, in sessions: [Session], role: Role? = nil, creditRIR: Bool = false) -> Double? {
         let canonicalId = ExerciseCatalog.canonicalExerciseId(for: exerciseId)
         var peak = 0.0
-        for session in sessions where session.status == .completed {
+        for session in sessions where session.status == .completed && session.countsAsPerformance {
             if session.insertedDeload == true || session.meso?.isMaintenance == true { continue }
             guard let match = session.items.first(where: {
                 ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) == canonicalId
@@ -939,6 +940,7 @@ struct SessionRecapComparison: Equatable {
         unit: LoadUnit = .lb,
         calendar: Calendar = .current
     ) -> SessionRecapComparison? {
+        guard session.countsAsPerformance else { return nil }   // a reduced session is compared with nothing
         guard let (last, wave) = LastSameLetterPerformance.lastSession(for: session, allSessions: allSessions) else { return nil }
 
         var lines: [Line] = []

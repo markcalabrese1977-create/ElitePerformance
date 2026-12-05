@@ -117,7 +117,7 @@ enum HistoryRowText {
     }
 
     static func make(history: SessionHistory, session: Session?) -> (title: String, subtitle: String) {
-        let suffix = session.flatMap { ReadinessText.historySuffix(reasons: $0.readinessReasons, shortOnTime: $0.shortOnTime ?? false) }
+        let suffix = session.flatMap { ReadinessText.historySuffix(reasons: $0.readinessReasons, shortOnTime: $0.shortOnTime ?? false, reduced: $0.isReduced == true) }
         return (title(snapshot: history.dayLabelSnapshot, sessionLabel: session?.dayLabel),
                 subtitle(week: session?.weekIndex ?? history.weekIndex, day: session?.programIndex == nil ? nil : session?.positionInWeek, readinessSuffix: suffix))
     }

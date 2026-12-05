@@ -46,7 +46,7 @@ enum DeloadRule {
     /// `exerciseId`: the load the lifter last trained with. Nil when there is none.
     static func latestWorkingLoad(for exerciseId: String, in sessions: [Session]) -> Double? {
         let canonical = ExerciseCatalog.canonicalExerciseId(for: exerciseId)
-        for s in sessions.filter({ $0.status == .completed && $0.insertedDeload != true }).sorted(by: { $0.date > $1.date }) {
+        for s in sessions.filter({ $0.status == .completed && $0.countsAsPerformance && $0.insertedDeload != true }).sorted(by: { $0.date > $1.date }) {
             guard let item = s.items.first(where: { ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) == canonical }) else { continue }
             if item.waveRaw?.trimmingCharacters(in: .whitespaces).lowercased() == "deload" { continue }
             let rows = WorkingSetFilter.droppingWarmups(WorkingSetFilter.qualifyingRows(of: item, role: .backOff))
