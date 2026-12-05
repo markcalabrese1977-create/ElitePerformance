@@ -4733,7 +4733,7 @@ final class PlaceholderRefreshAngelaFixtureTests: XCTestCase {
         }
         let deloadWrites = differing.filter { $0.value.wave == "DELOAD" }
         XCTAssertEqual(deloadWrites.count, 10, "week 10's deload items with a working load to size from (item 7)")
-        XCTAssertEqual(differing.count - deloadWrites.count, 13, "the rest are the hold / cross-day load writes (13 since 1.4 (28): the lifter-level rule reads Angela's all-0 ratings as unset, which raises one cross-letter estimate, Nov 27 Bulgarian Split Squat 15 -> 17.5)")
+        XCTAssertEqual(differing.count - deloadWrites.count, 12, "the rest are the hold / cross-day load writes (12: it was 13 until the fill-in step stopped changing a seeded load of a target with no earlier session of its letter in the block, which held back Nov 27 Bulgarian Split Squat 15 -> 17.5)")
         XCTAssertTrue(PlaceholderRefresh.plan(in: ctx).isEmpty, "a second pass changes nothing")
     }
 
