@@ -192,7 +192,7 @@ enum PopulatedStoreBuilder {
         s.plannedDateExact = true
         s.skippedAt = date.addingTimeInterval(86_400)   // non-default: the overdue Skip action
         s.readinessReasonsRaw = [ReadinessReason.stressed.rawValue, ReadinessReason.poorSleep.rawValue]   // non-default: the readiness prompt
-        s.shortOnTime = true
+        s.shortOnTime = true; s.isReduced = true
         s.startedAt = date.addingTimeInterval(-2_700)   // non-default: the recap duration's start
         s.meso = meso
         meso.sessions.append(s)
