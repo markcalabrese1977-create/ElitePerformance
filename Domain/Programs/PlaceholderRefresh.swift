@@ -75,13 +75,13 @@ enum PlaceholderRefresh {
     /// fixture's own date (`exportedAt`), so the result does not move as the fixture ages.
     nonisolated(unsafe) static var clock: () -> Date = { Date() }
 
-    /// In a lettered block a cross-letter estimate (made from a session of another letter, or of an earlier block) fills a target that
-    /// has no load and may raise one, but never lowers a planned load that is already there: a block-setup seed or a carried load
-    /// stays. The switch exists so a test can compare with the earlier rule.
+    /// In a lettered block: for a target with no earlier session of its own letter in the block, the fill-in fills an empty load and
+    /// changes nothing else (no lower, no raise). In every other case a cross-letter estimate (from a session of another letter) may
+    /// raise a planned load but never lowers one. The switch exists so a test can compare with the earlier rule.
     nonisolated(unsafe) static var crossLetterNeverLowers = true
 
-    /// Why the fill-in ran for a target with no earlier session of its letter in the block. An estimate made for this reason comes from
-    /// a session of another letter, or of an earlier block that happened to use the same letter, so it is never a basis for lowering a load that is already there.
+    /// Why the fill-in ran for a target with no earlier session of its letter in the block (the estimate then comes from another letter,
+    /// or from an earlier block that used the same letter).
     static let noEarlierSameLetterWhy = "no earlier session of this letter"
 
     static let estimateFactor = 0.95
@@ -262,9 +262,14 @@ enum PlaceholderRefresh {
                 let value = UserProfile.clampedLoad(decision.load, exerciseId: item.exerciseId, profile: ctx.profile, customExercises: ctx.customExercises)
                 let current = currentLoad(item)
                 if holdsLoad(item, value) { continue }                      // idempotent
-                if crossLetterNeverLowers, !letter.isEmpty, current > 0, value < current - 0.001,
-                   case .estimated(_, let sourceLetter, _, let why) = decision.reason,
-                   sourceLetter != letter || why == noEarlierSameLetterWhy { continue }
+                if crossLetterNeverLowers, !letter.isEmpty, current > 0, abs(value - current) > 0.001,
+                   case .estimated(_, let sourceLetter, _, let why) = decision.reason {
+                    // A target with no earlier session of its own letter in the block (a block just started): the fill-in may fill an
+                    // empty load and changes nothing else, so a seeded or carried load neither falls nor rises.
+                    if why == noEarlierSameLetterWhy { continue }
+                    // Every other case (after a missed session): a cross-letter estimate may raise a load but never lowers one.
+                    if sourceLetter != letter, value < current { continue }
+                }
                 if value < current - 0.001,
                    performedAgainst(load: current, minReps: item.repMin ?? item.targetReps, canonical: canonical, since: meso.createdAt, in: completed) { continue }
                 changes.append(Change(session: target, item: item, oldLoad: current, newLoad: value, reason: decision.reason, note: decision.note))

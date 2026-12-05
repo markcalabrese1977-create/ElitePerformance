@@ -3785,11 +3785,21 @@ final class PlaceholderRefreshTests: XCTestCase {
         XCTAssertEqual(target.suggestedLoad, 200)
         // A repMin of exactly 12 still estimates.
         let (ctx2, meso2) = try context()
-        let t12 = item("romanian_deadlift", wave: "c", repMin: 12, repMax: 15, suggested: 100)
+        // The target has no earlier session of its own letter, so the estimate fills an EMPTY load and changes nothing else.
+        let t12 = item("romanian_deadlift", wave: "c", repMin: 12, repMax: 15, suggested: 0)
         let done2 = item("romanian_deadlift", wave: "a", repMin: 6, repMax: 8, suggested: 300, actual: [300, 300, 300], reps: [8, 8, 8], rirs: [2, 2, 2])
         session(ctx2, meso2, day(11, 10), .completed, week: 7, label: "Legs B", [done2])
         session(ctx2, meso2, day(12, 1), .planned, week: 10, label: "Legs B", [t12])
         XCTAssertEqual(PlaceholderRefresh.run(in: ctx2, now: now).count, 1)
+        XCTAssertGreaterThan(t12.suggestedLoad, 0)
+        // A seeded load of 100 on the same target neither rises nor falls.
+        let (ctx3, meso3) = try context()
+        let seeded = item("romanian_deadlift", wave: "c", repMin: 12, repMax: 15, suggested: 100)
+        let done3 = item("romanian_deadlift", wave: "a", repMin: 6, repMax: 8, suggested: 300, actual: [300, 300, 300], reps: [8, 8, 8], rirs: [2, 2, 2])
+        session(ctx3, meso3, day(11, 10), .completed, week: 7, label: "Legs B", [done3])
+        session(ctx3, meso3, day(12, 1), .planned, week: 10, label: "Legs B", [seeded])
+        XCTAssertFalse(PlaceholderRefresh.run(in: ctx3, now: now).contains { !$0.noteOnly })
+        XCTAssertEqual(seeded.suggestedLoad, 100)
     }
 
     /// Calf raise, Legs B Dec 1 (a, 10-12 reps, 330): every calf set the lifter logged was 13-15 reps, so (ii) has no source and

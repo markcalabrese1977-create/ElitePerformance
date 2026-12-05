@@ -4971,10 +4971,23 @@ final class PreparedWaveProgramTests: XCTestCase {
             if abs(a - b) < 0.001 { same += 1 } else if b <= 0 { filled.append(tag) } else if a > b { raised.append(tag) } else { lowered.append(tag) }
         } }
         P("AFTER REFRESH APPLIED: unchanged \(same), filled-from-0 \(filled.count), raised \(raised.count), LOWERED \(lowered.count)")
+        // Complete the first deload session (as planned) and run the refresh again: every load of the block stays as seeded.
+        if let first = ordered.first {
+            for it in first.items { it.actualReps = it.plannedRepsBySet; it.actualLoads = it.plannedLoadsBySet; it.actualRIRs = it.plannedRIRsBySet }
+            first.status = .completed; first.completedAt = start
+            PlaceholderRefresh.run(in: ctx, now: start)
+            var moved: [String] = []
+            for s in ordered where s !== first { for i in s.items {
+                let b = loadsBefore[i.persistentModelID] ?? 0
+                if abs(i.suggestedLoad - b) > 0.001 { moved.append("W\(s.weekIndex) \(s.dayLabel ?? "-") \(ExerciseCatalog.displayName(for: i.exerciseId)) \(b)->\(i.suggestedLoad)") }
+            } }
+            P("AFTER FIRST DELOAD SESSION COMPLETED: loads checked \(ordered.filter { $0 !== first }.flatMap(\.items).count), changed \(moved.count) \(moved)")
+            XCTAssertTrue(moved.isEmpty, "loads moved after the first deload session: \(moved)")
+        }
         let bwItems = ordered.flatMap(\.items).filter { ExerciseCatalog.isBodyweight(exerciseId: $0.exerciseId) }
         P("BODYWEIGHT items \(bwItems.count): planned loads \(Set(bwItems.map(\.suggestedLoad))), shown as \(Set(bwItems.map { LoadDisplay.string(load: $0.suggestedLoad, exerciseId: $0.exerciseId) }))")
         XCTAssertFalse(bwItems.isEmpty)
-        XCTAssertTrue(lowered.isEmpty, "the fill-in lowers no seeded load: \(lowered)")
+        XCTAssertTrue(lowered.isEmpty && raised.isEmpty && filled.isEmpty, "the fill-in changes no seeded load: lowered \(lowered) raised \(raised) filled \(filled)")
         XCTAssertTrue(bwItems.allSatisfy { $0.suggestedLoad == 0 && $0.plannedLoadsBySet.allSatisfy { $0 == 0 } }, "a bodyweight lift has no planned load")
         for t in filled { P("   FILLED \(t)") }
         for t in raised { P("   RAISED \(t)") }
