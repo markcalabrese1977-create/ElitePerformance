@@ -139,7 +139,8 @@ enum DUPProgramSeeder {
                     priority: exercise.priority,
                     notes: exercise.notes,
                     prescriptions: patchedPrescriptions,
-                    setsByWeek: patchedSetsByWeek
+                    setsByWeek: patchedSetsByWeek,
+                    rirByWeek: exercise.rirByWeek
                 )
             }
 

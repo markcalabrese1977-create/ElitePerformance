@@ -178,6 +178,11 @@ struct ProgramExerciseTemplate: Identifiable, Codable {
     /// Empty means use WavePrescription.defaultSetCount for all weeks.
     var setsByWeek: [Int]
 
+    /// Per-week target RIR for this exercise. Index 0 = week 1 of the block. Empty means every week uses the wave
+    /// prescription's own RIR. An entry replaces the prescription's RIR range for that week (never on a deload week, which
+    /// keeps its own); a week past the end of the array uses the prescription's.
+    var rirByWeek: [WeekRIR]
+
     init(
         id: String,
         order: Int,
@@ -185,7 +190,8 @@ struct ProgramExerciseTemplate: Identifiable, Codable {
         priority: ExercisePriority,
         notes: String? = nil,
         prescriptions: [WavePrescription],
-        setsByWeek: [Int] = []
+        setsByWeek: [Int] = [],
+        rirByWeek: [WeekRIR] = []
     ) {
         self.id = id
         self.order = order
@@ -194,10 +200,11 @@ struct ProgramExerciseTemplate: Identifiable, Codable {
         self.notes = notes
         self.prescriptions = prescriptions
         self.setsByWeek = setsByWeek
+        self.rirByWeek = rirByWeek
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, order, exerciseId, priority, notes, prescriptions, setsByWeek
+        case id, order, exerciseId, priority, notes, prescriptions, setsByWeek, rirByWeek
     }
 
     init(from decoder: Decoder) throws {
@@ -209,6 +216,13 @@ struct ProgramExerciseTemplate: Identifiable, Codable {
         notes = try container.decodeIfPresent(String.self, forKey: .notes)
         prescriptions = try container.decode([WavePrescription].self, forKey: .prescriptions)
         setsByWeek = (try? container.decode([Int].self, forKey: .setsByWeek)) ?? []
+        rirByWeek = (try? container.decode([WeekRIR].self, forKey: .rirByWeek)) ?? []
+    }
+
+    /// The RIR range this exercise asks for in `weekNumber` (1-indexed) on a working wave, or nil to use the prescription's.
+    func rir(forWeek weekNumber: Int) -> WeekRIR? {
+        let idx = weekNumber - 1
+        return idx >= 0 && idx < rirByWeek.count ? rirByWeek[idx] : nil
     }
 
     func prescription(for wave: WaveType) -> WavePrescription? {
@@ -223,6 +237,14 @@ struct ProgramExerciseTemplate: Identifiable, Codable {
         }
         return prescription(for: wave)?.defaultSetCount ?? 3
     }
+}
+
+/// A target RIR range for one week of a block (`ProgramExerciseTemplate.rirByWeek`). One number is min == max.
+struct WeekRIR: Codable, Equatable {
+    let min: Int
+    let max: Int
+    init(_ value: Int) { min = value; max = value }
+    init(min: Int, max: Int) { self.min = min; self.max = Swift.max(min, max) }
 }
 
 struct WavePrescription: Codable {
@@ -319,6 +341,11 @@ struct ProgramTemplateResolver {
                 )
             }
 
+            // A per-week RIR (`rirByWeek`) replaces the wave's RIR on a working week; a deload week keeps its own.
+            let weekRIR = weekRule.wave == .deload ? nil : exercise.rir(forWeek: weekNumber)
+            let rirMin = weekRIR?.min ?? prescription.targetRIRMin
+            let rirMax = weekRIR?.max ?? prescription.targetRIRMax
+
             return ResolvedExercisePlan(
                 order: exercise.order,
                 exerciseId: exercise.exerciseId,
@@ -329,13 +356,13 @@ struct ProgramTemplateResolver {
                 setMax: prescription.setMax,
                 repMin: prescription.repMin,
                 repMax: prescription.repMax,
-                targetRIRMin: prescription.targetRIRMin,
-                targetRIRMax: prescription.targetRIRMax,
+                targetRIRMin: rirMin,
+                targetRIRMax: rirMax,
                 intensifier: prescription.intensifier,
                 intensifierNotes: prescription.intensifierNotes,
                 defaultSets: exercise.sets(forWeek: weekNumber, wave: weekRule.wave),
                 defaultTargetReps: prescription.defaultTargetReps,
-                defaultTargetRIR: prescription.defaultTargetRIR
+                defaultTargetRIR: rirMin == rirMax ? rirMin : rirMax
             )
         }
     }

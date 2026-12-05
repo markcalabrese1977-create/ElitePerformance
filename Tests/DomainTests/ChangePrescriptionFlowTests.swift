@@ -960,9 +960,9 @@ final class WaveLabelsTests: XCTestCase {
         XCTAssertEqual(WaveLabels.labels(samples: anchors(8, 10, 6), mesoName: "X"), ["a": "Moderate", "b": "Light", "c": "Heavy"])
     }
 
-    func test_twoLetters_areHeavyAndLight() {
+    func test_twoLetters_areHeavyAndModerate() {
         let two = [S(letter: "a", repMax: 5, isAnchor: true), S(letter: "c", repMax: 12, isAnchor: true)]
-        XCTAssertEqual(WaveLabels.labels(samples: two, mesoName: "X"), ["a": "Heavy", "c": "Light"])
+        XCTAssertEqual(WaveLabels.labels(samples: two, mesoName: "X"), ["a": "Heavy", "c": "Moderate"])
     }
 
     func test_theMeanOfAnchorsDecides_notAccessories() {
@@ -973,12 +973,12 @@ final class WaveLabelsTests: XCTestCase {
         // Means, not single values: a=(6+10)/2=8, b=(6+6)/2=6 -> b is the heavier.
         let mixed = [S(letter: "a", repMax: 6, isAnchor: true), S(letter: "a", repMax: 10, isAnchor: true),
                      S(letter: "b", repMax: 6, isAnchor: true), S(letter: "b", repMax: 6, isAnchor: true)]
-        XCTAssertEqual(WaveLabels.labels(samples: mixed, mesoName: "X"), ["b": "Heavy", "a": "Light"])
+        XCTAssertEqual(WaveLabels.labels(samples: mixed, mesoName: "X"), ["b": "Heavy", "a": "Moderate"])
     }
 
     func test_withNoAnchorsEveryPrescriptionCounts() {
         let s = [S(letter: "a", repMax: 6, isAnchor: false), S(letter: "b", repMax: 12, isAnchor: false)]
-        XCTAssertEqual(WaveLabels.labels(samples: s, mesoName: "X"), ["a": "Heavy", "b": "Light"])
+        XCTAssertEqual(WaveLabels.labels(samples: s, mesoName: "X"), ["a": "Heavy", "b": "Moderate"])
     }
 
     // MARK: Fallback

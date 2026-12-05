@@ -152,7 +152,8 @@ enum GoalModifier {
     private static func rebuilt(_ ex: ProgramExerciseTemplate, prescriptions: [WavePrescription]? = nil,
                                 setsByWeek: [Int]? = nil) -> ProgramExerciseTemplate {
         ProgramExerciseTemplate(id: ex.id, order: ex.order, exerciseId: ex.exerciseId, priority: ex.priority, notes: ex.notes,
-                                prescriptions: prescriptions ?? ex.prescriptions, setsByWeek: setsByWeek ?? ex.setsByWeek)
+                                prescriptions: prescriptions ?? ex.prescriptions, setsByWeek: setsByWeek ?? ex.setsByWeek,
+                                rirByWeek: ex.rirByWeek)
     }
 
     private static func replacing(_ p: WavePrescription, repMin: Int? = nil, repMax: Int? = nil,

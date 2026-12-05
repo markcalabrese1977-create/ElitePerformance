@@ -552,7 +552,7 @@ enum ProgramFitter {
                                 prescriptions: [WavePrescription]? = nil) -> ProgramExerciseTemplate {
         ProgramExerciseTemplate(id: ex.id, order: order ?? ex.order, exerciseId: exerciseId ?? ex.exerciseId,
                                 priority: priority ?? ex.priority, notes: ex.notes, prescriptions: prescriptions ?? ex.prescriptions,
-                                setsByWeek: setsByWeek ?? ex.setsByWeek)
+                                setsByWeek: setsByWeek ?? ex.setsByWeek, rirByWeek: ex.rirByWeek)
     }
 
     /// Rep range for a bodyweight exercise that replaced a loaded one. The catalog carries no per-exercise bodyweight

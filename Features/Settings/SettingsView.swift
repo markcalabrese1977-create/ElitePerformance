@@ -154,6 +154,7 @@ struct SettingsView: View {
 
     // MARK: - About
     @State private var didCopyBuildInfo = false
+    @State private var showPreparedProgram = false
     @State private var showMuscleRanges = false
     
 
@@ -354,6 +355,9 @@ struct SettingsView: View {
                     }
                 }
                 .buttonStyle(.plain)
+                // Press and hold two seconds: the prepared-program loader (not shown anywhere else).
+                .simultaneousGesture(LongPressGesture(minimumDuration: 2).onEnded { _ in showPreparedProgram = true })
+                .sheet(isPresented: $showPreparedProgram) { PreparedProgramSheet() }
                 .accessibilityLabel("Build information")
                 .accessibilityValue(BuildInfo.description)
                 .accessibilityHint("Double tap to copy")

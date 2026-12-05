@@ -5,7 +5,8 @@ import Foundation
 ///
 /// A block's non-deload letters are named by what they ask of the lifter, not by a template's wording: the letters are
 /// ordered by the mean `repMax` of the anchor items (the primary lifts), and the lowest becomes "Heavy", the highest
-/// "Light", and with three letters the one between "Moderate". Two letters are Heavy / Light.
+/// "Light", and with three letters the one between "Moderate". Two letters are Heavy / Moderate (a two-week wave: the
+/// second week is the lighter-load week of a pair, not a separate "light" day).
 ///
 /// If the letters don't differ by rep zone (the means span 1 rep or less), or there is only one letter, or more than
 /// three, the existing `WaveType.label(forRaw:mesoName:)` name is used for every letter. Deload and maintenance weeks
@@ -49,7 +50,7 @@ enum WaveLabels {
               let lo = means.map(\.mean).min(), let hi = means.map(\.mean).max(),
               hi - lo > sameZoneSpan else { return fallback() }
 
-        let names = means.count == 2 ? ["Heavy", "Light"] : ["Heavy", "Moderate", "Light"]
+        let names = means.count == 2 ? ["Heavy", "Moderate"] : ["Heavy", "Moderate", "Light"]
         let ordered = means.sorted { $0.mean != $1.mean ? $0.mean < $1.mean : $0.letter < $1.letter }
         var out: [String: String] = [:]
         for (i, entry) in ordered.enumerated() { out[entry.letter] = names[i] }

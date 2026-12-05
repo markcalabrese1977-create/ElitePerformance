@@ -41,23 +41,6 @@ enum WaveAwareComparisonEngine {
         return ranked.first
     }
 
-    static func displayWave(_ raw: String?) -> String? {
-        guard let raw else { return nil }
-
-        switch raw.lowercased() {
-        case "a":
-            return "Strength"
-        case "b":
-            return "Hypertrophy"
-        case "c":
-            return "Intensification"
-        case "deload":
-            return "Deload"
-        default:
-            return raw.capitalized
-        }
-    }
-
     private static func score(candidate: ExerciseExposure, current: ExerciseExposure) -> Int {
         var score = 0
 

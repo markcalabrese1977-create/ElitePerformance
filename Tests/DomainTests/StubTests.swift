@@ -4659,3 +4659,192 @@ final class ReducedSessionTests: XCTestCase {
         }
     }
 }
+
+// MARK: - Prepared two-letter wave program (hidden loader)
+
+@MainActor
+final class PreparedWaveProgramTests: XCTestCase {
+    private var keep: [ModelContainer] = []
+
+    private func makeContext() throws -> ModelContext {
+        let c = try ModelContainer(for: AppSchema.makeSchema(), configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none))
+        keep.append(c)
+        return ModelContext(c)
+    }
+
+    /// A Friday at least `weeks` weeks from `from`.
+    private func friday(after from: Date, weeks: Int = 0) -> Date {
+        let cal = Calendar.current
+        var d = cal.startOfDay(for: cal.date(byAdding: .day, value: 7 * weeks, to: from) ?? from)
+        while cal.component(.weekday, from: d) != 6 { d = cal.date(byAdding: .day, value: 1, to: d) ?? d }
+        return d
+    }
+
+    private func seeded(deloadFirst: Bool = true) throws -> (ModelContext, MesoBlock, [Session]) {
+        let ctx = try makeContext()
+        try PreparedProgramSeeder.apply(startDate: friday(after: Date(), weeks: 1), deloadFirst: deloadFirst, context: ctx)
+        let all = try ctx.fetch(FetchDescriptor<Session>(sortBy: [SortDescriptor(\Session.date, order: .forward)]))
+        return (ctx, all.first!.meso!, all)
+    }
+
+    func test_shape_13WeeksSixDays_deloadFirst_thenTwelveABWeeks() throws {
+        let (_, meso, all) = try seeded()
+        XCTAssertEqual(meso.totalWeeks, 13)
+        XCTAssertEqual(all.count, 13 * 6)
+        func letter(_ week: Int) -> String { all.first { $0.weekIndex == week }!.items.first!.waveRaw ?? "-" }
+        XCTAssertEqual((1...13).map(letter), ["deload", "a", "b", "a", "b", "a", "b", "a", "b", "a", "b", "a", "b"])
+        XCTAssertEqual(all.prefix(6).map { $0.dayLabel ?? "" }, ["Push A", "Legs A", "Pull A", "Push B", "Legs B", "Pull B"])
+        XCTAssertEqual(all.prefix(6).map { Calendar.current.component(.weekday, from: $0.date) }, [6, 7, 1, 2, 3, 4])
+        XCTAssertTrue(all.filter { $0.weekIndex == 1 }.allSatisfy { $0.mesoPhase == .deload })
+        XCTAssertTrue(all.filter { $0.weekIndex > 1 }.allSatisfy { $0.mesoPhase != .deload })
+        XCTAssertEqual(WaveLabels.labels(meso: meso), ["a": "Heavy", "b": "Moderate"])
+    }
+
+    func test_withoutDeloadWeek_is12Weeks_startingOnAnAWeek() throws {
+        let (_, meso, all) = try seeded(deloadFirst: false)
+        XCTAssertEqual(meso.totalWeeks, 12)
+        XCTAssertEqual(all.first { $0.weekIndex == 1 }!.items.first!.waveRaw, "a")
+        XCTAssertEqual(all.first { $0.weekIndex == 12 }!.items.first!.waveRaw, "b")
+    }
+
+    func test_prescriptions_perLetter_andRIRByWeek() throws {
+        let (_, _, all) = try seeded()
+        func item(_ week: Int, _ day: String, _ slot: Int) -> SessionItem {
+            all.first { $0.weekIndex == week && $0.dayLabel == day }!.items.sorted { $0.order < $1.order }[slot]
+        }
+        // Push A, Smith flat press: 4 x 5-8 heavy, 4 x 8-12 moderate, RIR 2 in working weeks 1-4 (blocks 2-5), then 1.
+        let heavy = item(2, "Push A", 0), moderate = item(3, "Push A", 0)
+        XCTAssertEqual([heavy.targetSets, heavy.repMin, heavy.repMax, heavy.targetRIR], [4, 5, 8, 2])
+        XCTAssertEqual([moderate.targetSets, moderate.repMin, moderate.repMax, moderate.targetRIR], [4, 8, 12, 2])
+        XCTAssertEqual(item(5, "Push A", 0).targetRIR, 2)        // working week 4
+        XCTAssertEqual(item(6, "Push A", 0).targetRIR, 1)        // working week 5
+        XCTAssertEqual(item(13, "Push A", 0).targetRIR, 1)
+        XCTAssertEqual(item(6, "Push A", 0).plannedRIRsBySet, [1, 1, 1, 1])
+        // T-bar (Pull A) never below 1 RIR.
+        let allTBar = all.compactMap { $0.dayLabel == "Pull A" ? $0.items.first(where: { $0.exerciseId == "t_bar_row" }) : nil }
+        XCTAssertTrue(allTBar.allSatisfy { ($0.targetRIRMin ?? 9) >= 1 && $0.targetRIR >= 1 })
+        // RDL (Legs B) stays 1-2 from working week 5; 2 before.
+        let rdlEarly = item(2, "Legs B", 0), rdlLate = item(6, "Legs B", 0)
+        XCTAssertEqual(rdlEarly.exerciseId, "romanian_deadlift")
+        XCTAssertEqual([rdlEarly.targetRIRMin, rdlEarly.targetRIRMax], [2, 2])
+        XCTAssertEqual([rdlLate.targetRIRMin, rdlLate.targetRIRMax], [1, 2])
+        // Pull-ups and the Y-raise are the same range in both letters.
+        XCTAssertEqual([item(2, "Pull A", 1).repMin, item(2, "Pull A", 1).repMax], [8, 10])
+        XCTAssertEqual([item(3, "Pull A", 1).repMin, item(3, "Pull A", 1).repMax], [8, 10])
+        // The deload week: half the sets (rounded up), RIR 4, no letter.
+        let deload = item(1, "Push A", 0)
+        XCTAssertEqual(deload.waveRaw, "deload")
+        XCTAssertEqual([deload.targetSets, deload.targetRIR], [2, 4])
+    }
+
+    func test_everyLiftIsFoundOrAddedOnce_andASecondLoadAddsNothing() throws {
+        let ctx = try makeContext()
+        let first = PreparedProgramSeeder.plan(startDate: friday(after: Date(), weeks: 1), deloadFirst: true, context: ctx)
+        XCTAssertEqual(first.rows.count, 30)
+        let added = first.missing.map(\.resolution.name)
+        XCTAssertFalse(added.isEmpty)
+        try PreparedProgramSeeder.apply(startDate: first.startDay, deloadFirst: true, context: ctx)
+        let second = PreparedProgramSeeder.plan(startDate: first.startDay, deloadFirst: true, context: ctx)
+        XCTAssertTrue(second.missing.isEmpty, "a lift added the first time must be found the second time: \(second.missing)")
+        let customs = ExerciseCatalog.customExercises(in: ctx).map(\.name)
+        XCTAssertEqual(Set(customs).count, customs.count, "no duplicate custom exercises")
+    }
+
+    func test_existingCustomExerciseIsUsed_underAnyOfItsNames() throws {
+        let ctx = try makeContext()
+        let hip = ExerciseCatalog.addCustomExercise(name: "Smith Machine Hip Thrust", primaryMuscle: .glutes, isCompound: true, in: ctx)
+        let fly = ExerciseCatalog.addCustomExercise(name: "Low to High Cable Fly", primaryMuscle: .chest, isCompound: false, in: ctx)
+        let plan = PreparedProgramSeeder.plan(startDate: friday(after: Date(), weeks: 1), deloadFirst: true, context: ctx)
+        XCTAssertEqual(plan.rows.first { $0.day == "Legs A" && $0.slot == 1 }?.resolution, .existing(id: hip.id, name: hip.name))
+        XCTAssertEqual(plan.rows.first { $0.day == "Push B" && $0.slot == 3 }?.resolution, .existing(id: fly.id, name: fly.name))
+        XCTAssertEqual(PreparedWaveProgram.normalized("Low-to-High Cable Fly"), PreparedWaveProgram.normalized("Low to High Cable Fly"))
+    }
+
+    func test_refusesANonFridayStart_andAStartBeforeTheCurrentBlockEnds() throws {
+        let ctx = try makeContext()
+        let cal = Calendar.current
+        let saturday = cal.date(byAdding: .day, value: 1, to: friday(after: Date(), weeks: 1))!
+        XCTAssertFalse(PreparedProgramSeeder.plan(startDate: saturday, deloadFirst: true, context: ctx).issues.isEmpty)
+        XCTAssertThrowsError(try PreparedProgramSeeder.apply(startDate: saturday, deloadFirst: true, context: ctx))
+        XCTAssertTrue(try ctx.fetch(FetchDescriptor<Session>()).isEmpty, "a refusal writes nothing")
+
+        // An active block with an unfinished session before the start refuses.
+        let meso = MesoBlock(name: "Current", startDate: Date(), status: .active, totalWeeks: 4)
+        ctx.insert(meso)
+        let s = Session(date: cal.date(byAdding: .day, value: 2, to: Date())!, status: .planned, readinessStars: 0, weekIndex: 1, dayLabel: "X", items: [])
+        s.meso = meso; ctx.insert(s)
+        try ctx.save()
+        let plan = PreparedProgramSeeder.plan(startDate: friday(after: Date(), weeks: 3), deloadFirst: true, context: ctx)
+        XCTAssertTrue(plan.issues.contains { $0.contains("unfinished") }, "\(plan.issues)")
+        XCTAssertThrowsError(try PreparedProgramSeeder.apply(startDate: plan.startDay, deloadFirst: true, context: ctx))
+        XCTAssertEqual(meso.status, .active, "the current block is untouched")
+    }
+
+    func test_profileIsNotChanged() throws {
+        let ctx = try makeContext()
+        let p = UserProfile(primaryGoal: .fatLoss)
+        ctx.insert(p); try ctx.save()
+        try PreparedProgramSeeder.apply(startDate: friday(after: Date(), weeks: 1), deloadFirst: true, context: ctx)
+        XCTAssertEqual(try ctx.fetch(FetchDescriptor<UserProfile>()).first?.primaryGoal, .fatLoss)
+    }
+
+    func test_rirByWeek_codableRoundTrip_andOldTemplatesDecodeWithout() throws {
+        let t = PreparedWaveProgram.template(exerciseIds: PreparedWaveProgram.days.map { $0.lifts.map { _ in "bench_press" } }, deloadFirst: true)
+        let data = try JSONEncoder().encode(t)
+        let back = try JSONDecoder().decode(ProgramTemplate.self, from: data)
+        XCTAssertEqual(back.dayTemplates[0].exerciseTemplates[0].rirByWeek, t.dayTemplates[0].exerciseTemplates[0].rirByWeek)
+        // A template written before the field existed.
+        var json = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+        var days = json["dayTemplates"] as! [[String: Any]]
+        var ex = days[0]["exerciseTemplates"] as! [[String: Any]]
+        ex[0].removeValue(forKey: "rirByWeek"); days[0]["exerciseTemplates"] = ex; json["dayTemplates"] = days
+        let old = try JSONDecoder().decode(ProgramTemplate.self, from: JSONSerialization.data(withJSONObject: json))
+        XCTAssertEqual(old.dayTemplates[0].exerciseTemplates[0].rirByWeek, [])
+    }
+
+    func test_existingTemplates_areUnchangedByRIRByWeek() throws {
+        // DUP10 has no per-week RIR: its resolved prescription is the wave's own, as before.
+        let plan = try ProgramTemplateResolver.resolveDay(template: DUP10WeekTemplate.template, weekNumber: 1, dayNumber: 1)
+        let slot = DUP10WeekTemplate.template.dayTemplates[0].exerciseTemplates[0]
+        XCTAssertTrue(slot.rirByWeek.isEmpty)
+        let p = slot.prescription(for: .a)!
+        XCTAssertEqual([plan[0].targetRIRMin, plan[0].targetRIRMax, plan[0].defaultTargetRIR], [p.targetRIRMin, p.targetRIRMax, p.defaultTargetRIR])
+    }
+
+    // MARK: Seeding on a real backup (env-driven; prints for the report)
+
+    private func seedOnBackup(_ envKey: String, tag: String) throws {
+        guard let path = ProcessInfo.processInfo.environment[envKey] else { throw XCTSkip("\(envKey) not set") }
+        EffortTracking.mode = .detailed
+        let ctx = try makeContext()
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: ctx.container)
+        let all = try ctx.fetch(FetchDescriptor<Session>())
+        let lastPlanned = all.filter { $0.status != .completed }.map(\.date).max() ?? Date()
+        let start = friday(after: max(lastPlanned, Date()), weeks: 0).addingTimeInterval(0)
+        let startDay = Calendar.current.date(byAdding: .day, value: 7, to: start)!   // a Friday after the current block's last session
+        func P(_ s: String) { print("PREP|\(tag)|\(s)") }
+        let plan = PreparedProgramSeeder.plan(startDate: startDay, deloadFirst: true, context: ctx, now: startDay)
+        P("start=\(startDay.formatted(.iso8601.year().month().day())) issues=\(plan.issues) missing=\(plan.missing.map(\.resolution.name))")
+        let summary = try PreparedProgramSeeder.apply(startDate: startDay, deloadFirst: true, context: ctx, now: startDay)
+        P("loads sized=\(summary.sized) anchored=\(summary.anchored) empty=\(summary.empty)")
+        let fresh = try ctx.fetch(FetchDescriptor<MesoBlock>()).first { $0.name == PreparedWaveProgram.name }!
+        P("block weeks=\(fresh.totalWeeks ?? -1) sessions=\(fresh.sessions.count) labels=\(WaveLabels.labels(meso: fresh))")
+        for week in 1...3 {
+            for s in fresh.sessions.filter({ $0.weekIndex == week }).sorted(by: { $0.date < $1.date }) {
+                let letter = s.items.first?.waveRaw ?? "-"
+                P("W\(week) \(letter) \(s.date.formatted(.iso8601.year().month().day())) \(s.dayLabel ?? "-")")
+                for i in s.items.sorted(by: { $0.order < $1.order }) {
+                    P("   \(ExerciseCatalog.displayName(for: i.exerciseId)): \(i.targetSets) x \(i.repMin ?? 0)-\(i.repMax ?? 0) @RIR \(i.targetRIRMin ?? i.targetRIR)-\(i.targetRIRMax ?? i.targetRIR) load \(i.suggestedLoad)")
+                }
+            }
+        }
+        // later weeks: RIR switch and the RDL range
+        for (week, day) in [(6, "Push A"), (6, "Legs B"), (7, "Legs B")] {
+            let s = fresh.sessions.first { $0.weekIndex == week && $0.dayLabel == day }!
+            P("W\(week) \(s.items.first?.waveRaw ?? "-") \(day): " + s.items.sorted { $0.order < $1.order }.map { "\($0.exerciseId.prefix(14)) RIR \($0.targetRIRMin ?? $0.targetRIR)-\($0.targetRIRMax ?? $0.targetRIR)" }.joined(separator: "; "))
+        }
+    }
+
+    func test_seedOnWorkPhoneBackup_Dec5() throws { try seedOnBackup("EP_WORK_1205", tag: "dec5") }
+    func test_seedOnMarkBackup_Dec2() throws { try seedOnBackup("EP_MARK_1202", tag: "dec2") }
+}
