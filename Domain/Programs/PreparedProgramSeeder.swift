@@ -37,6 +37,22 @@ enum PreparedProgramSeeder {
         var anchored = 0
         /// Items with no load (no history, or bodyweight).
         var empty = 0
+        /// Where each distinct (lift, reps, RIR, deload) load came from.
+        var sources: [LoadSource] = []
+    }
+
+    /// One opening load and its origin: "peak95" / "peak90" / "peak85" (the previous block's peak x its verdict share), "history"
+    /// (decay-weighted history), "fixed", "bodyweight", "none"; or for a deload week the `DeloadRule` basis ("rir", "cap", ...).
+    struct LoadSource: Equatable {
+        let exerciseId: String
+        let reps: Int
+        let rir: Int
+        let isDeload: Bool
+        let load: Double
+        let source: String
+        /// Deload only: the lift's latest working load and the 0.95 cap the rule applied.
+        let workingLoad: Double?
+        let capLoad: Double?
     }
 
     enum SeedError: LocalizedError {
@@ -148,6 +164,7 @@ enum PreparedProgramSeeder {
         }.map { Dictionary($0.exerciseSummaries.map { ($0.exerciseId, $0) }, uniquingKeysWith: { a, _ in a }) } ?? [:]
 
         var cache: [String: Double] = [:]
+        var sources: [LoadSource] = []
         var summary = LoadSummary()
         for session in fresh.sessions.sorted(by: { $0.date < $1.date }) {
             for item in session.items where !item.planEdited && item.actualLoads.allSatisfy({ $0 == 0 }) {
@@ -161,8 +178,11 @@ enum PreparedProgramSeeder {
                 } else {
                     let step = UserProfile.loadStep(for: item.exerciseId, profile: profile, unit: unit)
                     if isDeload {
-                        load = DeloadRule.sizing(exerciseId: item.exerciseId, repMin: reps, in: history, profile: profile, unit: unit,
-                                                 customExercises: custom, referenceDate: now).load
+                        let z = DeloadRule.sizing(exerciseId: item.exerciseId, repMin: reps, in: history, profile: profile, unit: unit,
+                                                  customExercises: custom, referenceDate: now)
+                        load = z.load
+                        sources.append(LoadSource(exerciseId: item.exerciseId, reps: reps, rir: item.targetRIR, isDeload: true, load: load,
+                                                  source: z.basis.rawValue, workingLoad: z.workingLoad, capLoad: z.capLoad))
                     } else {
                         let v = verdicts[canonical]
                         let gate = SessionItemEditService.nextMesoGate(verdict: v?.verdict, flatForLast: v?.flatForLast ?? 0,
@@ -173,6 +193,8 @@ enum PreparedProgramSeeder {
                             isFixedLoad: UserProfile.isProgressionExempt(exerciseId: item.exerciseId, profile: profile),
                             factor: gate.factor, customExercises: custom, referenceDate: now)
                         load = UserProfile.clampedLoad(seed.load, exerciseId: item.exerciseId, profile: profile, customExercises: custom)
+                        sources.append(LoadSource(exerciseId: item.exerciseId, reps: reps, rir: item.targetRIR, isDeload: false, load: load,
+                                                  source: seed.source.label(factor: gate.factor), workingLoad: nil, capLoad: nil))
                     }
                     cache[key] = load
                 }
@@ -187,6 +209,7 @@ enum PreparedProgramSeeder {
                 }
             }
         }
+        summary.sources = sources
         try? context.save()
         return summary
     }

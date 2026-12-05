@@ -4845,6 +4845,122 @@ final class PreparedWaveProgramTests: XCTestCase {
         }
     }
 
+    // MARK: Dec 18 start on Mark's Dec 2 backup: what it replaces, what it keeps, where each load came from
+
+    private func fingerprint(_ s: Session) -> String {
+        let items = s.items.sorted { $0.order < $1.order }.map { i in
+            "\(i.exerciseId)|\(i.order)|\(i.waveRaw ?? "-")|\(i.targetSets)|\(i.repMin ?? -1)-\(i.repMax ?? -1)|\(i.targetRIR)|\(i.suggestedLoad)|\(i.plannedLoadsBySet)|\(i.plannedRepsBySet)|\(i.actualLoads)|\(i.actualReps)|\(i.actualRIRs)|\(i.planEdited)|\(i.coachNote ?? "-")"
+        }
+        return "\(s.status.rawValue)|\(s.date.timeIntervalSince1970)|\(s.weekIndex)|\(s.dayLabel ?? "-")|\(s.meso?.name ?? "-")|" + items.joined(separator: ";")
+    }
+
+    func test_dec18Seed_onMarkDec2_keepsHistoryAndPastSessions_andReportsEveryLoad() throws {
+        guard let path = ProcessInfo.processInfo.environment["EP_MARK_1202"] else { throw XCTSkip("EP_MARK_1202 not set") }
+        EffortTracking.mode = .detailed
+        let cal = Calendar.current
+        let start = cal.date(from: DateComponents(year: 2026, month: 12, day: 18))!
+        try XCTSkipIf(Date() > start, "the Dec 18 start is in the past")
+        let ctx = try makeContext()
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: ctx.container)
+        func P(_ s: String) { print("PREP18|\(s)") }
+
+        let before = try ctx.fetch(FetchDescriptor<Session>())
+        var beforeByID: [UUID: String] = [:]
+        for s in before { if let id = s.id { beforeByID[id] = fingerprint(s) } }
+        XCTAssertEqual(beforeByID.count, before.count, "every session has an id")
+        let keptBefore = before.filter { $0.status != .planned || cal.startOfDay(for: $0.date) < start || $0.meso?.isMaintenance == true }
+        let replacedBefore = before.filter { !keptBefore.contains($0) }
+        let oldActive = try ctx.fetch(FetchDescriptor<MesoBlock>()).first { $0.status == .active }
+        P("before: sessions=\(before.count) completed=\(before.filter { $0.status == .completed }.count) plannedBeforeStart=\(before.filter { $0.status == .planned && cal.startOfDay(for: $0.date) < start }.count) plannedFromStart(to be replaced)=\(replacedBefore.count) activeBlock=\(oldActive?.name ?? "-")")
+        P("replaced dates: \(replacedBefore.sorted { $0.date < $1.date }.map { "\($0.date.formatted(.iso8601.year().month().day())) \($0.dayLabel ?? "-")" })")
+
+        // Simulated "today" is the start day: the Dec 5-16 sessions of the old block are then in the past.
+        let plan = PreparedProgramSeeder.plan(startDate: start, deloadFirst: true, context: ctx, now: start)
+        P("plan issues=\(plan.issues) replaceAllowed=\(plan.replace.isAllowed) new=\(plan.missing.map(\.resolution.name))")
+        let summary = try PreparedProgramSeeder.apply(startDate: start, deloadFirst: true, context: ctx, now: start)
+
+        // 3) kept sessions are byte-for-byte what they were; replaced ones are gone
+        let after = try ctx.fetch(FetchDescriptor<Session>())
+        var afterByID: [UUID: String] = [:]
+        for s in after { if let id = s.id { afterByID[id] = fingerprint(s) } }
+        for s in keptBefore {
+            let id = try XCTUnwrap(s.id)
+            XCTAssertEqual(afterByID[id], beforeByID[id], "kept session changed: \(s.date) \(s.dayLabel ?? "-")")
+        }
+        for s in replacedBefore { XCTAssertNil(afterByID[try XCTUnwrap(s.id)], "replaced session still there: \(s.date)") }
+        let fresh = try XCTUnwrap(try ctx.fetch(FetchDescriptor<MesoBlock>()).first { $0.name == PreparedWaveProgram.name })
+        let freshIDs = Set(fresh.sessions.compactMap(\.id))
+        XCTAssertEqual(after.count, keptBefore.count + fresh.sessions.count)
+        XCTAssertEqual(Set(after.compactMap(\.id)).subtracting(freshIDs), Set(keptBefore.compactMap(\.id)), "nothing else was added or removed")
+        XCTAssertEqual(oldActive?.status, .archived)
+        P("after: kept=\(keptBefore.count) removed=\(replacedBefore.count) new=\(fresh.sessions.count) oldBlock=\(oldActive?.status.rawValue ?? "-") completedUnchanged=\(keptBefore.filter { $0.status == .completed }.count)")
+
+        // 1) the shape
+        let ordered = fresh.sessions.sorted { $0.date < $1.date }
+        P("weeks: " + (1...5).map { w in "W\(w)=\(ordered.first { $0.weekIndex == w }!.items.first!.waveRaw ?? "-") \(ordered.first { $0.weekIndex == w }!.date.formatted(.iso8601.year().month().day()))" }.joined(separator: ", "))
+        P("deload week dates: \(ordered.filter { $0.weekIndex == 1 }.map { $0.date.formatted(.iso8601.year().month().day()) })")
+
+        // Latest working load and date per lift (completed, non-deload), for the deload cap and the same-letter comparison.
+        let completed = after.filter { $0.status == .completed && $0.countsAsPerformance }.sorted { $0.date > $1.date }
+        func working(_ i: SessionItem) -> [(load: Double, reps: Int)] {
+            zip(i.actualLoads, i.actualReps).compactMap { $0 > 0 && $1 > 0 ? ($0, $1) : nil }
+        }
+        func latest(_ id: String, letter: String?) -> (date: Date, sets: [(load: Double, reps: Int)])? {
+            let canonical = ExerciseCatalog.canonicalExerciseId(for: id)
+            for s in completed {
+                for i in s.items where ExerciseCatalog.canonicalExerciseId(for: i.exerciseId) == canonical {
+                    let w = i.waveRaw?.lowercased() ?? ""
+                    if w == "deload" { continue }
+                    if let letter, w != letter { continue }
+                    let ws = working(i)
+                    if !ws.isEmpty { return (s.date, ws) }
+                }
+            }
+            return nil
+        }
+        func src(_ i: SessionItem) -> PreparedProgramSeeder.LoadSource? {
+            let reps = i.waveRaw == "deload" ? (i.repMin ?? i.targetReps) : i.targetReps
+            return summary.sources.first { $0.exerciseId == i.exerciseId && $0.reps == reps && $0.rir == i.targetRIR && $0.isDeload == (i.waveRaw == "deload") }
+        }
+        func d(_ x: Date) -> String { x.formatted(.iso8601.year().month().day()) }
+        func sets(_ w: [(load: Double, reps: Int)]) -> String { w.map { "\($0.load)x\($0.reps)" }.joined(separator: ",") }
+
+        P("loads: sized=\(summary.sized) anchored=\(summary.anchored) empty=\(summary.empty); sources: \(Dictionary(grouping: summary.sources, by: \.source).mapValues(\.count).sorted { $0.key < $1.key })")
+
+        // Deload week against 0.95 x the latest working load
+        var aboveCap: [String] = []
+        for s in ordered where s.weekIndex == 1 {
+            P("DELOAD \(d(s.date)) \(s.dayLabel ?? "-")")
+            for i in s.items.sorted(by: { $0.order < $1.order }) {
+                let z = src(i)
+                let l = latest(i.exerciseId, letter: nil)
+                let cap = l.map { ($0.sets.map(\.load).max() ?? 0) * 0.95 }
+                if let cap, i.suggestedLoad > cap + 0.0001 { aboveCap.append("\(ExerciseCatalog.displayName(for: i.exerciseId)) \(i.suggestedLoad) > \(cap)") }
+                P("   \(ExerciseCatalog.displayName(for: i.exerciseId)): \(i.targetSets) x \(i.repMin ?? 0)-\(i.repMax ?? 0) @RIR \(i.targetRIR) load \(i.suggestedLoad) | basis \(z?.source ?? "-") | latest working \(l.map { "\(d($0.date)) top \($0.sets.map(\.load).max() ?? 0)" } ?? "none") | 0.95x \(cap.map { String(format: "%.2f", $0) } ?? "-") | rule cap \(z?.capLoad.map { String($0) } ?? "-")")
+            }
+        }
+        P("DELOAD above 0.95 cap: \(aboveCap)")
+
+        // First A (block week 2) and first B (block week 3): load, where it came from, last same-letter performance
+        for (week, letter) in [(2, "a"), (3, "b")] {
+            for s in ordered where s.weekIndex == week {
+                P("WEEK\(week) \(letter.uppercased()) \(d(s.date)) \(s.dayLabel ?? "-")")
+                for i in s.items.sorted(by: { $0.order < $1.order }) {
+                    let z = src(i)
+                    let l = latest(i.exerciseId, letter: letter)
+                    P("   \(ExerciseCatalog.displayName(for: i.exerciseId)): \(i.targetSets) x \(i.repMin ?? 0)-\(i.repMax ?? 0) @RIR \(i.targetRIR) load \(i.suggestedLoad) | seed \(z?.source ?? "-") | last \(letter.uppercased()): \(l.map { "\(d($0.date)) \(sets($0.sets))" } ?? "none")")
+                }
+            }
+        }
+
+        // The placeholder refresh that runs after the first completed session (and at launch): what it would change, and from which session
+        let changes = PlaceholderRefresh.plan(in: ctx, now: start).filter { c in c.session.meso?.persistentModelID == fresh.persistentModelID }
+        P("PLACEHOLDER REFRESH would change \(changes.count) items of the new block (week 1 deload scheduled-deload notes included)")
+        for c in changes.sorted(by: { ($0.session.date, $0.item.order) < ($1.session.date, $1.item.order) }).prefix(80) {
+            P("   W\(c.session.weekIndex) \(c.session.dayLabel ?? "-") \(ExerciseCatalog.displayName(for: c.item.exerciseId)): \(c.oldLoad) -> \(c.newLoad) \(c.noteOnly ? "(note only) " : "")\(c.reason.text)")
+        }
+    }
+
     func test_seedOnWorkPhoneBackup_Dec5() throws { try seedOnBackup("EP_WORK_1205", tag: "dec5") }
     func test_seedOnMarkBackup_Dec2() throws { try seedOnBackup("EP_MARK_1202", tag: "dec2") }
 }
