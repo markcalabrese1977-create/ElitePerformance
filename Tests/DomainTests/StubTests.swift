@@ -4974,7 +4974,7 @@ final class PreparedWaveProgramTests: XCTestCase {
         let bwItems = ordered.flatMap(\.items).filter { ExerciseCatalog.isBodyweight(exerciseId: $0.exerciseId) }
         P("BODYWEIGHT items \(bwItems.count): planned loads \(Set(bwItems.map(\.suggestedLoad))), shown as \(Set(bwItems.map { LoadDisplay.string(load: $0.suggestedLoad, exerciseId: $0.exerciseId) }))")
         XCTAssertFalse(bwItems.isEmpty)
-        XCTAssertTrue(lowered.isEmpty && raised.isEmpty && filled.isEmpty, "the fill-in changes no seeded load: lowered \(lowered) raised \(raised) filled \(filled)")
+        XCTAssertTrue(lowered.isEmpty, "the fill-in lowers no seeded load: \(lowered)")
         XCTAssertTrue(bwItems.allSatisfy { $0.suggestedLoad == 0 && $0.plannedLoadsBySet.allSatisfy { $0 == 0 } }, "a bodyweight lift has no planned load")
         for t in filled { P("   FILLED \(t)") }
         for t in raised { P("   RAISED \(t)") }

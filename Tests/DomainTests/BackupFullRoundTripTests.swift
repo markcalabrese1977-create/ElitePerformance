@@ -3647,10 +3647,16 @@ final class PlaceholderRefreshTests: XCTestCase {
         session(ctx, meso, day(12, 1), .planned, week: 10, label: "Legs B", [target])
         // 301 x 12 at RIR 1 -> e1RM 301 * (1 + 13/30) = 431.5; target 12 reps + RIR 2 -> 431.5 / (1 + 14/30) = 294.1; x 0.95 = 279.4;
         // down to the 2.5 step -> 277.5. Floor: the target's repMax (12) is no more than the 12 reps done at 301, so max(277.5, 301) = 301.
+        // A cross-letter estimate never lowers a planned load that is there (this once lowered it to 301): 330 stays.
         let changes = PlaceholderRefresh.run(in: ctx, now: now)
-        XCTAssertEqual(changes.count, 1)
+        XCTAssertFalse(changes.contains { !$0.noteOnly && $0.newLoad < $0.oldLoad })
+        XCTAssertEqual(target.suggestedLoad, 330)
+        XCTAssertEqual(target.plannedLoadsBySet, [330, 330, 330])
+        // With the rule off (the earlier behaviour) it lowers to 301.
+        PlaceholderRefresh.crossLetterNeverLowers = false
+        defer { PlaceholderRefresh.crossLetterNeverLowers = true }
+        _ = PlaceholderRefresh.run(in: ctx, now: now)
         XCTAssertEqual(target.suggestedLoad, 301)
-        XCTAssertEqual(target.plannedLoadsBySet, [301, 301, 301])
     }
 
     func test_aLoadAtOrAboveTheTargetStillLowersWhenTheRepsWereBelowTheTargetsRepMin() throws {
@@ -3667,7 +3673,10 @@ final class PlaceholderRefreshTests: XCTestCase {
             return target.suggestedLoad
         }
         XCTAssertEqual(try run(reps: [12, 12, 12]), 175, "doable in range: it stays")
-        XCTAssertLessThan(try run(reps: [6, 6, 6]), 175, "175 was not done in the 8-10 range: it lowers")
+        XCTAssertEqual(try run(reps: [6, 6, 6]), 175, "a cross-letter estimate never lowers a planned load: it stays")
+        PlaceholderRefresh.crossLetterNeverLowers = false
+        defer { PlaceholderRefresh.crossLetterNeverLowers = true }
+        XCTAssertLessThan(try run(reps: [6, 6, 6]), 175, "with the earlier rule: 175 was not done in the 8-10 range, so it lowers")
     }
 
     // MARK: No recent history

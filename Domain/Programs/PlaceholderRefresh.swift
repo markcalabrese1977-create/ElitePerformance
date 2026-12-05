@@ -75,13 +75,13 @@ enum PlaceholderRefresh {
     /// fixture's own date (`exportedAt`), so the result does not move as the fixture ages.
     nonisolated(unsafe) static var clock: () -> Date = { Date() }
 
-    /// In a lettered block a cross-letter estimate (one made from a session of another letter, or of an earlier block) fills a target
-    /// that has no load and never changes one that has: it neither lowers nor raises a block-setup seed or a carried load. The switch
-    /// exists so a test can compare with the earlier rule.
-    nonisolated(unsafe) static var crossLetterOnlyFillsEmpty = true
+    /// In a lettered block a cross-letter estimate (made from a session of another letter, or of an earlier block) fills a target that
+    /// has no load and may raise one, but never lowers a planned load that is already there: a block-setup seed or a carried load
+    /// stays. The switch exists so a test can compare with the earlier rule.
+    nonisolated(unsafe) static var crossLetterNeverLowers = true
 
     /// Why the fill-in ran for a target with no earlier session of its letter in the block. An estimate made for this reason comes from
-    /// a session of another letter, or of an earlier block that happened to use the same letter, so it is never a basis for changing a load that is already there.
+    /// a session of another letter, or of an earlier block that happened to use the same letter, so it is never a basis for lowering a load that is already there.
     static let noEarlierSameLetterWhy = "no earlier session of this letter"
 
     static let estimateFactor = 0.95
@@ -262,7 +262,7 @@ enum PlaceholderRefresh {
                 let value = UserProfile.clampedLoad(decision.load, exerciseId: item.exerciseId, profile: ctx.profile, customExercises: ctx.customExercises)
                 let current = currentLoad(item)
                 if holdsLoad(item, value) { continue }                      // idempotent
-                if crossLetterOnlyFillsEmpty, !letter.isEmpty, current > 0, abs(value - current) > 0.001,
+                if crossLetterNeverLowers, !letter.isEmpty, current > 0, value < current - 0.001,
                    case .estimated(_, let sourceLetter, _, let why) = decision.reason,
                    sourceLetter != letter || why == noEarlierSameLetterWhy { continue }
                 if value < current - 0.001,
