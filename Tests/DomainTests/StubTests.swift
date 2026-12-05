@@ -4959,6 +4959,26 @@ final class PreparedWaveProgramTests: XCTestCase {
         for c in changes.sorted(by: { ($0.session.date, $0.item.order) < ($1.session.date, $1.item.order) }).prefix(80) {
             P("   W\(c.session.weekIndex) \(c.session.dayLabel ?? "-") \(ExerciseCatalog.displayName(for: c.item.exerciseId)): \(c.oldLoad) -> \(c.newLoad) \(c.noteOnly ? "(note only) " : "")\(c.reason.text)")
         }
+
+        // Apply the refresh and compare every opening load of the new block before and after.
+        var loadsBefore: [PersistentIdentifier: Double] = [:]
+        for s in ordered { for i in s.items { loadsBefore[i.persistentModelID] = i.suggestedLoad } }
+        PlaceholderRefresh.run(in: ctx, now: start)
+        var same = 0, raised: [String] = [], lowered: [String] = [], filled: [String] = []
+        for s in ordered { for i in s.items {
+            let b = loadsBefore[i.persistentModelID] ?? 0, a = i.suggestedLoad
+            let tag = "W\(s.weekIndex) \(s.dayLabel ?? "-") \(ExerciseCatalog.displayName(for: i.exerciseId)) \(b)->\(a)"
+            if abs(a - b) < 0.001 { same += 1 } else if b <= 0 { filled.append(tag) } else if a > b { raised.append(tag) } else { lowered.append(tag) }
+        } }
+        P("AFTER REFRESH APPLIED: unchanged \(same), filled-from-0 \(filled.count), raised \(raised.count), LOWERED \(lowered.count)")
+        let bwItems = ordered.flatMap(\.items).filter { ExerciseCatalog.isBodyweight(exerciseId: $0.exerciseId) }
+        P("BODYWEIGHT items \(bwItems.count): planned loads \(Set(bwItems.map(\.suggestedLoad))), shown as \(Set(bwItems.map { LoadDisplay.string(load: $0.suggestedLoad, exerciseId: $0.exerciseId) }))")
+        XCTAssertFalse(bwItems.isEmpty)
+        XCTAssertTrue(lowered.isEmpty && raised.isEmpty && filled.isEmpty, "the fill-in changes no seeded load: lowered \(lowered) raised \(raised) filled \(filled)")
+        XCTAssertTrue(bwItems.allSatisfy { $0.suggestedLoad == 0 && $0.plannedLoadsBySet.allSatisfy { $0 == 0 } }, "a bodyweight lift has no planned load")
+        for t in filled { P("   FILLED \(t)") }
+        for t in raised { P("   RAISED \(t)") }
+        for t in lowered { P("   LOWERED \(t)") }
     }
 
     func test_seedOnWorkPhoneBackup_Dec5() throws { try seedOnBackup("EP_WORK_1205", tag: "dec5") }

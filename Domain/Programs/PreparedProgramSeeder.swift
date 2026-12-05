@@ -168,6 +168,14 @@ enum PreparedProgramSeeder {
         var summary = LoadSummary()
         for session in fresh.sessions.sorted(by: { $0.date < $1.date }) {
             for item in session.items where !item.planEdited && item.actualLoads.allSatisfy({ $0 == 0 }) {
+                // A bodyweight lift (pull-up) carries no planned load: 0 shows "BW" and logs bodyweight. A number here would show as an
+                // added load, and the session screen writes 0 back on save anyway.
+                if ExerciseCatalog.isBodyweight(exerciseId: item.exerciseId, customExercises: custom) {
+                    item.suggestedLoad = 0
+                    item.plannedLoadsBySet = Array(repeating: 0, count: max(item.plannedLoadsBySet.count, item.targetSets))
+                    summary.empty += 1
+                    continue
+                }
                 let canonical = ExerciseCatalog.canonicalExerciseId(for: item.exerciseId)
                 let isDeload = item.waveRaw?.lowercased() == "deload"
                 let reps = isDeload ? (item.repMin ?? item.targetReps) : item.targetReps
