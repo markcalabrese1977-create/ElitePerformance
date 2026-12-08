@@ -5619,6 +5619,43 @@ final class PreparedWaveProgramTests: XCTestCase {
 
     // MARK: - Base weight reaches the loads carry-forward writes
 
+    /// With a base set, the coach's "next" number is the load written forward: base 31, step 5, last load 135 (off the grid) -> 141 in
+    /// the message, in the recommendation and in the target. A hold gives the same agreement (136). With no base, 135 -> 140 as before.
+    func test_coachMessageNext_equalsTheLoadWrittenForward_whenABaseIsSet() throws {
+        let ex = "smith_hip_thrust"
+        func run(last: Double, reps: [Int], base: Double?) throws -> (message: String, rec: Double?, written: Double) {
+            let schema = Schema([Session.self, SessionItem.self, SetLog.self, MesoBlock.self, UserProfile.self, User.self, CustomExercise.self])
+            let ctx = ModelContext(try ModelContainer(for: schema, configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none)))
+            let profile = UserProfile(minLoadIncrement: 5, unit: .lb)
+            if let base { profile.setLoadBase(base, exerciseId: ex) }
+            ctx.insert(profile)
+            let src = SessionItem(order: 1, exerciseId: ex, targetReps: 12, targetSets: 3, targetRIR: 2, suggestedLoad: last,
+                                  waveRaw: "b", repMin: 10, repMax: 12)
+            src.actualReps = reps; src.actualLoads = Array(repeating: last, count: 3)
+            src.actualRIRs = [2, 2, 2]; src.plannedLoadsBySet = Array(repeating: last, count: 3)
+            src.setFeedbackBySet = Array(repeating: "", count: 3)
+            let tgt = SessionItem(order: 1, exerciseId: ex, targetReps: 12, targetSets: 3, targetRIR: 2, suggestedLoad: last,
+                                  waveRaw: "b", repMin: 10, repMax: 12)
+            tgt.plannedLoadsBySet = Array(repeating: last, count: 3)
+            let day = { (n: Int) in Calendar.current.date(byAdding: .day, value: n, to: Date())! }
+            let a = Session(date: day(-1), status: .completed, weekIndex: 2, dayLabel: "Legs A", items: [src])
+            let b = Session(date: day(20), status: .planned, weekIndex: 5, dayLabel: "Legs A", items: [tgt])
+            ctx.insert(a); ctx.insert(b); try ctx.save()
+            let rec = try XCTUnwrap(CoachingEngine.recommend(for: src, profile: profile))
+            PlanMemoryEngine(context: ctx).carryForwardPlans(from: a)
+            return (rec.message, rec.nextSuggestedLoad, tgt.suggestedLoad)
+        }
+        let bump = try run(last: 135, reps: [12, 12, 12], base: 31)
+        XCTAssertEqual(bump.rec, 141); XCTAssertEqual(bump.written, 141)
+        XCTAssertTrue(bump.message.contains("141"), bump.message); XCTAssertFalse(bump.message.contains("140"), bump.message)
+        let hold = try run(last: 135, reps: [12, 12, 10], base: 31)
+        XCTAssertEqual(hold.rec, 136); XCTAssertEqual(hold.written, 136)
+        XCTAssertTrue(hold.message.contains("136"), hold.message)
+        let none = try run(last: 135, reps: [12, 12, 12], base: nil)
+        XCTAssertEqual(none.rec, 140); XCTAssertEqual(none.written, 140)
+        XCTAssertTrue(none.message.contains("140"), none.message)
+    }
+
     /// Smith Hip Thrust, base 31, step 5: the next load carry-forward writes is base + whole steps (ends in 1 or 6), from an on-grid and
     /// from an off-grid last load. With no base it is the old plain +5 (135 -> 140), so the coach's numbers do not move.
     func test_carryForward_withASmithBase_writesALoadTheBarCanBeLoadedTo_andNoBaseChangesNothing() throws {

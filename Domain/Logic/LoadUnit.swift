@@ -183,3 +183,14 @@ enum UnitAwareRounding {
         return max(1.25, ((lbStep * LoadUnit.kgPerLb) / 1.25).rounded() * 1.25)
     }
 }
+
+
+/// The per-exercise base-weight grid (a Smith bar of 31 lb with a 5 lb step: 36, 41, 46). One definition for every writer of a next
+/// load: carry-forward's `PlanMemoryEngine.alignToBase` and the coach's own recommendation (so its message and the written load agree).
+/// No base (0) or no step: the value is returned unchanged.
+enum LoadBaseGrid {
+    static func snap(_ value: Double, base: Double, step: Double, unit: LoadUnit) -> Double {
+        guard base > 0, step > 0, value > 0 else { return value }
+        return UnitAwareRounding.round(value, increment: step, unit: unit, mode: .nearest, base: base)
+    }
+}

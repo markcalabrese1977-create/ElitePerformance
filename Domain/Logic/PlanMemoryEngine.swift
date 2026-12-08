@@ -292,7 +292,8 @@ struct PlanMemoryEngine {
                 priorExposureWasRIRHold: CoachingEngine.priorExposureWasRIRHold(for: sourceItem, in: session, allSessions: allSessions, policy: policy),
                 ratingsUninformative: CoachingEngine.lifterRatingsUninformative(asOf: session, allSessions: allSessions, policy: policy),
                 isProgressionExempt: isProgressionExempt,
-                loadCap: loadCap
+                loadCap: loadCap,
+                loadBase: UserProfile.loadBase(for: sourceItem.exerciseId, profile: profile)
             ), let recommendedLoad = recommendation.nextSuggestedLoad {
                 targetItem.suggestedLoad = recommendedLoad
                 targetItem.plannedLoadsBySet = Self.propagatedPlan(
@@ -314,7 +315,8 @@ struct PlanMemoryEngine {
                 priorExposureWasRIRHold: CoachingEngine.priorExposureWasRIRHold(for: sourceItem, in: session, allSessions: allSessions, policy: policy),
                 ratingsUninformative: CoachingEngine.lifterRatingsUninformative(asOf: session, allSessions: allSessions, policy: policy),
                 isProgressionExempt: isProgressionExempt,
-                loadCap: loadCap
+                loadCap: loadCap,
+                loadBase: UserProfile.loadBase(for: sourceItem.exerciseId, profile: profile)
             ), let topLoad = recommendation.nextTopLoad {
                 // No back-off verdict (e.g. a skipped back-off) but the top set was logged: it writes
                 // its own slot and leaves the back-off slots as carried.
@@ -652,7 +654,8 @@ struct PlanMemoryEngine {
             isProgressionExempt: isProgressionExempt,
             loadCap: CoachingEngine.LoadCap.resolve(
                 for: sourceItem, in: session, allSessions: allSessions, profile: currentProfile(), customExercises: customExercises
-            )
+            ),
+            loadBase: UserProfile.loadBase(for: sourceItem.exerciseId, profile: currentProfile())
         ), let topLoad = recommendation.nextTopLoad else {
             return .skip("no top-set load (pain flag, no baseline or flagged top-of-range)")
         }
@@ -741,7 +744,8 @@ struct PlanMemoryEngine {
             isProgressionExempt: isProgressionExempt,
             loadCap: CoachingEngine.LoadCap.resolve(
                 for: sourceItem, in: session, allSessions: allSessions, profile: currentProfile(), customExercises: customExercises
-            )
+            ),
+            loadBase: UserProfile.loadBase(for: sourceItem.exerciseId, profile: currentProfile())
         ), let recommendedLoad = recommendation.nextSuggestedLoad else {
             return .skip("no recommendation load (pain flag, no baseline or flagged top-of-range)")
         }
@@ -761,9 +765,7 @@ struct PlanMemoryEngine {
     static func alignToBase(on target: SessionItem, profile: UserProfile?, step: Double, unit: LoadUnit) {
         let base = UserProfile.loadBase(for: target.exerciseId, profile: profile)
         guard base > 0, step > 0 else { return }
-        func snap(_ v: Double) -> Double {
-            v > 0 ? UnitAwareRounding.round(v, increment: step, unit: unit, mode: .nearest, base: base) : v
-        }
+        func snap(_ v: Double) -> Double { LoadBaseGrid.snap(v, base: base, step: step, unit: unit) }
         if target.suggestedLoad > 0 { target.suggestedLoad = snap(target.suggestedLoad) }
         if target.plannedLoadsBySet.contains(where: { $0 > 0 }) { target.plannedLoadsBySet = target.plannedLoadsBySet.map(snap) }
     }
