@@ -12,6 +12,8 @@ struct PreparedProgramSheet: View {
     @State private var startDate: Date = PreparedProgramSheet.defaultStart()
     @State private var deloadFirst = true
     @State private var confirming = false
+    /// The sessions the lifter confirmed to skip (nil: a plain load). Set when the button is tapped, checked again by the seeder.
+    @State private var skipIDs: Set<UUID>?
     @State private var failure: String?
     @State private var loaded: PreparedProgramSeeder.LoadSummary?
 
@@ -45,9 +47,18 @@ struct PreparedProgramSheet: View {
                         Text("\(plan.totalWeeks) weeks from \(plan.startDay.formatted(date: .abbreviated, time: .omitted)).")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
-                    if !plan.issues.isEmpty {
+                    if !plan.hardIssues.isEmpty {
                         Section("Can't load yet") {
-                            ForEach(plan.issues, id: \.self) { Text($0).foregroundStyle(.red) }
+                            ForEach(plan.hardIssues, id: \.self) { Text($0).foregroundStyle(.red) }
+                        }
+                    } else if !plan.toSkip.isEmpty {
+                        // Planned sessions of the current block between today and the start: they can be skipped to load now.
+                        Section("\(plan.toSkip.count) unfinished session\(plan.toSkip.count == 1 ? "" : "s") before the start") {
+                            ForEach(plan.toSkip, id: \.persistentModelID) { s in
+                                Text("\(s.date.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day())) · \(s.dayLabel ?? "Session")")
+                            }
+                            Text("Skipping marks them skipped and leaves them in your archived block as they are. Nothing already done or started is touched.")
+                                .font(.footnote).foregroundStyle(.secondary)
                         }
                     }
                     Section("What happens") {
@@ -65,20 +76,24 @@ struct PreparedProgramSheet: View {
                         }
                     }
                     Section {
-                        Button("Load program") { confirming = true }
-                            .disabled(!plan.isAllowed)
-                            .accessibilityIdentifier("preparedProgramLoad")
+                        Button(plan.canSkipAndLoad ? "Skip these \(plan.toSkip.count) session\(plan.toSkip.count == 1 ? "" : "s") and load" : "Load program") {
+                            skipIDs = plan.canSkipAndLoad ? Set(plan.toSkip.compactMap(\.id)) : nil
+                            confirming = true
+                        }
+                        .disabled(!(plan.isAllowed || plan.canSkipAndLoad))
+                        .accessibilityIdentifier("preparedProgramLoad")
                     }
                 }
             }
             .navigationTitle("Prepared program")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button(loaded == nil ? "Cancel" : "Done") { dismiss() } } }
-            .alert("Load this program?", isPresented: $confirming) {
-                Button("Load", role: .destructive) { load() }
-                Button("Cancel", role: .cancel) {}
+            .alert(skipIDs == nil ? "Load this program?" : "Skip \(skipIDs?.count ?? 0) sessions and load?", isPresented: $confirming) {
+                Button(skipIDs == nil ? "Load" : "Skip and load", role: .destructive) { load() }
+                Button("Cancel", role: .cancel) { skipIDs = nil }
             } message: {
-                Text("\(plan.replace.message) A backup is taken first.")
+                Text(skipIDs == nil ? "\(plan.replace.message) A backup is taken first."
+                     : "The \(skipIDs?.count ?? 0) unfinished sessions before the start are marked skipped. \(plan.replace.message) A backup is taken first.")
             }
             .alert("Couldn't load the program", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
                 Button("OK", role: .cancel) {}
@@ -88,11 +103,11 @@ struct PreparedProgramSheet: View {
     }
 
     private func load() {
-        let start = startDate, deload = deloadFirst
+        let start = startDate, deload = deloadFirst, skipping = skipIDs
         DispatchQueue.main.async {
             // A verified backup first; if it fails the program is not loaded (see SeedBackupGuard).
             seedGuard.run(container: context.container) {
-                do { loaded = try PreparedProgramSeeder.apply(startDate: start, deloadFirst: deload, context: context) }
+                do { loaded = try PreparedProgramSeeder.apply(startDate: start, deloadFirst: deload, skipping: skipping, context: context) }
                 catch { failure = error.localizedDescription }
             }
         }

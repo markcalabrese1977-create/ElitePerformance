@@ -21,10 +21,23 @@ enum PreparedProgramSeeder {
         let deloadFirst: Bool
         let rows: [Row]
         let replace: DUPProgramReplaceService.Plan
-        /// Reasons the program cannot be loaded now; empty when it can.
-        let issues: [String]
+        /// Reasons the program cannot be loaded at all (not even by skipping): a wrong start day, a started or logged session in the way.
+        let hardIssues: [String]
+        /// Planned, unlogged, unskipped sessions of the current block dated from today up to the start. They stop a plain load; the
+        /// loader can skip them (`apply(skipping:)`) on the lifter's confirmation. Completed, in-progress and logged sessions are never here.
+        let toSkip: [Session]
+        let startFormat = Date.FormatStyle(date: .abbreviated, time: .omitted)
+
+        /// Everything that stops a plain load: the hard issues, and the sessions that would have to be skipped.
+        var issues: [String] {
+            guard let first = toSkip.first else { return hardIssues }
+            let n = toSkip.count
+            return hardIssues + ["Your current block still has \(n) unfinished session\(n == 1 ? "" : "s") before \(startDay.formatted(startFormat)) (the first is \(first.date.formatted(startFormat))). Finish or move \(n == 1 ? "it" : "them") first; nothing was changed."]
+        }
 
         var isAllowed: Bool { issues.isEmpty && replace.isAllowed }
+        /// Nothing but skippable sessions stands in the way: the loader may offer "Skip these N sessions and load".
+        var canSkipAndLoad: Bool { !toSkip.isEmpty && hardIssues.isEmpty && replace.isAllowed }
         var missing: [Row] { rows.filter { $0.resolution.isMissing } }
         var totalWeeks: Int { PreparedWaveProgram.workingWeeks + (deloadFirst ? 1 : 0) }
     }
@@ -65,13 +78,13 @@ enum PreparedProgramSeeder {
     static func plan(startDate: Date, deloadFirst: Bool, context: ModelContext,
                      calendar: Calendar = .current, now: Date = Date()) -> Plan {
         let startDay = calendar.startOfDay(for: startDate)
-        var issues: [String] = []
+        var hard: [String] = []
 
         if calendar.component(.weekday, from: startDay) != PreparedWaveProgram.trainingWeekdays[0] {
-            issues.append("The program starts on a Friday (Fri to Wed, Thursday off). Pick a Friday.")
+            hard.append("The program starts on a Friday (Fri to Wed, Thursday off). Pick a Friday.")
         }
         if startDay < calendar.startOfDay(for: now) {
-            issues.append("The start date is in the past. Pick today or later.")
+            hard.append("The start date is in the past. Pick today or later.")
         }
 
         // The block being replaced must be finished before the new one starts: replacing archives it, and a session still ahead
@@ -84,9 +97,13 @@ enum PreparedProgramSeeder {
             .flatMap(\.sessions)
             .filter { $0.status != .completed && $0.skippedAt == nil && calendar.startOfDay(for: $0.date) >= today && calendar.startOfDay(for: $0.date) < startDay }
             .sorted { $0.date < $1.date }
-        if let first = unfinished.first {
+        // Only a planned session with nothing logged can be skipped; one that is started (in progress) or has logged data stays a hard stop.
+        let skippable = unfinished.filter { $0.status == .planned && SessionEditSafety.isSafeToModify($0) }
+        let started = unfinished.filter { !(($0.status == .planned) && SessionEditSafety.isSafeToModify($0)) }
+        if let first = started.first {
             let f = Date.FormatStyle(date: .abbreviated, time: .omitted)
-            issues.append("Your current block still has \(unfinished.count) unfinished session\(unfinished.count == 1 ? "" : "s") before \(startDay.formatted(f)) (the first is \(first.date.formatted(f))). Finish or move \(unfinished.count == 1 ? "it" : "them") first; nothing was changed.")
+            let n = started.count
+            hard.append("Your current block has \(n) session\(n == 1 ? "" : "s") before \(startDay.formatted(f)) that \(n == 1 ? "is" : "are") started or logged (the first is \(first.date.formatted(f))). Finish \(n == 1 ? "it" : "them") first; nothing was changed.")
         }
 
         let catalog = ExerciseCatalog.builtIn + ExerciseCatalog.customExercises(in: context)
@@ -95,20 +112,43 @@ enum PreparedProgramSeeder {
                 resolution: PreparedWaveProgram.resolve(entry.lift, in: catalog))
         }
         let replace = DUPProgramReplaceService.plan(startDate: startDay, context: context, calendar: calendar)
-        return Plan(startDay: startDay, deloadFirst: deloadFirst, rows: rows, replace: replace, issues: issues)
+        return Plan(startDay: startDay, deloadFirst: deloadFirst, rows: rows, replace: replace, hardIssues: hard, toSkip: skippable)
     }
 
     // MARK: - Apply
 
     /// Adds the lifts that do not exist, seeds the block as the active one (the previous active block is archived), and sizes the
     /// opening loads. Throws `refused` (nothing written) when the plan does not allow it.
+    ///
+    /// `skipping`: the sessions the lifter confirmed to skip (planned, unlogged, dated from today up to the start). They get `skippedAt`
+    /// just before the seed; if the plan's list is not exactly this set, or the seed fails, nothing is skipped. Any other
+    /// unfinished session (started, logged) still refuses.
     @discardableResult
-    static func apply(startDate: Date, deloadFirst: Bool, context: ModelContext,
+    static func apply(startDate: Date, deloadFirst: Bool, skipping: Set<UUID>? = nil, context: ModelContext,
                       calendar: Calendar = .current, now: Date = Date()) throws -> LoadSummary {
         let plan = plan(startDate: startDate, deloadFirst: deloadFirst, context: context, calendar: calendar, now: now)
-        guard plan.issues.isEmpty else { throw SeedError.refused(plan.issues.joined(separator: " ")) }
+        var skipped: [Session] = []
+        if let skipping {
+            guard plan.hardIssues.isEmpty else { throw SeedError.refused(plan.hardIssues.joined(separator: " ")) }
+            guard Set(plan.toSkip.compactMap(\.id)) == skipping, plan.toSkip.allSatisfy({ $0.id != nil }) else {
+                throw SeedError.refused("The sessions to skip changed since you looked. Nothing was changed; open the sheet again.")
+            }
+            skipped = plan.toSkip
+        } else {
+            guard plan.issues.isEmpty else { throw SeedError.refused(plan.issues.joined(separator: " ")) }
+        }
         guard plan.replace.isAllowed else { throw SeedError.refused(plan.replace.message) }
+        for s in skipped { s.skippedAt = now }
+        do { return try seed(plan, startDate: startDate, deloadFirst: deloadFirst, context: context, calendar: calendar, now: now) }
+        catch {
+            for s in skipped { s.skippedAt = nil }
+            try? context.save()
+            throw error
+        }
+    }
 
+    private static func seed(_ plan: Plan, startDate: Date, deloadFirst: Bool, context: ModelContext,
+                             calendar: Calendar, now: Date) throws -> LoadSummary {
         // 1) every lift's id, adding the ones that are missing
         var ids: [[String]] = PreparedWaveProgram.days.map { _ in [] }
         for entry in PreparedWaveProgram.allLifts {

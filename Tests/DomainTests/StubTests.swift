@@ -5063,6 +5063,108 @@ final class PreparedWaveProgramTests: XCTestCase {
         }
     }
 
+    /// "Skip these N sessions and load": the sheet lists Dec 8, 9 and 10 at Dec 8 noon; confirming skips exactly those three and seeds a block
+    /// identical to the Friday-morning seed; nothing else in the store changes.
+    func test_dec8Noon_skipTheseSessionsAndLoad_skipsExactlyThree_seedsTheFridayBlock_changesNothingElse() throws {
+        guard let path = ProcessInfo.processInfo.environment["EP_MARK_1208"] else { throw XCTSkip("EP_MARK_1208 not set") }
+        EffortTracking.mode = .detailed
+        let cal = Calendar.current
+        let start = cal.date(from: DateComponents(year: 2026, month: 12, day: 11))!
+        let noon = cal.date(from: DateComponents(year: 2026, month: 12, day: 8, hour: 12))!
+        let fridayMorning = cal.date(from: DateComponents(year: 2026, month: 12, day: 11, hour: 8))!
+        func blockLines(_ ctx: ModelContext) throws -> [String] {
+            let fresh = try XCTUnwrap(try ctx.fetch(FetchDescriptor<MesoBlock>()).first { $0.name == PreparedWaveProgram.name })
+            return fresh.sessions.sorted { ($0.date, $0.weekIndex) < ($1.date, $1.weekIndex) }.flatMap { s in
+                s.items.sorted { $0.order < $1.order }.map { i in
+                    "\(s.date.timeIntervalSince1970)|\(s.weekIndex)|\(s.dayLabel ?? "-")|\(i.exerciseId.hasPrefix("custom_") ? (i.exerciseNameSnapshot ?? "?") : i.exerciseId)|\(i.waveRaw ?? "-")|\(i.targetSets)|\(i.repMin ?? -1)-\(i.repMax ?? -1)|\(i.targetRIR)|\(i.suggestedLoad)|\(i.plannedLoadsBySet)"
+                }
+            }
+        }
+        let ref = try makeContext()
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: ref.container)
+        try PreparedProgramSeeder.apply(startDate: start, deloadFirst: false, context: ref, now: fridayMorning)
+        let reference = try blockLines(ref)
+
+        let ctx = try makeContext()
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: ctx.container)
+        let plan = PreparedProgramSeeder.plan(startDate: start, deloadFirst: false, context: ctx, now: noon)
+        XCTAssertFalse(plan.isAllowed)
+        XCTAssertTrue(plan.canSkipAndLoad, "\(plan.hardIssues)")
+        let listed = plan.toSkip.sorted { $0.date < $1.date }.map { "\($0.date.formatted(.iso8601.year().month().day())) \($0.dayLabel ?? "-")" }
+        XCTAssertEqual(listed, ["2026-12-08 Push B", "2026-12-09 Legs B", "2026-12-10 Pull B"])
+
+        // Everything in the store before: every session, with its skippedAt, and the blocks' statuses.
+        func store() throws -> [UUID: String] {
+            var out: [UUID: String] = [:]
+            for s in try ctx.fetch(FetchDescriptor<Session>()) { out[s.id!] = fingerprint(s) + "|skipped=\(s.skippedAt?.timeIntervalSince1970 ?? -1)" }
+            return out
+        }
+        let before = try store()
+        let skipIDs = Set(plan.toSkip.compactMap(\.id))
+        let replaced = try ctx.fetch(FetchDescriptor<Session>()).filter { $0.status == .planned && cal.startOfDay(for: $0.date) >= start && $0.meso?.status == .active }
+        let replacedIDs = Set(replaced.compactMap(\.id))
+        let oldActive = try ctx.fetch(FetchDescriptor<MesoBlock>()).first { $0.status == .active }
+
+        try PreparedProgramSeeder.apply(startDate: start, deloadFirst: false, skipping: skipIDs, context: ctx, now: noon)
+
+        XCTAssertEqual(try blockLines(ctx), reference, "the block is the Friday-morning block, line for line")
+        XCTAssertEqual(oldActive?.status, .archived)
+        let fresh = try XCTUnwrap(try ctx.fetch(FetchDescriptor<MesoBlock>()).first { $0.name == PreparedWaveProgram.name })
+        let freshIDs = Set(fresh.sessions.compactMap(\.id))
+        let after = try store()
+        XCTAssertEqual(replacedIDs.count, 6)
+        for (id, was) in before {
+            if replacedIDs.contains(id) { XCTAssertNil(after[id], "a replaced session is gone"); continue }
+            if skipIDs.contains(id) {
+                XCTAssertEqual(after[id], was.replacingOccurrences(of: "skipped=-1.0", with: "skipped=\(noon.timeIntervalSince1970)"), "a skipped session changes in skippedAt only")
+            } else {
+                XCTAssertEqual(after[id], was, "nothing else changes")
+            }
+        }
+        XCTAssertEqual(Set(after.keys).subtracting(freshIDs), Set(before.keys).subtracting(replacedIDs), "only the new block's sessions were added")
+        XCTAssertEqual(Set(try ctx.fetch(FetchDescriptor<Session>()).filter { $0.skippedAt != nil && $0.skippedAt == noon }.compactMap(\.id)), skipIDs, "exactly those three carry the new skippedAt")
+    }
+
+    /// Skipping never touches a completed, started or logged session: they still refuse.
+    func test_skipAndLoad_neverSkipsStartedOrLoggedSessions() throws {
+        let ctx = try makeContext()
+        let cal = Calendar.current
+        let now = cal.date(from: DateComponents(year: 2026, month: 12, day: 8, hour: 12))!
+        let start = cal.date(from: DateComponents(year: 2026, month: 12, day: 11))!
+        let meso = MesoBlock(name: "Current", startDate: now, status: .active, totalWeeks: 4)
+        ctx.insert(meso)
+        func add(_ day: Int, _ status: SessionStatus, label: String, logged: Bool = false) -> Session {
+            let item = SessionItem(order: 1, exerciseId: "t_bar_row", exerciseNameSnapshot: "T-Bar Row", targetReps: 8, targetSets: 3, targetRIR: 2, suggestedLoad: 100)
+            if logged { item.actualLoads = [100]; item.actualReps = [8]; item.actualRIRs = [2] }
+            let s = Session(date: cal.date(from: DateComponents(year: 2026, month: 12, day: day))!, status: status, readinessStars: 0, weekIndex: 1, dayLabel: label, items: [item])
+            s.meso = meso; ctx.insert(s); return s
+        }
+        let plain = add(9, .planned, label: "P")
+        let started = add(10, .inProgress, label: "S")
+        let logged = add(10, .planned, label: "L", logged: true)
+        let done = add(8, .completed, label: "C", logged: true)
+        try ctx.save()
+        let plan = PreparedProgramSeeder.plan(startDate: start, deloadFirst: true, context: ctx, now: now)
+        XCTAssertEqual(plan.toSkip.map { $0.dayLabel ?? "" }, ["P"], "only the plain planned session is skippable")
+        XCTAssertFalse(plan.hardIssues.isEmpty, "the started and the logged session are hard stops")
+        XCTAssertFalse(plan.canSkipAndLoad)
+        XCTAssertThrowsError(try PreparedProgramSeeder.apply(startDate: start, deloadFirst: true, skipping: Set(plan.toSkip.compactMap(\.id)), context: ctx, now: now))
+        for s in [plain, started, logged, done] { XCTAssertNil(s.skippedAt, "a refusal skips nothing: \(s.dayLabel ?? "")") }
+        XCTAssertEqual(meso.status, .active)
+        // With only the plain one in the way, the load goes through and skips just it.
+        started.status = .completed; started.items.forEach { $0.actualLoads = [100]; $0.actualReps = [8]; $0.actualRIRs = [2] }
+        logged.status = .completed
+        try ctx.save()
+        let ok = PreparedProgramSeeder.plan(startDate: start, deloadFirst: true, context: ctx, now: now)
+        XCTAssertTrue(ok.canSkipAndLoad, "\(ok.hardIssues)")
+        XCTAssertThrowsError(try PreparedProgramSeeder.apply(startDate: start, deloadFirst: true, skipping: [], context: ctx, now: now), "a stale list is refused")
+        XCTAssertNil(plain.skippedAt)
+        try PreparedProgramSeeder.apply(startDate: start, deloadFirst: true, skipping: Set(ok.toSkip.compactMap(\.id)), context: ctx, now: now)
+        XCTAssertNotNil(plain.skippedAt)
+        XCTAssertNil(done.skippedAt); XCTAssertNil(started.skippedAt); XCTAssertNil(logged.skippedAt)
+        XCTAssertEqual(meso.status, .archived)
+    }
+
     func test_seedOnWorkPhoneBackup_Dec5() throws { try seedOnBackup("EP_WORK_1205", tag: "dec5") }
     func test_seedOnMarkBackup_Dec2() throws { try seedOnBackup("EP_MARK_1202", tag: "dec2") }
 }
