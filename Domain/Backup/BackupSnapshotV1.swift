@@ -86,6 +86,8 @@ struct UserProfileBackupDTO: Codable {
     var maxLoadByExercise: [String: Double]? = nil
     /// Per-exercise load step (canonical id -> step). nil in old backups: the default load step applies everywhere.
     var loadStepByExercise: [String: Double]? = nil
+    /// Per-exercise base weight (canonical id -> weight, e.g. a Smith bar). nil in old backups: no base.
+    var loadBaseByExercise: [String: Double]? = nil
     /// Weekly set-range overrides per muscle ("<muscle>.min"/".max"). nil in old backups: all defaults.
     var muscleSetRanges: [String: Double]? = nil
     // Added (optional birthdate for age-based heart-rate zones). Absent in older backups.

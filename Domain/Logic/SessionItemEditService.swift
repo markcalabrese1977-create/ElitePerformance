@@ -2209,7 +2209,8 @@ extension SessionItemEditService {
     private static func roundedForUnit(_ load: Double, item: SessionItem, plan unit: LoadUnit, increment: Double,
                                        profile: UserProfile?, custom: [CustomExercise]) -> Double {
         guard load > 0 else { return load }
-        let rounded = UnitAwareRounding.round(load, increment: increment, unit: unit, mode: .nearest)
+        let rounded = UnitAwareRounding.round(load, increment: increment, unit: unit, mode: .nearest,
+                                              base: UserProfile.loadBase(for: item.exerciseId, profile: profile))
         return UserProfile.clampedLoad(rounded, exerciseId: item.exerciseId, profile: profile, customExercises: custom)
     }
 

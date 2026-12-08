@@ -5328,6 +5328,62 @@ final class PreparedWaveProgramTests: XCTestCase {
         print("RPT mixedRule: \(changed.count) item groups open higher: " + changed.sorted { $0.key < $1.key }.prefix(12).map { "\($0.key) \($0.value.0)->\($0.value.1)" }.joined(separator: "; "))
     }
 
+    // MARK: Base weight (a Smith bar) in rounding
+
+    func test_rounding_withABase_landsOnBasePlusWholeSteps_andBaseZeroIsTheOldGrid() {
+        for x in stride(from: 20.0, through: 640.0, by: 3.7) {
+            for mode in [UnitAwareRounding.Mode.nearest, .down, .nearMissDown] {
+                XCTAssertEqual(UnitAwareRounding.round(x, increment: 5, unit: .lb, mode: mode, base: 0), UnitAwareRounding.round(x, increment: 5, unit: .lb, mode: mode), "base 0 is the plain grid")
+                XCTAssertEqual(UnitAwareRounding.round(x, increment: 2.5, unit: .kg, mode: mode, base: 0), UnitAwareRounding.round(x, increment: 2.5, unit: .kg, mode: mode))
+            }
+        }
+        for x in stride(from: 40.0, through: 640.0, by: 1.3) {
+            for mode in [UnitAwareRounding.Mode.nearest, .down, .nearMissDown] {
+                let r = UnitAwareRounding.round(x, increment: 5, unit: .lb, mode: mode, base: 31)
+                XCTAssertEqual((r - 31).truncatingRemainder(dividingBy: 5), 0, accuracy: 1e-9, "\(x) \(mode) -> \(r)")
+                XCTAssertLessThanOrEqual(abs(r - x), 5.0 + 1e-9)
+            }
+        }
+        XCTAssertEqual(UnitAwareRounding.round(233.4, increment: 5, unit: .lb, mode: .down, base: 31), 231)
+        XCTAssertEqual(UnitAwareRounding.round(230, increment: 5, unit: .lb, mode: .nearest, base: 31), 231)
+        XCTAssertEqual(UnitAwareRounding.round(20, increment: 5, unit: .lb, mode: .down, base: 31), 20, "below the bar: left as it was")
+    }
+
+    /// Mark's 11:21 block: with no base nothing moves on a re-size; with a 31 lb base on his Smith lifts their loads land on 31 + 5k.
+    func test_openingLoads_withASmithBase_areLoadable_andNoBaseChangesNothing() throws {
+        let path = try envPath("EP_MARK_1121")
+        EffortTracking.mode = .detailed
+        let cal = Calendar.current
+        let now = cal.date(from: DateComponents(year: 2026, month: 12, day: 8, hour: 12))!
+        let ctx = try makeContext()
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: ctx.container)
+        let block = try XCTUnwrap(try ctx.fetch(FetchDescriptor<MesoBlock>()).first { $0.name == PreparedWaveProgram.name && $0.status == .active })
+        let previous = PreviousBlock.resolve(excluding: block, in: ctx)
+        let before = try blockLines(ctx)
+        PreparedProgramSeeder.sizeOpeningLoads(of: block, previous: previous, context: ctx, now: now)
+        let resized = try blockLines(ctx)
+        let diffs = zip(resized, before).filter { $0 != $1 }
+        for (a, b) in diffs.prefix(6) { print("RPT RESIZEDIFF\n  before \(b)\n  after  \(a)") }
+        XCTAssertEqual(diffs.count, 0, "no base: a re-size reproduces the seeded block")
+
+        let profile = try XCTUnwrap(try ctx.fetch(FetchDescriptor<UserProfile>()).first)
+        let customs = try ctx.fetch(FetchDescriptor<CustomExercise>())
+        let smith = customs.filter { $0.name.hasPrefix("Smith") || $0.name.contains("Smith Machine") }
+        XCTAssertFalse(smith.isEmpty)
+        for c in smith { profile.setLoadBase(31, exerciseId: c.id) }
+        PreparedProgramSeeder.sizeOpeningLoads(of: block, previous: previous, context: ctx, now: now)
+        var checked = 0
+        for i in block.sessions.flatMap(\.items) where smith.contains(where: { $0.id == i.exerciseId }) && i.suggestedLoad > 31 {
+            XCTAssertEqual((i.suggestedLoad - 31).truncatingRemainder(dividingBy: 5), 0, accuracy: 1e-9, "\(i.exerciseNameSnapshot ?? i.exerciseId) \(i.suggestedLoad)")
+            checked += 1
+        }
+        XCTAssertGreaterThan(checked, 20)
+        let after = try blockLines(ctx)
+        var moved = 0
+        for (a, b) in zip(after, before) where a != b { moved += 1; XCTAssertTrue(smith.contains { a.contains($0.name) }, "only Smith lifts move: \(a.prefix(80))") }
+        print("RPT smithBase: \(checked) Smith items on 31+5k, \(moved) item lines changed")
+    }
+
     /// The accidental deload seed (Dec 8 10:29 backup): a second seed now sizes from the real previous block, so it is the Friday seed.
     func test_secondSeedOnTheAccidentalDeloadBackup_usesTheRealPreviousBlock_andLeavesNoEmptyBlock() throws {
         let pathA = try envPath("EP_MARK_1208"), pathB = try envPath("EP_MARK_1208B")

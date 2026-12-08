@@ -101,6 +101,7 @@ enum BackupSnapshotExporter {
                     exemptExerciseIds: $0.exemptExerciseIds,
                     maxLoadByExercise: $0.maxLoadByExerciseStored,
                     loadStepByExercise: $0.loadStepByExerciseStored,
+                    loadBaseByExercise: $0.loadBaseByExerciseStored,
                     muscleSetRanges: $0.muscleSetRangesStored,
                     birthDateOverride: $0.birthDateOverride,
                     effortModeRaw: $0.effortModeRaw,

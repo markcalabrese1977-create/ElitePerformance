@@ -277,6 +277,13 @@ enum PreparedProgramSeeder {
 
     // MARK: - Opening loads
 
+    /// The per-set plan with the working sets set to `load`. Slots beyond the item's sets (a spare slot the session screen keeps) are
+    /// left as they are; a fresh seed has none, so it is `load` for every set as before.
+    static func resized(_ old: [Double], to load: Double, sets: Int) -> [Double] {
+        let n = max(old.count, sets)
+        return (0..<n).map { i in i < sets || i >= old.count ? load : old[i] }
+    }
+
     /// How the verdict factor combines with the RIR sizing of an opening load. `current` is the rule every start has used (factor on
     /// top of RIR-2 sizing for every lift); `mixed` drops the factor for a progressing lift only.
     enum OpeningLoadRule: Equatable { case current, mixed }
@@ -303,13 +310,29 @@ enum PreparedProgramSeeder {
         var cache: [String: Double] = [:]
         var sources: [LoadSource] = []
         var summary = LoadSummary()
+        // The exercise each slot of each day has in the template: an item holding another exercise was swapped by the lifter, which is a
+        // hand edit of the plan (the swap carries its own load), so it is left as it is.
+        let catalog = ExerciseCatalog.builtIn + ExerciseCatalog.customExercises(in: context)
+        var templateIDs: [String: [String]] = [:]
+        if fresh.name == PreparedWaveProgram.name {
+            for day in PreparedWaveProgram.days {
+                templateIDs[day.title] = day.lifts.map { lift in
+                    switch PreparedWaveProgram.resolve(lift, in: catalog) { case .existing(let id, _): return id; case .missing: return "" }
+                }
+            }
+        }
+        func isSwapped(_ item: SessionItem, in session: Session) -> Bool {
+            guard let ids = templateIDs[session.dayLabel ?? ""], item.order >= 1, item.order <= ids.count else { return false }
+            let expected = ids[item.order - 1]
+            return !expected.isEmpty && ExerciseCatalog.canonicalExerciseId(for: item.exerciseId) != ExerciseCatalog.canonicalExerciseId(for: expected)
+        }
         for session in fresh.sessions.sorted(by: { $0.date < $1.date }) {
-            for item in session.items where !item.planEdited && item.actualLoads.allSatisfy({ $0 == 0 }) {
+            for item in session.items where !item.planEdited && item.actualLoads.allSatisfy({ $0 == 0 }) && !isSwapped(item, in: session) {
                 // A bodyweight lift (pull-up) carries no planned load: 0 shows "BW" and logs bodyweight. A number here would show as an
                 // added load, and the session screen writes 0 back on save anyway.
                 if ExerciseCatalog.isBodyweight(exerciseId: item.exerciseId, customExercises: custom) {
                     item.suggestedLoad = 0
-                    item.plannedLoadsBySet = Array(repeating: 0, count: max(item.plannedLoadsBySet.count, item.targetSets))
+                    item.plannedLoadsBySet = resized(item.plannedLoadsBySet, to: 0, sets: item.targetSets)
                     summary.empty += 1
                     continue
                 }
@@ -339,7 +362,8 @@ enum PreparedProgramSeeder {
                             for: item.exerciseId, goalReps: reps, targetRIR: item.targetRIR, previousMeso: previousSessions,
                             allSessions: history, loadIncrement: step, unit: unit, bodyWeight: profile?.bodyWeight,
                             isFixedLoad: UserProfile.isProgressionExempt(exerciseId: item.exerciseId, profile: profile),
-                            factor: gate.factor, customExercises: custom, referenceDate: now)
+                            factor: gate.factor, customExercises: custom, referenceDate: now,
+                            base: UserProfile.loadBase(for: item.exerciseId, profile: profile))
                         load = UserProfile.clampedLoad(seed.load, exerciseId: item.exerciseId, profile: profile, customExercises: custom)
                         sources.append(LoadSource(exerciseId: item.exerciseId, reps: reps, rir: item.targetRIR, isDeload: false, load: load,
                                                   source: seed.source.label(factor: gate.factor), workingLoad: nil, capLoad: nil))
@@ -348,7 +372,7 @@ enum PreparedProgramSeeder {
                 }
                 if load > 0 {
                     item.suggestedLoad = load
-                    item.plannedLoadsBySet = Array(repeating: load, count: max(item.plannedLoadsBySet.count, item.targetSets))
+                    item.plannedLoadsBySet = resized(item.plannedLoadsBySet, to: load, sets: item.targetSets)
                     summary.sized += 1
                 } else if item.suggestedLoad > 0 {
                     summary.anchored += 1

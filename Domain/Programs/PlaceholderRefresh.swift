@@ -509,7 +509,8 @@ enum PlaceholderRefresh {
                 let step = CoachingEngine.loadIncrement(
                     for: item, base: raw,
                     minLoadIncrement: UserProfile.loadStep(for: item.exerciseId, profile: ctx.profile, unit: ctx.unit), unit: ctx.unit)
-                var rounded = UnitAwareRounding.round(raw, increment: step, unit: ctx.unit, mode: .down)
+                var rounded = UnitAwareRounding.round(raw, increment: step, unit: ctx.unit, mode: .down,
+                                                      base: UserProfile.loadBase(for: item.exerciseId, profile: ctx.profile))
                 var floored = ""
                 // Floor: a target whose top rep count is no more than the reps already done in the source set is not
                 // an easier ask than that set, so it never writes below that set's load (the clamp to max load still applies).
