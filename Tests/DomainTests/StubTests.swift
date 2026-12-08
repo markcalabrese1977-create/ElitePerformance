@@ -5215,6 +5215,43 @@ final class PreparedWaveProgramTests: XCTestCase {
         XCTAssertEqual(blockA.status, .active); XCTAssertEqual(ScheduledBlockService.draft(in: ctx)?.status, .draft)
     }
 
+    /// The skip notice appears, counts exactly the sessions it skipped, and activation touches only the block being archived: another
+    /// archived block, a maintenance block and a block-less session keep every session, date and skip flag.
+    func test_activation_skipNotice_andTouchesOnlyTheBlockBeingArchived() throws {
+        let ctx = try makeContext()
+        let cal = Calendar.current
+        let start1 = friday(after: Date(), weeks: 1), start2 = friday(after: Date(), weeks: 3)
+        try PreparedProgramSeeder.apply(startDate: start1, deloadFirst: false, context: ctx)
+        try PreparedProgramSeeder.schedule(startDate: start2, deloadFirst: false, context: ctx)
+        let blockA = try XCTUnwrap(try ctx.fetch(FetchDescriptor<MesoBlock>()).first { $0.status == .active })
+        // Bystanders dated after the start: an older archived block, a maintenance block, a session with no block.
+        let after = cal.date(byAdding: .day, value: 10, to: start2)!
+        func planned(_ label: String, block: MesoBlock?) -> Session {
+            let item = SessionItem(order: 1, exerciseId: "t_bar_row", exerciseNameSnapshot: "T-Bar Row", targetReps: 8, targetSets: 3, targetRIR: 2, suggestedLoad: 100)
+            let s = Session(date: after, status: .planned, readinessStars: 0, weekIndex: 1, dayLabel: label, items: [item])
+            s.meso = block; ctx.insert(s); return s
+        }
+        let old = MesoBlock(name: "Old", startDate: cal.date(byAdding: .day, value: -90, to: Date())!, status: .archived, totalWeeks: 4)
+        let maint = MesoBlock(name: "Maint", startDate: start1, status: .archived, totalWeeks: 4); maint.isMaintenance = true
+        ctx.insert(old); ctx.insert(maint)
+        let bystanders = [planned("Old", block: old), planned("Maint", block: maint), planned("None", block: nil)]
+        try ctx.save()
+        let bystanderState = bystanders.map { fingerprint($0) + "|\($0.skippedAt != nil)" }
+        let willSkip = blockA.sessions.filter { $0.status == .planned && $0.skippedAt == nil && cal.startOfDay(for: $0.date) < start2 }.count
+        XCTAssertGreaterThan(willSkip, 0)
+        ScheduledBlockService.dismissNotice()
+        let r = ScheduledBlockService.activateIfDue(context: ctx, now: cal.date(byAdding: .hour, value: 8, to: start2)!)
+        XCTAssertEqual(r.outcome, .activated)
+        XCTAssertEqual(r.notice, "\(PreparedWaveProgram.name) started. \(willSkip) unfinished session\(willSkip == 1 ? "" : "s") from your last block \(willSkip == 1 ? "was" : "were") skipped.")
+        XCTAssertEqual(ScheduledBlockService.pendingNotice, r.notice, "the Program tab shows this line")
+        let skipped = try ctx.fetch(FetchDescriptor<Session>()).filter { $0.skippedAt != nil }
+        XCTAssertEqual(skipped.count, willSkip)
+        XCTAssertTrue(skipped.allSatisfy { $0.meso?.persistentModelID == blockA.persistentModelID }, "only the archived block's sessions are skipped")
+        XCTAssertEqual(bystanders.map { fingerprint($0) + "|\($0.skippedAt != nil)" }, bystanderState, "other blocks and block-less sessions are untouched")
+        XCTAssertTrue(bystanders.allSatisfy { !$0.isDeleted && $0.modelContext != nil })
+        ScheduledBlockService.dismissNotice()
+    }
+
     func test_whileADraftWaits_loadNow_replace_andNextMeso_refuse_andSayWhich() throws {
         let ctx = try makeContext()
         let start1 = friday(after: Date(), weeks: 1), start2 = friday(after: Date(), weeks: 3)
@@ -5532,6 +5569,7 @@ final class PreparedWaveProgramTests: XCTestCase {
             XCTAssertEqual(after.filter { before[$0.key] != $0.value }.count, 0, "\(name): launch passes change no session, item or load")
             let noteChanges = try notes().filter { notesBefore[$0.key] != $0.value }
             print("RPT launch \(name): \(before.count) sessions, no load or item changed; coach notes written by the startup passes: \(noteChanges.count) (\(Set(noteChanges.values).sorted()))")
+            XCTAssertEqual(noteChanges.count, 0, "\(name): the launch pass writes no note on a load it leaves unchanged (\(Set(noteChanges.values)))")
         }
         try XCTSkipUnless(any, "set TEST_RUNNER_EP_MARK_1121 / EP_ANGELA_1203")
     }
@@ -5578,4 +5616,42 @@ final class PreparedWaveProgramTests: XCTestCase {
 
     func test_seedOnWorkPhoneBackup_Dec5() throws { try seedOnBackup("EP_WORK_1205", tag: "dec5") }
     func test_seedOnMarkBackup_Dec2() throws { try seedOnBackup("EP_MARK_1202", tag: "dec2") }
+
+    // MARK: - Base weight reaches the loads carry-forward writes
+
+    /// Smith Hip Thrust, base 31, step 5: the next load carry-forward writes is base + whole steps (ends in 1 or 6), from an on-grid and
+    /// from an off-grid last load. With no base it is the old plain +5 (135 -> 140), so the coach's numbers do not move.
+    func test_carryForward_withASmithBase_writesALoadTheBarCanBeLoadedTo_andNoBaseChangesNothing() throws {
+        let ex = "smith_hip_thrust"
+        func run(last: Double, base: Double?) throws -> (suggested: Double, plan: [Double]) {
+            let schema = Schema([Session.self, SessionItem.self, SetLog.self, MesoBlock.self, UserProfile.self, User.self, CustomExercise.self])
+            let ctx = ModelContext(try ModelContainer(for: schema, configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none)))
+            let profile = UserProfile(minLoadIncrement: 5, unit: .lb)
+            if let base { profile.setLoadBase(base, exerciseId: ex) }
+            ctx.insert(profile)
+            let src = SessionItem(order: 1, exerciseId: ex, targetReps: 12, targetSets: 3, targetRIR: 2, suggestedLoad: last,
+                                  waveRaw: "b", repMin: 10, repMax: 12)
+            src.actualReps = [12, 12, 12]; src.actualLoads = Array(repeating: last, count: 3)
+            src.actualRIRs = [2, 2, 2]; src.plannedLoadsBySet = Array(repeating: last, count: 3)
+            src.setFeedbackBySet = Array(repeating: "", count: 3)
+            let tgt = SessionItem(order: 1, exerciseId: ex, targetReps: 12, targetSets: 3, targetRIR: 2, suggestedLoad: last,
+                                  waveRaw: "b", repMin: 10, repMax: 12)
+            tgt.plannedLoadsBySet = Array(repeating: last, count: 3)
+            let day = { (n: Int) in Calendar.current.date(byAdding: .day, value: n, to: Date())! }
+            let a = Session(date: day(-1), status: .completed, weekIndex: 2, dayLabel: "Legs A", items: [src])
+            let b = Session(date: day(20), status: .planned, weekIndex: 5, dayLabel: "Legs A", items: [tgt])
+            ctx.insert(a); ctx.insert(b); try ctx.save()
+            PlanMemoryEngine(context: ctx).carryForwardPlans(from: a)
+            return (tgt.suggestedLoad, tgt.plannedLoadsBySet)
+        }
+        let onGrid = try run(last: 136, base: 31)
+        XCTAssertEqual(onGrid.suggested, 141, accuracy: 1e-9); XCTAssertEqual(onGrid.plan, [141, 141, 141])
+        let offGrid = try run(last: 135, base: 31)
+        XCTAssertEqual(offGrid.suggested, 141, accuracy: 1e-9, "an off-grid last load lands on the base grid")
+        XCTAssertEqual(offGrid.plan, [141, 141, 141])
+        let none = try run(last: 135, base: nil)
+        XCTAssertEqual(none.suggested, 140, accuracy: 1e-9, "no base: the plain step, as before")
+        XCTAssertEqual(none.plan, [140, 140, 140])
+    }
+
 }
