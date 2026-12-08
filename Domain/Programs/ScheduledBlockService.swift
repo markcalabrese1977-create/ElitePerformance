@@ -1,0 +1,133 @@
+// Domain/Programs/ScheduledBlockService.swift
+import Foundation
+import SwiftData
+
+/// A block seeded ahead of its start: a `MesoBlock` in status `.draft` whose `startDate` is in the future.
+///
+/// While it waits, the current block runs normally. Every reader of "the active block" filters on `.active`, so the draft is invisible to
+/// Today, coaching, carry-forward, verdicts, placeholder refresh and the launch passes; only the Program tab lists it (and lets the
+/// lifter edit it). On its start day `activateIfDue` makes it the active block (see there). No schema change: `.draft` already exists,
+/// nothing else reads it, and an older build that restores a backup holding one simply does not show the block.
+enum ScheduledBlockService {
+
+    /// The block waiting to start, if any (a maintenance block is never scheduled this way).
+    static func draft(in context: ModelContext) -> MesoBlock? {
+        let blocks = (try? context.fetch(FetchDescriptor<MesoBlock>())) ?? []
+        return blocks.filter { $0.status == .draft && !$0.isMaintenance && !$0.sessions.isEmpty }
+            .min { $0.startDate < $1.startDate }
+    }
+
+    /// "Heavy / Moderate Wave (starts Fri, Dec 11)": what the replace and next-block flows name when they refuse.
+    static func description(of block: MesoBlock) -> String {
+        "\(block.name) (starts \(block.startDate.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day())))"
+    }
+
+    /// The refusal the normal replace / next-block flows give while a draft exists, nil when none does.
+    static func refusalMessage(in context: ModelContext) -> String? {
+        guard let d = draft(in: context) else { return nil }
+        return "A scheduled block is waiting: \(description(of: d)). Open the Program tab and discard it, or let it start, before replacing the program. Nothing was changed."
+    }
+
+    /// Deletes a draft with its sessions (nothing in a draft has been done). Completed or logged sessions are never deleted; a draft
+    /// holding one is left alone.
+    @discardableResult
+    static func discard(_ block: MesoBlock, context: ModelContext) -> Bool {
+        guard block.status == .draft else { return false }
+        guard !block.sessions.contains(where: { $0.status != .planned || SessionEditSafety.hasLoggedData($0) }) else { return false }
+        for s in block.sessions { context.delete(s) }
+        context.delete(block)
+        try? context.save()
+        return true
+    }
+
+    // MARK: - Activation
+
+    struct Activation: Equatable {
+        enum Outcome: Equatable { case none, activated, waiting }
+        let outcome: Outcome
+        /// One line for the lifter: what started and what was skipped, or what is holding the start back.
+        let notice: String?
+        static let none = Activation(outcome: .none, notice: nil)
+    }
+
+    /// Makes a due draft (start day today or earlier) the active block. Idempotent: with no due draft it does nothing.
+    ///
+    /// 1. Sessions of the current block dated before the start that are still planned and unlogged are skipped (`skippedAt`), one
+    ///    line says so; a session that is started or has logged sets holds the start back instead (`.waiting`, nothing changed).
+    /// 2. The planned, unlogged sessions of the block being archived (and only that block) dated on or after the start are deleted.
+    /// 3. The current block is archived and the draft becomes the active block.
+    /// 4. Opening loads are re-sized from the latest data (hand-edited items and anything logged keep their numbers).
+    /// 5. The app's active-start bookkeeping moves to the start day.
+    @discardableResult
+    static func activateIfDue(context: ModelContext, calendar: Calendar = .current, now: Date = Date()) -> Activation {
+        guard let d = draft(in: context) else { return .none }
+        let startDay = calendar.startOfDay(for: d.startDate)
+        guard startDay <= calendar.startOfDay(for: now) else { return .none }
+
+        let blocks = (try? context.fetch(FetchDescriptor<MesoBlock>())) ?? []
+        let activeBlocks = blocks.filter { $0.status == .active }
+        let sessions = (try? context.fetch(FetchDescriptor<Session>())) ?? []
+        let draftIDs = Set(d.sessions.map(\.persistentModelID))
+        let activeIDs = Set(activeBlocks.map(\.persistentModelID))
+        func day(_ s: Session) -> Date { calendar.startOfDay(for: s.date) }
+
+        // Sessions that belong to what is being replaced: the active (non-maintenance) blocks' own. A meso-less session, a maintenance
+        // block's, and any already-archived block's are never skipped, deleted or counted.
+        let mine = sessions.filter { s in
+            guard !draftIDs.contains(s.persistentModelID), let m = s.meso else { return false }
+            return activeIDs.contains(m.persistentModelID) && !m.isMaintenance
+        }
+        let unfinishedBefore = mine.filter { $0.status != .completed && $0.skippedAt == nil && day($0) < startDay }
+        let heldBack = unfinishedBefore.filter { !($0.status == .planned && SessionEditSafety.isSafeToModify($0)) }
+            + mine.filter { day($0) >= startDay && ($0.status == .inProgress || ($0.status == .planned && SessionEditSafety.hasLoggedData($0))) }
+        if let first = heldBack.sorted(by: { $0.date < $1.date }).first {
+            let f = Date.FormatStyle(date: .abbreviated, time: .omitted)
+            return Activation(outcome: .waiting, notice: "\(d.name) can't start yet: the \(first.dayLabel ?? "session") on \(first.date.formatted(f)) is started or has logged sets. Finish it and the new block starts.")
+        }
+
+        let toSkip = unfinishedBefore
+        for s in toSkip { s.skippedAt = now }
+        let toDelete = mine.filter { $0.status == .planned && !SessionEditSafety.hasLoggedData($0) && day($0) >= startDay }
+        for s in toDelete { context.delete(s) }
+
+        let previous = PreviousBlock.resolve(excluding: d, in: context)
+        for b in activeBlocks { b.status = .archived }
+        d.status = .active
+        try? context.save()
+
+        if d.name == PreparedWaveProgram.name {
+            PreparedProgramSeeder.sizeOpeningLoads(of: d, previous: previous, context: context, now: now, rule: activationRule)
+        } else {
+            ProgramGenerator.anchorLoadsForNewMeso(mesoBlock: d, context: context)
+        }
+        MesoLifecycle.confirmStartNewMeso(on: startDay)
+        AppStateBridge.setActiveMesoStartDate(startDay, in: context)
+        try? context.save()
+
+        var line = "\(d.name) started."
+        if !toSkip.isEmpty { line += " \(toSkip.count) unfinished session\(toSkip.count == 1 ? "" : "s") from your last block \(toSkip.count == 1 ? "was" : "were") skipped." }
+        UserDefaults.standard.set(line, forKey: noticeKey)
+        return Activation(outcome: .activated, notice: line)
+    }
+
+    /// The opening-load rule the activation re-size uses. The seeding preview always uses the current rule. Not final: it is compared
+    /// with the lifter's first weeks before it is settled.
+    nonisolated(unsafe) static var activationRule: PreparedProgramSeeder.OpeningLoadRule = .mixed
+
+    static let noticeKey = "meso.activationNotice"
+    static var pendingNotice: String? { UserDefaults.standard.string(forKey: noticeKey) }
+    static func dismissNotice() { UserDefaults.standard.removeObject(forKey: noticeKey) }
+}
+
+/// The block whose results size a new block's opening loads: the real previous block, never the prepared block being replaced.
+enum PreviousBlock {
+    /// The active non-maintenance block, unless it has nothing done in it (a block that was only seeded, such as the prepared block a
+    /// second seed replaces): then the most recent other non-maintenance block that has completed sessions.
+    static func resolve(excluding fresh: MesoBlock? = nil, in context: ModelContext) -> MesoBlock? {
+        let blocks = ((try? context.fetch(FetchDescriptor<MesoBlock>())) ?? [])
+            .filter { !$0.isMaintenance && $0.persistentModelID != fresh?.persistentModelID }
+        func hasDoneWork(_ b: MesoBlock) -> Bool { b.sessions.contains { $0.status == .completed } }
+        if let active = blocks.filter({ $0.status == .active }).max(by: { $0.startDate < $1.startDate }), hasDoneWork(active) { return active }
+        return blocks.filter { $0.status != .draft && hasDoneWork($0) }.max { $0.startDate < $1.startDate }
+    }
+}

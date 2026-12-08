@@ -187,6 +187,11 @@ final class UserProfile {
     /// migration; use `loadStepByExercise` / `loadStep(for:)`, never this raw column.
     var loadStepByExerciseStored: [String: Double]? = nil
 
+    /// Per-exercise base weight (canonical exerciseId -> weight, in the lifter's unit): what the empty rig weighs (a Smith bar, 31 lb).
+    /// Plan-written loads of that lift are `base + a whole number of steps`, so they can be loaded. No entry means no base (0). Stored
+    /// OPTIONAL for the additive migration; use `loadBaseByExercise` / `loadBase(for:)`, never this raw column.
+    var loadBaseByExerciseStored: [String: Double]? = nil
+
     /// Weekly hard-set range overrides per fine muscle for analytics ("<muscle>.min" / "<muscle>.max" -> weighted sets
     /// per week). Only numbers that differ from `MuscleVolumeRanges.defaults` are stored; nil = all defaults. Stored
     /// OPTIONAL for the additive migration. Use `muscleSetRanges`, never this raw column.
@@ -226,6 +231,26 @@ final class UserProfile {
     var loadStepByExercise: [String: Double] {
         get { loadStepByExerciseStored ?? [:] }
         set { loadStepByExerciseStored = newValue }
+    }
+
+    var loadBaseByExercise: [String: Double] {
+        get { loadBaseByExerciseStored ?? [:] }
+        set { loadBaseByExerciseStored = newValue }
+    }
+
+    /// The base weight of `exerciseId` (any legacy alias spelling) in the lifter's unit: 0 when none is set.
+    static func loadBase(for exerciseId: String, profile: UserProfile?) -> Double {
+        let canonical = ExerciseCatalog.canonicalExerciseId(for: exerciseId)
+        for (key, value) in profile?.loadBaseByExercise ?? [:] where value > 0 && ExerciseCatalog.canonicalExerciseId(for: key) == canonical { return value }
+        return 0
+    }
+
+    /// Set (or, with nil / a non-positive value, clear) the base weight for one exercise (canonical-id aware).
+    func setLoadBase(_ value: Double?, exerciseId: String) {
+        let canonical = ExerciseCatalog.canonicalExerciseId(for: exerciseId)
+        var map = loadBaseByExercise.filter { ExerciseCatalog.canonicalExerciseId(for: $0.key) != canonical }
+        if let value, value > 0 { map[canonical] = value }
+        loadBaseByExercise = map
     }
 
     /// The lifter's own step for `exerciseId` (any legacy alias spelling), or nil when none is set.

@@ -1977,7 +1977,8 @@ final class SessionScreenViewModel: ObservableObject {
                         ),
                         landing: recResolvedTarget.flatMap {
                             PlanMemoryEngine.landing(for: matchingItem, in: session, target: $0, allSessions: allSessionsForRec)
-                        }
+                        },
+                        loadBase: UserProfile.loadBase(for: matchingItem.exerciseId, profile: recProfile)
                     ) {
                         exercise.coachMessage = recommendation.message
                     } else {

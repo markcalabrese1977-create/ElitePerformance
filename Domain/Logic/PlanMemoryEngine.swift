@@ -143,6 +143,7 @@ struct PlanMemoryEngine {
             // Max load: every load this path writes onto the (empty) target stays within the lifter's cap.
             // Runs when this iteration ends, after all the writes below (fixed-load and bodyweight: no cap).
             defer {
+                Self.alignToBase(on: targetItem, profile: profile, step: loadIncrement, unit: unit)
                 Self.enforceMax(on: targetItem, profile: profile, customExercises: customExercises)
                 PlaceholderRefresh.clearStaleNoHistoryNote(targetItem)   // a load now exists: "No recent history — set a load." no longer holds
             }
@@ -291,7 +292,8 @@ struct PlanMemoryEngine {
                 priorExposureWasRIRHold: CoachingEngine.priorExposureWasRIRHold(for: sourceItem, in: session, allSessions: allSessions, policy: policy),
                 ratingsUninformative: CoachingEngine.lifterRatingsUninformative(asOf: session, allSessions: allSessions, policy: policy),
                 isProgressionExempt: isProgressionExempt,
-                loadCap: loadCap
+                loadCap: loadCap,
+                loadBase: UserProfile.loadBase(for: sourceItem.exerciseId, profile: profile)
             ), let recommendedLoad = recommendation.nextSuggestedLoad {
                 targetItem.suggestedLoad = recommendedLoad
                 targetItem.plannedLoadsBySet = Self.propagatedPlan(
@@ -313,7 +315,8 @@ struct PlanMemoryEngine {
                 priorExposureWasRIRHold: CoachingEngine.priorExposureWasRIRHold(for: sourceItem, in: session, allSessions: allSessions, policy: policy),
                 ratingsUninformative: CoachingEngine.lifterRatingsUninformative(asOf: session, allSessions: allSessions, policy: policy),
                 isProgressionExempt: isProgressionExempt,
-                loadCap: loadCap
+                loadCap: loadCap,
+                loadBase: UserProfile.loadBase(for: sourceItem.exerciseId, profile: profile)
             ), let topLoad = recommendation.nextTopLoad {
                 // No back-off verdict (e.g. a skipped back-off) but the top set was logged: it writes
                 // its own slot and leaves the back-off slots as carried.
@@ -580,7 +583,9 @@ struct PlanMemoryEngine {
         ) { top = load }
         guard backOff != nil || top != nil else { return }
         Self.applyPropagatedLoad(backOff, top: top, to: targetItem)
-        Self.enforceMax(on: targetItem, profile: currentProfile(), customExercises: customExercises)
+        let profile = currentProfile()
+        Self.alignToBase(on: targetItem, profile: profile, step: loadIncrement, unit: profile?.loadUnit ?? .lb)
+        Self.enforceMax(on: targetItem, profile: profile, customExercises: customExercises)
         // planEdited intentionally left false — this is an automatic write.
     }
 
@@ -649,7 +654,8 @@ struct PlanMemoryEngine {
             isProgressionExempt: isProgressionExempt,
             loadCap: CoachingEngine.LoadCap.resolve(
                 for: sourceItem, in: session, allSessions: allSessions, profile: currentProfile(), customExercises: customExercises
-            )
+            ),
+            loadBase: UserProfile.loadBase(for: sourceItem.exerciseId, profile: currentProfile())
         ), let topLoad = recommendation.nextTopLoad else {
             return .skip("no top-set load (pain flag, no baseline or flagged top-of-range)")
         }
@@ -738,7 +744,8 @@ struct PlanMemoryEngine {
             isProgressionExempt: isProgressionExempt,
             loadCap: CoachingEngine.LoadCap.resolve(
                 for: sourceItem, in: session, allSessions: allSessions, profile: currentProfile(), customExercises: customExercises
-            )
+            ),
+            loadBase: UserProfile.loadBase(for: sourceItem.exerciseId, profile: currentProfile())
         ), let recommendedLoad = recommendation.nextSuggestedLoad else {
             return .skip("no recommendation load (pain flag, no baseline or flagged top-of-range)")
         }
@@ -750,6 +757,17 @@ struct PlanMemoryEngine {
 
     private func currentProfile() -> UserProfile? {
         try? context.fetch(FetchDescriptor<UserProfile>()).first
+    }
+
+    /// Snaps every plan-written load of `target` to the lifter's per-exercise base grid (base plus whole steps: a 31 lb Smith bar with a
+    /// 5 lb step gives 36, 41, 46), so a load carried forward is one the bar can be loaded to. A no-op without a base (the default), so
+    /// the coach's numbers are untouched; zero and bodyweight slots stay as they are. Runs before `enforceMax`.
+    static func alignToBase(on target: SessionItem, profile: UserProfile?, step: Double, unit: LoadUnit) {
+        let base = UserProfile.loadBase(for: target.exerciseId, profile: profile)
+        guard base > 0, step > 0 else { return }
+        func snap(_ v: Double) -> Double { LoadBaseGrid.snap(v, base: base, step: step, unit: unit) }
+        if target.suggestedLoad > 0 { target.suggestedLoad = snap(target.suggestedLoad) }
+        if target.plannedLoadsBySet.contains(where: { $0 > 0 }) { target.plannedLoadsBySet = target.plannedLoadsBySet.map(snap) }
     }
 
     /// Caps every plan-written load of `target` (suggested + every per-set slot, both roles) at the lifter's max

@@ -209,7 +209,7 @@ enum SessionItemEditService {
     /// Why a candidate may not be edited: the block is not the active one, or the session is not a
     /// clean planned session.
     private static func safetyRefusal(meso: MesoBlock, session: Session) -> RefusalReason? {
-        if meso.status != .active { return .inactiveMeso }
+        if meso.status != .active && meso.status != .draft { return .inactiveMeso }   // a scheduled block is editable
         if !SessionEditSafety.isSafeToModify(session) { return .unsafe }
         return nil
     }
@@ -2209,7 +2209,8 @@ extension SessionItemEditService {
     private static func roundedForUnit(_ load: Double, item: SessionItem, plan unit: LoadUnit, increment: Double,
                                        profile: UserProfile?, custom: [CustomExercise]) -> Double {
         guard load > 0 else { return load }
-        let rounded = UnitAwareRounding.round(load, increment: increment, unit: unit, mode: .nearest)
+        let rounded = UnitAwareRounding.round(load, increment: increment, unit: unit, mode: .nearest,
+                                              base: UserProfile.loadBase(for: item.exerciseId, profile: profile))
         return UserProfile.clampedLoad(rounded, exerciseId: item.exerciseId, profile: profile, customExercises: custom)
     }
 

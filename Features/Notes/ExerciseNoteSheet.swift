@@ -50,6 +50,7 @@ struct ExerciseNoteSheet: View {
                         onCleared: { offeredCap = nil; clampPlan = nil; clampError = nil }
                     )
                     LoadStepRow(profile: profile, exerciseId: exerciseId)
+                    LoadBaseRow(profile: profile, exerciseId: exerciseId)
 
                     if let plan = clampPlan {
                         MaxLoadClampPrompt(
@@ -375,6 +376,52 @@ private struct LoadStepRow: View {
         let trimmed = raw.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: ".")
         if trimmed.isEmpty { profile.setLoadStep(nil, exerciseId: exerciseId) }
         else if let v = Double(trimmed), v > 0 { profile.setLoadStep(v, exerciseId: exerciseId) }
+        else { return }
+        try? modelContext.save()
+    }
+}
+
+
+/// "Base weight": what the empty rig of this lift weighs (a Smith bar, 31 lb). Plan-written loads of the lift then land on the base plus
+/// a whole number of steps, so they can be loaded. Empty = no base (plain steps from zero). Stored on the profile like the load step.
+private struct LoadBaseRow: View {
+    @Environment(\.modelContext) private var modelContext
+    @Environment(\.loadUnit) private var unit
+    let profile: UserProfile
+    let exerciseId: String
+
+    @State private var text: String = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text("Base weight")
+                    .font(.subheadline)
+                Spacer()
+                TextField("0", text: $text)
+                    .keyboardType(.decimalPad)
+                    .multilineTextAlignment(.trailing)
+                    .frame(maxWidth: 90)
+                    .textFieldStyle(.roundedBorder)
+                    .onChange(of: text) { _, newValue in commit(newValue) }
+                Text(unit.label).foregroundStyle(.secondary)
+            }
+            Text("The empty bar or rig (a Smith bar is 31 lb). Loads the plan writes for this lift are the base plus whole steps. Empty means none.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 8)
+        .onAppear {
+            let own = UserProfile.loadBase(for: exerciseId, profile: profile)
+            if own > 0 { text = LoadFormatter(unit: unit).number(own) }
+        }
+    }
+
+    private func commit(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: ".")
+        if trimmed.isEmpty { profile.setLoadBase(nil, exerciseId: exerciseId) }
+        else if let v = Double(trimmed), v >= 0 { profile.setLoadBase(v, exerciseId: exerciseId) }
         else { return }
         try? modelContext.save()
     }

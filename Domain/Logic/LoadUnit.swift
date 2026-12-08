@@ -109,21 +109,25 @@ enum UnitAwareRounding {
     /// Share of one increment (not of the load) that counts as "a near miss" for `.nearMissDown`.
     static let nearMissFraction = 0.2
 
-    static func round(_ storedLb: Double, increment: Double, unit: LoadUnit, mode: Mode = .nearest) -> Double {
+    /// `base`: the weight of the empty rig, in `unit` (a Smith bar). The result is `base` plus a whole number of increments, so it can be
+    /// loaded; 0 (the default) is the plain grid. A load below the base is not a loadable plan and is returned as it was.
+    static func round(_ storedLb: Double, increment: Double, unit: LoadUnit, mode: Mode = .nearest, base: Double = 0) -> Double {
         guard increment > 0 else { return storedLb }
         let x = unit.fromStoredLb(storedLb)
+        guard base <= 0 || x >= base else { return storedLb }
+        let y = x - max(base, 0)
         let r: Double
         switch mode {
         case .nearest:
-            r = (x / increment).rounded() * increment
+            r = (y / increment).rounded() * increment
         case .down:
-            r = ((x / increment) + 1e-9).rounded(.down) * increment
+            r = ((y / increment) + 1e-9).rounded(.down) * increment
         case .nearMissDown:
-            let floored = ((x / increment) + 1e-9).rounded(.down) * increment
+            let floored = ((y / increment) + 1e-9).rounded(.down) * increment
             let next = floored + increment
-            r = next - x < nearMissFraction * increment - 1e-9 ? next : floored
+            r = next - y < nearMissFraction * increment - 1e-9 ? next : floored
         }
-        return unit.toStoredLb(r)
+        return unit.toStoredLb(r + max(base, 0))
     }
 
     /// A warm-up ramp load: barbell ramps step by the coarse default (lb 5, kg 2.5), dumbbell / machine / cable by the
@@ -177,5 +181,16 @@ enum UnitAwareRounding {
     static func increment(fromLb lbStep: Double, unit: LoadUnit) -> Double {
         guard unit == .kg, lbStep > 0 else { return lbStep }
         return max(1.25, ((lbStep * LoadUnit.kgPerLb) / 1.25).rounded() * 1.25)
+    }
+}
+
+
+/// The per-exercise base-weight grid (a Smith bar of 31 lb with a 5 lb step: 36, 41, 46). One definition for every writer of a next
+/// load: carry-forward's `PlanMemoryEngine.alignToBase` and the coach's own recommendation (so its message and the written load agree).
+/// No base (0) or no step: the value is returned unchanged.
+enum LoadBaseGrid {
+    static func snap(_ value: Double, base: Double, step: Double, unit: LoadUnit) -> Double {
+        guard base > 0, step > 0, value > 0 else { return value }
+        return UnitAwareRounding.round(value, increment: step, unit: unit, mode: .nearest, base: base)
     }
 }

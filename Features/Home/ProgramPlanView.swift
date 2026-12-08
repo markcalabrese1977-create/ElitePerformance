@@ -126,6 +126,12 @@ struct ProgramPlanView: View {
                             .padding(.top, 6)
                     }
 
+                    if let block = activeMesoBlock {
+                        NavigationLink { SetsPerMuscleView(block: block) } label: {
+                            Label("Sets per muscle", systemImage: "chart.bar.doc.horizontal").font(.caption)
+                        }
+                    }
+
                     if onViewMesoSummary != nil {
                         Button {
                             onViewMesoSummary?()
@@ -145,6 +151,8 @@ struct ProgramPlanView: View {
 
     private var content: some View {
         List {
+            ScheduledBlockSection()
+
             if activeBlockName != nil {
                 activeBlockHeaderSection
             }

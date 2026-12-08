@@ -50,6 +50,8 @@ struct ContentView: View {
                 SyncFieldBackfillService.runIfNeeded(in: modelContext)
                 AppStateBridge.importFromUserDefaultsIfNeeded(in: modelContext)
                 AppStateBridge.restoreUserDefaultsFromAppStateIfAvailable(in: modelContext)
+                // A block scheduled ahead starts on its start day (no-op when none is due).
+                ScheduledBlockService.activateIfDue(context: modelContext)
 
                 // First launch behavior: if there are no sessions yet, show onboarding
                 if sessions.isEmpty && !RestoreActivity.inProgress {
@@ -61,6 +63,7 @@ struct ContentView: View {
             }
             .onChange(of: scenePhase) { phase in
                 if phase == .active {
+                    ScheduledBlockService.activateIfDue(context: modelContext)
                     requestHealthKitAccessIfNeeded()
                     AutoBackupService.shared.foregrounded(container: modelContext.container)
                 }

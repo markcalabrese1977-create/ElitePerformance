@@ -75,7 +75,7 @@ enum DeloadRule {
         guard let rirLoad = HistorySeedLoad.load(
             for: exerciseId, goalReps: repMin, targetRIR: rir, in: sessions,
             loadIncrement: step, unit: unit, bodyWeight: profile?.bodyWeight, customExercises: customExercises,
-            referenceDate: referenceDate
+            referenceDate: referenceDate, base: UserProfile.loadBase(for: exerciseId, profile: profile)
         ), rirLoad > 0 else {
             return Sizing(load: 0, basis: .noHistory, workingLoad: latestWorkingLoad(for: exerciseId, in: sessions), rirLoad: nil, capLoad: nil)
         }
@@ -83,7 +83,8 @@ enum DeloadRule {
             let load = UserProfile.clampedLoad(rirLoad, exerciseId: exerciseId, profile: profile, customExercises: customExercises)
             return Sizing(load: load, basis: .rir, workingLoad: nil, rirLoad: rirLoad, capLoad: nil)
         }
-        let cap = UnitAwareRounding.round(working * workingLoadShare, increment: step, unit: unit, mode: .down)
+        let cap = UnitAwareRounding.round(working * workingLoadShare, increment: step, unit: unit, mode: .down,
+                                          base: UserProfile.loadBase(for: exerciseId, profile: profile))
         let chosen = min(rirLoad, cap)
         let load = UserProfile.clampedLoad(chosen, exerciseId: exerciseId, profile: profile, customExercises: customExercises)
         return Sizing(load: load, basis: cap < rirLoad ? .cap : .rir, workingLoad: working, rirLoad: rirLoad, capLoad: cap)

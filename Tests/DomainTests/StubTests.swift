@@ -5132,6 +5132,448 @@ final class PreparedWaveProgramTests: XCTestCase {
         XCTAssertEqual(Set(try ctx.fetch(FetchDescriptor<Session>()).filter { $0.skippedAt != nil && $0.skippedAt == noon }.compactMap(\.id)), skipIDs, "exactly those three carry the new skippedAt")
     }
 
+    // MARK: Scheduled block (a draft that waits for its start day)
+
+    private func envPath(_ name: String) throws -> String {
+        guard let v = ProcessInfo.processInfo.environment[name] else { throw XCTSkip("set TEST_RUNNER_\(name)") }
+        return v
+    }
+
+    private func blockLines(_ ctx: ModelContext, status: MesoStatus = .active) throws -> [String] {
+        let b = try XCTUnwrap(try ctx.fetch(FetchDescriptor<MesoBlock>()).first { $0.name == PreparedWaveProgram.name && $0.status == status })
+        return b.sessions.sorted { ($0.date, $0.weekIndex) < ($1.date, $1.weekIndex) }.flatMap { s in
+            s.items.sorted { $0.order < $1.order }.map { i in
+                "\(s.date.timeIntervalSince1970)|\(s.weekIndex)|\(s.dayLabel ?? "-")|\(i.exerciseId.hasPrefix("custom_") ? (i.exerciseNameSnapshot ?? "?") : i.exerciseId)|\(i.waveRaw ?? "-")|\(i.targetSets)|\(i.repMin ?? -1)-\(i.repMax ?? -1)|\(i.targetRIR)|\(i.suggestedLoad)|\(i.plannedLoadsBySet)"
+            }
+        }
+    }
+
+    func test_schedule_leavesTheCurrentBlockUntouched_andActivationOnTheStartDay_doesTheSixThings() throws {
+        let ctx = try makeContext()
+        let cal = Calendar.current
+        let start1 = friday(after: Date(), weeks: 1)
+        let start2 = friday(after: Date(), weeks: 3)
+        try PreparedProgramSeeder.apply(startDate: start1, deloadFirst: false, context: ctx)
+        let blockA = try XCTUnwrap(try ctx.fetch(FetchDescriptor<MesoBlock>()).first { $0.status == .active })
+        let before = Dictionary(uniqueKeysWithValues: blockA.sessions.map { ($0.id!, fingerprint($0)) })
+        let appStart = try ctx.fetch(FetchDescriptor<AppState>()).first?.activeMesoStartDate
+
+        // Scheduling twice leaves ONE draft, the current block as it was, and no empty block anywhere.
+        try PreparedProgramSeeder.schedule(startDate: start2, deloadFirst: true, context: ctx)
+        try PreparedProgramSeeder.schedule(startDate: start2, deloadFirst: false, context: ctx)
+        let blocks = try ctx.fetch(FetchDescriptor<MesoBlock>())
+        XCTAssertEqual(blocks.filter { $0.status == .draft }.count, 1)
+        XCTAssertEqual(blocks.filter { $0.status == .active }.count, 1)
+        XCTAssertTrue(blocks.allSatisfy { !$0.sessions.isEmpty }, "no empty block")
+        XCTAssertEqual(blockA.status, .active)
+        XCTAssertEqual(Dictionary(uniqueKeysWithValues: blockA.sessions.map { ($0.id!, fingerprint($0)) }), before, "the current block is untouched")
+        XCTAssertEqual(try ctx.fetch(FetchDescriptor<AppState>()).first?.activeMesoStartDate, appStart)
+        let draft = try XCTUnwrap(ScheduledBlockService.draft(in: ctx))
+        XCTAssertEqual(draft.sessions.count, 72)
+        XCTAssertEqual(draft.startDate, start2)
+
+        // Not due yet: nothing happens.
+        XCTAssertEqual(ScheduledBlockService.activateIfDue(context: ctx, now: cal.date(byAdding: .day, value: -1, to: start2)!).outcome, .none)
+        XCTAssertEqual(draft.status, .draft)
+
+        // A hand edit on the draft wins at activation.
+        let edited = try XCTUnwrap(draft.sessions.sorted { $0.date < $1.date }.first?.items.sorted { $0.order < $1.order }.first)
+        edited.suggestedLoad = 123; edited.plannedLoadsBySet = [123, 123, 123, 123]; edited.planEdited = true
+        let pastPlanned = blockA.sessions.filter { $0.date < start2 && $0.status == .planned }
+        let laterPlanned = Set(blockA.sessions.filter { cal.startOfDay(for: $0.date) >= start2 }.compactMap(\.id))
+        XCTAssertFalse(pastPlanned.isEmpty); XCTAssertFalse(laterPlanned.isEmpty)
+
+        let at = cal.date(byAdding: .hour, value: 8, to: start2)!
+        let r = ScheduledBlockService.activateIfDue(context: ctx, now: at)
+        XCTAssertEqual(r.outcome, .activated)
+        XCTAssertTrue(r.notice?.contains("\(pastPlanned.count) unfinished sessions") == true, r.notice ?? "nil")
+        XCTAssertEqual(draft.status, .active)
+        XCTAssertEqual(blockA.status, .archived)
+        XCTAssertTrue(pastPlanned.allSatisfy { $0.skippedAt == at }, "past-dated unfinished sessions are skipped")
+        XCTAssertTrue(laterPlanned.isDisjoint(with: Set(try ctx.fetch(FetchDescriptor<Session>()).compactMap(\.id))), "the old block's planned sessions from the start day are gone")
+        XCTAssertEqual(edited.suggestedLoad, 123, "a hand edit wins"); XCTAssertEqual(edited.plannedLoadsBySet, [123, 123, 123, 123])
+        XCTAssertEqual(try ctx.fetch(FetchDescriptor<AppState>()).first?.activeMesoStartDate, start2)
+        XCTAssertEqual(ScheduledBlockService.activateIfDue(context: ctx, now: at).outcome, .none, "idempotent")
+        XCTAssertNil(ScheduledBlockService.draft(in: ctx))
+        ScheduledBlockService.dismissNotice()
+    }
+
+    func test_activation_waitsForAStartedSession_andChangesNothing() throws {
+        let ctx = try makeContext()
+        let cal = Calendar.current
+        let start1 = friday(after: Date(), weeks: 1), start2 = friday(after: Date(), weeks: 3)
+        try PreparedProgramSeeder.apply(startDate: start1, deloadFirst: false, context: ctx)
+        try PreparedProgramSeeder.schedule(startDate: start2, deloadFirst: false, context: ctx)
+        let blockA = try XCTUnwrap(try ctx.fetch(FetchDescriptor<MesoBlock>()).first { $0.status == .active })
+        let busy = try XCTUnwrap(blockA.sessions.filter { $0.date < start2 }.sorted { $0.date < $1.date }.last)
+        busy.status = .inProgress
+        let before = try ctx.fetch(FetchDescriptor<Session>()).map { fingerprint($0) + "|\($0.skippedAt != nil)" }.sorted()
+        let r = ScheduledBlockService.activateIfDue(context: ctx, now: cal.date(byAdding: .hour, value: 8, to: start2)!)
+        XCTAssertEqual(r.outcome, .waiting)
+        XCTAssertTrue(r.notice?.contains("started or has logged") == true)
+        XCTAssertEqual(try ctx.fetch(FetchDescriptor<Session>()).map { fingerprint($0) + "|\($0.skippedAt != nil)" }.sorted(), before)
+        XCTAssertEqual(blockA.status, .active); XCTAssertEqual(ScheduledBlockService.draft(in: ctx)?.status, .draft)
+    }
+
+    /// The skip notice appears, counts exactly the sessions it skipped, and activation touches only the block being archived: another
+    /// archived block, a maintenance block and a block-less session keep every session, date and skip flag.
+    func test_activation_skipNotice_andTouchesOnlyTheBlockBeingArchived() throws {
+        let ctx = try makeContext()
+        let cal = Calendar.current
+        let start1 = friday(after: Date(), weeks: 1), start2 = friday(after: Date(), weeks: 3)
+        try PreparedProgramSeeder.apply(startDate: start1, deloadFirst: false, context: ctx)
+        try PreparedProgramSeeder.schedule(startDate: start2, deloadFirst: false, context: ctx)
+        let blockA = try XCTUnwrap(try ctx.fetch(FetchDescriptor<MesoBlock>()).first { $0.status == .active })
+        // Bystanders dated after the start: an older archived block, a maintenance block, a session with no block.
+        let after = cal.date(byAdding: .day, value: 10, to: start2)!
+        func planned(_ label: String, block: MesoBlock?) -> Session {
+            let item = SessionItem(order: 1, exerciseId: "t_bar_row", exerciseNameSnapshot: "T-Bar Row", targetReps: 8, targetSets: 3, targetRIR: 2, suggestedLoad: 100)
+            let s = Session(date: after, status: .planned, readinessStars: 0, weekIndex: 1, dayLabel: label, items: [item])
+            s.meso = block; ctx.insert(s); return s
+        }
+        let old = MesoBlock(name: "Old", startDate: cal.date(byAdding: .day, value: -90, to: Date())!, status: .archived, totalWeeks: 4)
+        let maint = MesoBlock(name: "Maint", startDate: start1, status: .archived, totalWeeks: 4); maint.isMaintenance = true
+        ctx.insert(old); ctx.insert(maint)
+        let bystanders = [planned("Old", block: old), planned("Maint", block: maint), planned("None", block: nil)]
+        try ctx.save()
+        let bystanderState = bystanders.map { fingerprint($0) + "|\($0.skippedAt != nil)" }
+        let willSkip = blockA.sessions.filter { $0.status == .planned && $0.skippedAt == nil && cal.startOfDay(for: $0.date) < start2 }.count
+        XCTAssertGreaterThan(willSkip, 0)
+        ScheduledBlockService.dismissNotice()
+        let r = ScheduledBlockService.activateIfDue(context: ctx, now: cal.date(byAdding: .hour, value: 8, to: start2)!)
+        XCTAssertEqual(r.outcome, .activated)
+        XCTAssertEqual(r.notice, "\(PreparedWaveProgram.name) started. \(willSkip) unfinished session\(willSkip == 1 ? "" : "s") from your last block \(willSkip == 1 ? "was" : "were") skipped.")
+        XCTAssertEqual(ScheduledBlockService.pendingNotice, r.notice, "the Program tab shows this line")
+        let skipped = try ctx.fetch(FetchDescriptor<Session>()).filter { $0.skippedAt != nil }
+        XCTAssertEqual(skipped.count, willSkip)
+        XCTAssertTrue(skipped.allSatisfy { $0.meso?.persistentModelID == blockA.persistentModelID }, "only the archived block's sessions are skipped")
+        XCTAssertEqual(bystanders.map { fingerprint($0) + "|\($0.skippedAt != nil)" }, bystanderState, "other blocks and block-less sessions are untouched")
+        XCTAssertTrue(bystanders.allSatisfy { !$0.isDeleted && $0.modelContext != nil })
+        ScheduledBlockService.dismissNotice()
+    }
+
+    func test_whileADraftWaits_loadNow_replace_andNextMeso_refuse_andSayWhich() throws {
+        let ctx = try makeContext()
+        let start1 = friday(after: Date(), weeks: 1), start2 = friday(after: Date(), weeks: 3)
+        try PreparedProgramSeeder.apply(startDate: start1, deloadFirst: false, context: ctx)
+        try PreparedProgramSeeder.schedule(startDate: start2, deloadFirst: false, context: ctx)
+        XCTAssertThrowsError(try PreparedProgramSeeder.apply(startDate: friday(after: Date(), weeks: 2), deloadFirst: false, context: ctx)) {
+            XCTAssertTrue($0.localizedDescription.contains("scheduled block is waiting: \(PreparedWaveProgram.name)"), $0.localizedDescription)
+        }
+        XCTAssertThrowsError(try DUPProgramReplaceService.replacePlannedProgram(startDate: start2, trainingWeekdays: PreparedWaveProgram.trainingWeekdays, context: ctx)) {
+            XCTAssertTrue($0.localizedDescription.contains("scheduled block is waiting"))
+        }
+        let blockA = try XCTUnwrap(try ctx.fetch(FetchDescriptor<MesoBlock>()).first { $0.status == .active })
+        let plan = SessionItemEditService.planNextMeso(meso: blockA, name: "Next", startDate: start2, endOldMesoNow: true, context: ctx)
+        XCTAssertTrue(plan.refusals.contains { if case .scheduledBlockWaiting(let w) = $0 { return w.contains(PreparedWaveProgram.name) } else { return false } })
+        XCTAssertEqual(try ctx.fetch(FetchDescriptor<MesoBlock>()).count, 2, "nothing was replaced")
+    }
+
+    /// A scheduled block survives a backup and a restore: status, start date, every session, item and load.
+    func test_scheduledBlock_roundTripsThroughABackup() throws {
+        let source = ModelContext(try BackupTestSupport.makeContainer())
+        let start1 = friday(after: Date(), weeks: 1), start2 = friday(after: Date(), weeks: 3)
+        try PreparedProgramSeeder.apply(startDate: start1, deloadFirst: false, context: source)
+        try PreparedProgramSeeder.schedule(startDate: start2, deloadFirst: false, context: source)
+        let want = try blockLines(source, status: .draft)
+        let fresh = try BackupTestSupport.makeContainer()
+        try BackupTestSupport.restore(from: source, into: fresh)
+        let ctx = ModelContext(fresh)
+        let draft = try XCTUnwrap(ScheduledBlockService.draft(in: ctx))
+        XCTAssertEqual(draft.startDate, start2); XCTAssertEqual(draft.sessions.count, 72)
+        XCTAssertEqual(try blockLines(ctx, status: .draft), want)
+        XCTAssertEqual(try ctx.fetch(FetchDescriptor<MesoBlock>()).filter { $0.status == .active }.count, 1)
+    }
+
+    func test_scheduledBlock_isInvisibleToTodayAndTheLaunchPasses() throws {
+        let ctx = try makeContext()
+        let start1 = friday(after: Date(), weeks: 1), start2 = friday(after: Date(), weeks: 3)
+        try PreparedProgramSeeder.apply(startDate: start1, deloadFirst: false, context: ctx)
+        try PreparedProgramSeeder.schedule(startDate: start2, deloadFirst: false, context: ctx)
+        func everything() throws -> [String] {
+            try ctx.fetch(FetchDescriptor<Session>()).map { fingerprint($0) + "|\($0.meso?.status.rawValue ?? "-")" }.sorted()
+        }
+        let before = try everything()
+        for b in StartupBackfills.registered { b.run(ctx) }
+        XCTAssertEqual(try everything(), before, "no launch pass touches a planned session of the current or the scheduled block")
+        let drafts = try ctx.fetch(FetchDescriptor<Session>()).filter { $0.meso?.status == .draft }
+        XCTAssertEqual(drafts.count, 72)
+    }
+
+    /// Mark's Dec 8 08:59 backup: schedule Friday's block on Tuesday; nothing in the store changes; on Friday morning the activation
+    /// produces the block the old immediate seed gives (line for line), the past sessions are skipped, the replaced ones are gone.
+    func test_dec8Backup_scheduleThenActivate_equalsTheFridayMorningSeed_andChangesNothingElse() throws {
+        let path = try envPath("EP_MARK_1208")
+        EffortTracking.mode = .detailed
+        let cal = Calendar.current
+        let start = cal.date(from: DateComponents(year: 2026, month: 12, day: 11))!
+        let tuesday = cal.date(from: DateComponents(year: 2026, month: 12, day: 8, hour: 12))!
+        let friMorning = cal.date(from: DateComponents(year: 2026, month: 12, day: 11, hour: 8))!
+        let ref = try makeContext()
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: ref.container)
+        try PreparedProgramSeeder.apply(startDate: start, deloadFirst: false, context: ref, now: friMorning)
+        let reference = try blockLines(ref)
+
+        let ctx = try makeContext()
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: ctx.container)
+        func store() throws -> [UUID: String] {
+            Dictionary(uniqueKeysWithValues: try ctx.fetch(FetchDescriptor<Session>()).map { ($0.id!, fingerprint($0) + "|skipped=\($0.skippedAt != nil)") })
+        }
+        let before = try store()
+        let oldBlockCount = try ctx.fetch(FetchDescriptor<MesoBlock>()).count
+        try PreparedProgramSeeder.schedule(startDate: start, deloadFirst: false, context: ctx, now: tuesday)
+        let draftIDs = Set(try XCTUnwrap(ScheduledBlockService.draft(in: ctx)).sessions.compactMap(\.id))
+        let afterSchedule = try store()
+        for (id, was) in before { XCTAssertEqual(afterSchedule[id], was, "scheduling changes no existing session") }
+        XCTAssertEqual(Set(afterSchedule.keys).subtracting(draftIDs), Set(before.keys))
+        XCTAssertEqual(try ctx.fetch(FetchDescriptor<MesoBlock>()).count, oldBlockCount + 1)
+        XCTAssertEqual(try blockLines(ctx, status: .draft).count, reference.count)
+
+        ScheduledBlockService.activationRule = .current   // this test pins the activation to the old immediate seed; the mixed rule has its own test
+        defer { ScheduledBlockService.activationRule = .mixed }
+        let oldActive = try XCTUnwrap(try ctx.fetch(FetchDescriptor<MesoBlock>()).first { $0.status == .active })
+        let willSkip = Set(oldActive.sessions.filter { $0.status == .planned && $0.skippedAt == nil && cal.startOfDay(for: $0.date) < start }.compactMap(\.id))
+        let willDelete = Set(oldActive.sessions.filter { $0.status == .planned && cal.startOfDay(for: $0.date) >= start }.compactMap(\.id))
+        let r = ScheduledBlockService.activateIfDue(context: ctx, now: friMorning)
+        XCTAssertEqual(r.outcome, .activated, r.notice ?? "")
+        XCTAssertEqual(try blockLines(ctx), reference, "the activated block is the Friday-morning seed, line for line")
+        let after = try store()
+        for (id, was) in before {
+            if willDelete.contains(id) { XCTAssertNil(after[id]); continue }
+            if willSkip.contains(id) { XCTAssertEqual(after[id], was.replacingOccurrences(of: "skipped=false", with: "skipped=true")); continue }
+            XCTAssertEqual(after[id], was, "nothing else changes")
+        }
+        XCTAssertEqual(oldActive.status, .archived)
+        print("RPT scheduleThenActivate: skipped \(willSkip.count), deleted \(willDelete.count), notice: \(r.notice ?? "-")")
+        ScheduledBlockService.dismissNotice()
+    }
+
+    /// The mixed opening-load rule at activation: a progressing lift is sized by RIR alone; plateaued and no-verdict lifts are as before.
+    func test_activation_mixedRule_dropsTheFactorForProgressingLiftsOnly() throws {
+        let path = try envPath("EP_MARK_1208")
+        EffortTracking.mode = .detailed
+        let cal = Calendar.current
+        let start = cal.date(from: DateComponents(year: 2026, month: 12, day: 11))!
+        let friMorning = cal.date(from: DateComponents(year: 2026, month: 12, day: 11, hour: 8))!
+        let ref = try makeContext()
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: ref.container)
+        try PreparedProgramSeeder.apply(startDate: start, deloadFirst: false, context: ref, now: friMorning)
+        let reference = try blockLines(ref)
+        let ctx = try makeContext()
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: ctx.container)
+        try PreparedProgramSeeder.schedule(startDate: start, deloadFirst: false, context: ctx, now: cal.date(from: DateComponents(year: 2026, month: 12, day: 8, hour: 12))!)
+        XCTAssertEqual(ScheduledBlockService.activationRule, .mixed)
+        XCTAssertEqual(ScheduledBlockService.activateIfDue(context: ctx, now: friMorning).outcome, .activated)
+        let got = try blockLines(ctx)
+        XCTAssertEqual(got.count, reference.count)
+        var changed: [String: (Double, Double)] = [:]
+        for (g, r) in zip(got, reference) where g != r {
+            let a = g.split(separator: "|").map(String.init), b = r.split(separator: "|").map(String.init)
+            XCTAssertEqual(Array(a[0..<8]), Array(b[0..<8]), "only loads differ")
+            let ga = Double(a[8])!, rb = Double(b[8])!
+            XCTAssertGreaterThan(ga, rb, "the mixed rule opens higher, never lower: \(a[3])")
+            changed["\(a[3]) wk\(a[1]) \(a[2])"] = (rb, ga)
+        }
+        for name in ["decline_bench_press", "t_bar_row", "cable_tricep_rope_pushdown"] {
+            XCTAssertTrue(changed.keys.contains { key in key.hasPrefix(name) }, "\(name) opens higher")
+        }
+        let plateaued = ["Seated Leg Curl", "seated_leg_curl", "Smith Incline Bench Press", "hammer_curl", "dumbbell_lateral_raise"]
+        XCTAssertTrue(changed.keys.allSatisfy { k in !plateaued.contains { k.hasPrefix($0) } }, "plateaued lifts keep their reduction")
+        print("RPT mixedRule: \(changed.count) item groups open higher: " + changed.sorted { $0.key < $1.key }.prefix(12).map { "\($0.key) \($0.value.0)->\($0.value.1)" }.joined(separator: "; "))
+    }
+
+    // MARK: Base weight (a Smith bar) in rounding
+
+    func test_rounding_withABase_landsOnBasePlusWholeSteps_andBaseZeroIsTheOldGrid() {
+        for x in stride(from: 20.0, through: 640.0, by: 3.7) {
+            for mode in [UnitAwareRounding.Mode.nearest, .down, .nearMissDown] {
+                XCTAssertEqual(UnitAwareRounding.round(x, increment: 5, unit: .lb, mode: mode, base: 0), UnitAwareRounding.round(x, increment: 5, unit: .lb, mode: mode), "base 0 is the plain grid")
+                XCTAssertEqual(UnitAwareRounding.round(x, increment: 2.5, unit: .kg, mode: mode, base: 0), UnitAwareRounding.round(x, increment: 2.5, unit: .kg, mode: mode))
+            }
+        }
+        for x in stride(from: 40.0, through: 640.0, by: 1.3) {
+            for mode in [UnitAwareRounding.Mode.nearest, .down, .nearMissDown] {
+                let r = UnitAwareRounding.round(x, increment: 5, unit: .lb, mode: mode, base: 31)
+                XCTAssertEqual((r - 31).truncatingRemainder(dividingBy: 5), 0, accuracy: 1e-9, "\(x) \(mode) -> \(r)")
+                XCTAssertLessThanOrEqual(abs(r - x), 5.0 + 1e-9)
+            }
+        }
+        XCTAssertEqual(UnitAwareRounding.round(233.4, increment: 5, unit: .lb, mode: .down, base: 31), 231)
+        XCTAssertEqual(UnitAwareRounding.round(230, increment: 5, unit: .lb, mode: .nearest, base: 31), 231)
+        XCTAssertEqual(UnitAwareRounding.round(20, increment: 5, unit: .lb, mode: .down, base: 31), 20, "below the bar: left as it was")
+    }
+
+    /// Mark's 11:21 block: with no base nothing moves on a re-size; with a 31 lb base on his Smith lifts their loads land on 31 + 5k.
+    func test_openingLoads_withASmithBase_areLoadable_andNoBaseChangesNothing() throws {
+        let path = try envPath("EP_MARK_1121")
+        EffortTracking.mode = .detailed
+        let cal = Calendar.current
+        let now = cal.date(from: DateComponents(year: 2026, month: 12, day: 8, hour: 12))!
+        let ctx = try makeContext()
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: ctx.container)
+        let block = try XCTUnwrap(try ctx.fetch(FetchDescriptor<MesoBlock>()).first { $0.name == PreparedWaveProgram.name && $0.status == .active })
+        let previous = PreviousBlock.resolve(excluding: block, in: ctx)
+        let before = try blockLines(ctx)
+        PreparedProgramSeeder.sizeOpeningLoads(of: block, previous: previous, context: ctx, now: now)
+        let resized = try blockLines(ctx)
+        let diffs = zip(resized, before).filter { $0 != $1 }
+        for (a, b) in diffs.prefix(6) { print("RPT RESIZEDIFF\n  before \(b)\n  after  \(a)") }
+        XCTAssertEqual(diffs.count, 0, "no base: a re-size reproduces the seeded block")
+
+        let profile = try XCTUnwrap(try ctx.fetch(FetchDescriptor<UserProfile>()).first)
+        let customs = try ctx.fetch(FetchDescriptor<CustomExercise>())
+        let smith = customs.filter { $0.name.hasPrefix("Smith") || $0.name.contains("Smith Machine") }
+        XCTAssertFalse(smith.isEmpty)
+        for c in smith { profile.setLoadBase(31, exerciseId: c.id) }
+        PreparedProgramSeeder.sizeOpeningLoads(of: block, previous: previous, context: ctx, now: now)
+        var checked = 0
+        for i in block.sessions.flatMap(\.items) where smith.contains(where: { $0.id == i.exerciseId }) && i.suggestedLoad > 31 {
+            XCTAssertEqual((i.suggestedLoad - 31).truncatingRemainder(dividingBy: 5), 0, accuracy: 1e-9, "\(i.exerciseNameSnapshot ?? i.exerciseId) \(i.suggestedLoad)")
+            checked += 1
+        }
+        XCTAssertGreaterThan(checked, 20)
+        let after = try blockLines(ctx)
+        var moved = 0
+        for (a, b) in zip(after, before) where a != b { moved += 1; XCTAssertTrue(smith.contains { a.contains($0.name) }, "only Smith lifts move: \(a.prefix(80))") }
+        print("RPT smithBase: \(checked) Smith items on 31+5k, \(moved) item lines changed")
+    }
+
+    /// The 7 planned sessions with no block (Mar 14 to Apr 15, 2026, from before blocks existed) never reach Today or Upcoming, on any day
+    /// of the block or after it ends on Mar 3, 2027; and a scheduled block's sessions stay out until it is active.
+    func test_today_neverShowsTheBlocklessPlannedSessions_orAScheduledBlock() throws {
+        let path = try envPath("EP_MARK_1121")
+        let cal = Calendar.current
+        let ctx = try makeContext()
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: ctx.container)
+        let all = try ctx.fetch(FetchDescriptor<Session>(sortBy: [SortDescriptor(\Session.date, order: .forward)]))
+        let blockless = all.filter { $0.meso == nil && $0.status == .planned }
+        XCTAssertEqual(blockless.count, 7)
+        XCTAssertEqual(blockless.map { cal.dateComponents([.year, .month, .day], from: $0.date) }.map { "\($0.year!)-\($0.month!)-\($0.day!)" },
+                       ["2026-3-14", "2026-3-15", "2026-3-25", "2026-4-1", "2026-4-13", "2026-4-14", "2026-4-15"])
+        let ids = Set(blockless.map(\.persistentModelID))
+        var day = cal.date(from: DateComponents(year: 2026, month: 12, day: 8))!
+        let end = cal.date(from: DateComponents(year: 2027, month: 5, day: 1))!
+        while day < end {
+            let noon = cal.date(byAdding: .hour, value: 12, to: day)!
+            XCTAssertFalse(TodaySessions.visible(all, now: noon).contains { ids.contains($0.persistentModelID) }, "\(day)")
+            if let t = TodaySessions.today(all, now: noon) { XCTAssertNotNil(t.meso, "Today shows a block's session: \(day)") }
+            day = cal.date(byAdding: .day, value: 1, to: day)!
+        }
+        // After the block ends (Mar 3, 2027) Today is empty, not filled with old sessions.
+        for d in [DateComponents(year: 2027, month: 3, day: 4), DateComponents(year: 2027, month: 3, day: 14), DateComponents(year: 2027, month: 4, day: 15)] {
+            XCTAssertNil(TodaySessions.today(all, now: cal.date(byAdding: .hour, value: 12, to: cal.date(from: d)!)!), "\(d)")
+        }
+        // A scheduled block is invisible until active.
+        try PreparedProgramSeeder.schedule(startDate: cal.date(from: DateComponents(year: 2027, month: 3, day: 5))!, deloadFirst: false, context: ctx,
+                                           now: cal.date(from: DateComponents(year: 2026, month: 12, day: 8, hour: 12))!)
+        let withDraft = try ctx.fetch(FetchDescriptor<Session>())
+        let draftIDs = Set(withDraft.filter { $0.meso?.status == .draft }.map(\.persistentModelID))
+        XCTAssertEqual(draftIDs.count, 72)
+        for d in [DateComponents(year: 2026, month: 12, day: 9), DateComponents(year: 2027, month: 3, day: 5), DateComponents(year: 2027, month: 3, day: 8)] {
+            let noon = cal.date(byAdding: .hour, value: 12, to: cal.date(from: d)!)!
+            XCTAssertFalse(TodaySessions.visible(withDraft, now: noon).contains { draftIDs.contains($0.persistentModelID) })
+            XCTAssertFalse(TodaySessions.upcoming(withDraft, now: noon).contains { draftIDs.contains($0.persistentModelID) })
+        }
+    }
+
+    /// The accidental deload seed (Dec 8 10:29 backup): a second seed now sizes from the real previous block, so it is the Friday seed.
+    func test_secondSeedOnTheAccidentalDeloadBackup_usesTheRealPreviousBlock_andLeavesNoEmptyBlock() throws {
+        let pathA = try envPath("EP_MARK_1208"), pathB = try envPath("EP_MARK_1208B")
+        EffortTracking.mode = .detailed
+        let cal = Calendar.current
+        let start = cal.date(from: DateComponents(year: 2026, month: 12, day: 11))!
+        let morning = cal.date(from: DateComponents(year: 2026, month: 12, day: 11, hour: 8))!
+        let ref = try makeContext()
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: pathA), modelContainer: ref.container)
+        try PreparedProgramSeeder.apply(startDate: start, deloadFirst: false, context: ref, now: morning)
+        let reference = try blockLines(ref)
+        let ctx = try makeContext()
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: pathB), modelContainer: ctx.container)
+        try PreparedProgramSeeder.apply(startDate: start, deloadFirst: false, context: ctx, now: cal.date(from: DateComponents(year: 2026, month: 12, day: 8, hour: 11))!)
+        XCTAssertEqual(try blockLines(ctx), reference, "same loads as the preview, line for line")
+        let blocks = try ctx.fetch(FetchDescriptor<MesoBlock>())
+        XCTAssertEqual(blocks.filter { $0.name == PreparedWaveProgram.name }.count, 1, "no empty archived copy")
+        XCTAssertTrue(blocks.allSatisfy { !$0.sessions.isEmpty })
+        XCTAssertEqual(blocks.filter { $0.status == .active }.count, 1)
+    }
+
+    /// Sets per muscle of Mark's wave block, and the muscles the loader maps.
+    func test_wave_setsPerMuscle_matchTheWeeklyCounts_withTheLoaderMappingItsExercises() throws {
+        let path = try envPath("EP_MARK_1208")
+        EffortTracking.mode = .detailed
+        let cal = Calendar.current
+        let start = cal.date(from: DateComponents(year: 2026, month: 12, day: 11))!
+        let ctx = try makeContext()
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: ctx.container)
+        try PreparedProgramSeeder.schedule(startDate: start, deloadFirst: false, context: ctx, now: cal.date(from: DateComponents(year: 2026, month: 12, day: 8, hour: 12))!)
+        let draft = try XCTUnwrap(ScheduledBlockService.draft(in: ctx))
+        let customs = try ctx.fetch(FetchDescriptor<CustomExercise>())
+        let weeks = BlockSetsPerMuscle.weeks(of: draft, customs: customs)
+        XCTAssertEqual(weeks.count, 12)
+        for w in weeks {
+            let r = Dictionary(uniqueKeysWithValues: BlockSetsPerMuscle.rows(w).filter { $0.direct > 0 }.map { ($0.name, $0.direct) })
+            XCTAssertEqual(r, ["Back": 21, "Chest": 17, "Quads": 13, "Biceps": 10, "Hamstrings": 9, "Triceps": 9, "Calves": 6, "Glutes": 4, "Rear delts": 4, "Side delts": 2], "week \(w.index)")
+            XCTAssertEqual(w.unmappedSets, 0, "week \(w.index): every exercise has a muscle")
+            let weighted = Dictionary(uniqueKeysWithValues: BlockSetsPerMuscle.rows(w).map { ($0.name, $0.weighted) })
+            XCTAssertGreaterThan(weighted["Triceps"] ?? 0, 9, "weighted credits the pressing helpers")
+        }
+        // The three the loader created (they were unmapped before): Smith Machine Bench Press, Single Leg Extension, Supinated DB Curl.
+        for (name, muscle) in [("Smith Machine Bench Press", FineMuscle.chest), ("Single Leg Extension", .quads), ("Supinated DB Curl", .biceps)] {
+            let c = try XCTUnwrap(customs.first { $0.name == name }, name)
+            XCTAssertEqual(c.fineMuscleRaw, muscle.rawValue, name)
+            XCTAssertEqual(c.fineShares?[muscle], 1.0)
+        }
+    }
+
+    /// Alternating Dumbbell Curl and Seated Hammer Curl (Mark's 11:21 customs) agree with the built-in curls they resemble.
+    func test_markCurlCustoms_matchTheirBuiltInTwins() throws {
+        let path = try envPath("EP_MARK_1121")
+        let ctx = try makeContext()
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: ctx.container)
+        let customs = try ctx.fetch(FetchDescriptor<CustomExercise>())
+        let alt = try XCTUnwrap(customs.first { $0.name == "Alternating Dumbbell Curl" }?.fineShares)
+        let seated = try XCTUnwrap(customs.first { $0.name == "Seated Hammer Curl" }?.fineShares)
+        XCTAssertEqual(alt, ExerciseMuscleShares.shares(for: "barbell_curl"), "biceps 1, forearms 0.25 like the barbell curl")
+        XCTAssertEqual(seated, ExerciseMuscleShares.shares(for: "hammer_curl"), "biceps 1, forearms 0.5 like the hammer curl")
+    }
+
+    /// Ship rule: launch passes leave every session, item and load of Mark's 11:21 seeded block, and of Angela's Dec 3 backup, as they were.
+    func test_launchPasses_changeNoPlannedSessionItemOrLoad_onMark1121_andAngela1203() throws {
+        var any = false
+        for (name, key, clockDay) in [("Mark 11:21", "EP_MARK_1121", DateComponents(year: 2026, month: 12, day: 8, hour: 12)),
+                                      ("Angela Dec 3", "EP_ANGELA_1203", DateComponents(year: 2026, month: 12, day: 4, hour: 12))] {
+            guard let path = ProcessInfo.processInfo.environment[key] else { continue }
+            any = true
+            let ctx = try makeContext()
+            _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: ctx.container)
+            let now = Calendar.current.date(from: clockDay)!
+            PlaceholderRefresh.clock = { now }
+            defer { PlaceholderRefresh.clock = { Date() } }
+            // Everything but the coach note: the session, its items, every load (planned and logged).
+            func state() throws -> [String: String] {
+                Dictionary(uniqueKeysWithValues: try ctx.fetch(FetchDescriptor<Session>()).map { s in
+                    let items = s.items.sorted { $0.order < $1.order }.map { i in
+                        "\(i.exerciseId)|\(i.order)|\(i.waveRaw ?? "-")|\(i.targetSets)|\(i.repMin ?? -1)-\(i.repMax ?? -1)|\(i.targetRIR)|\(i.suggestedLoad)|\(i.plannedLoadsBySet)|\(i.plannedRepsBySet)|\(i.actualLoads)|\(i.actualReps)|\(i.actualRIRs)|\(i.planEdited)"
+                    }
+                    return (s.id!.uuidString, "\(s.status.rawValue)|\(s.date.timeIntervalSince1970)|\(s.weekIndex)|\(s.dayLabel ?? "-")|\(s.skippedAt != nil)|" + items.joined(separator: ";"))
+                })
+            }
+            func notes() throws -> [String: String] {
+                Dictionary(uniqueKeysWithValues: try ctx.fetch(FetchDescriptor<Session>()).flatMap { s in s.items.map { ("\(s.id!.uuidString)|\($0.order)", $0.coachNote ?? "-") } })
+            }
+            let before = try state(), notesBefore = try notes()
+            for b in StartupBackfills.registered { b.run(ctx) }
+            ScheduledBlockService.activateIfDue(context: ctx, now: now)
+            let after = try state()
+            XCTAssertEqual(after.count, before.count, "\(name): session count")
+            XCTAssertEqual(after.filter { before[$0.key] != $0.value }.count, 0, "\(name): launch passes change no session, item or load")
+            let noteChanges = try notes().filter { notesBefore[$0.key] != $0.value }
+            print("RPT launch \(name): \(before.count) sessions, no load or item changed; coach notes written by the startup passes: \(noteChanges.count) (\(Set(noteChanges.values).sorted()))")
+            XCTAssertEqual(noteChanges.count, 0, "\(name): the launch pass writes no note on a load it leaves unchanged (\(Set(noteChanges.values)))")
+        }
+        try XCTSkipUnless(any, "set TEST_RUNNER_EP_MARK_1121 / EP_ANGELA_1203")
+    }
+
     /// Skipping never touches a completed, started or logged session: they still refuse.
     func test_skipAndLoad_neverSkipsStartedOrLoggedSessions() throws {
         let ctx = try makeContext()
@@ -5174,4 +5616,79 @@ final class PreparedWaveProgramTests: XCTestCase {
 
     func test_seedOnWorkPhoneBackup_Dec5() throws { try seedOnBackup("EP_WORK_1205", tag: "dec5") }
     func test_seedOnMarkBackup_Dec2() throws { try seedOnBackup("EP_MARK_1202", tag: "dec2") }
+
+    // MARK: - Base weight reaches the loads carry-forward writes
+
+    /// With a base set, the coach's "next" number is the load written forward: base 31, step 5, last load 135 (off the grid) -> 141 in
+    /// the message, in the recommendation and in the target. A hold gives the same agreement (136). With no base, 135 -> 140 as before.
+    func test_coachMessageNext_equalsTheLoadWrittenForward_whenABaseIsSet() throws {
+        let ex = "smith_hip_thrust"
+        func run(last: Double, reps: [Int], base: Double?) throws -> (message: String, rec: Double?, written: Double) {
+            let schema = Schema([Session.self, SessionItem.self, SetLog.self, MesoBlock.self, UserProfile.self, User.self, CustomExercise.self])
+            let ctx = ModelContext(try ModelContainer(for: schema, configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none)))
+            let profile = UserProfile(minLoadIncrement: 5, unit: .lb)
+            if let base { profile.setLoadBase(base, exerciseId: ex) }
+            ctx.insert(profile)
+            let src = SessionItem(order: 1, exerciseId: ex, targetReps: 12, targetSets: 3, targetRIR: 2, suggestedLoad: last,
+                                  waveRaw: "b", repMin: 10, repMax: 12)
+            src.actualReps = reps; src.actualLoads = Array(repeating: last, count: 3)
+            src.actualRIRs = [2, 2, 2]; src.plannedLoadsBySet = Array(repeating: last, count: 3)
+            src.setFeedbackBySet = Array(repeating: "", count: 3)
+            let tgt = SessionItem(order: 1, exerciseId: ex, targetReps: 12, targetSets: 3, targetRIR: 2, suggestedLoad: last,
+                                  waveRaw: "b", repMin: 10, repMax: 12)
+            tgt.plannedLoadsBySet = Array(repeating: last, count: 3)
+            let day = { (n: Int) in Calendar.current.date(byAdding: .day, value: n, to: Date())! }
+            let a = Session(date: day(-1), status: .completed, weekIndex: 2, dayLabel: "Legs A", items: [src])
+            let b = Session(date: day(20), status: .planned, weekIndex: 5, dayLabel: "Legs A", items: [tgt])
+            ctx.insert(a); ctx.insert(b); try ctx.save()
+            let rec = try XCTUnwrap(CoachingEngine.recommend(for: src, profile: profile))
+            PlanMemoryEngine(context: ctx).carryForwardPlans(from: a)
+            return (rec.message, rec.nextSuggestedLoad, tgt.suggestedLoad)
+        }
+        let bump = try run(last: 135, reps: [12, 12, 12], base: 31)
+        XCTAssertEqual(bump.rec, 141); XCTAssertEqual(bump.written, 141)
+        XCTAssertTrue(bump.message.contains("141"), bump.message); XCTAssertFalse(bump.message.contains("140"), bump.message)
+        let hold = try run(last: 135, reps: [12, 12, 10], base: 31)
+        XCTAssertEqual(hold.rec, 136); XCTAssertEqual(hold.written, 136)
+        XCTAssertTrue(hold.message.contains("136"), hold.message)
+        let none = try run(last: 135, reps: [12, 12, 12], base: nil)
+        XCTAssertEqual(none.rec, 140); XCTAssertEqual(none.written, 140)
+        XCTAssertTrue(none.message.contains("140"), none.message)
+    }
+
+    /// Smith Hip Thrust, base 31, step 5: the next load carry-forward writes is base + whole steps (ends in 1 or 6), from an on-grid and
+    /// from an off-grid last load. With no base it is the old plain +5 (135 -> 140), so the coach's numbers do not move.
+    func test_carryForward_withASmithBase_writesALoadTheBarCanBeLoadedTo_andNoBaseChangesNothing() throws {
+        let ex = "smith_hip_thrust"
+        func run(last: Double, base: Double?) throws -> (suggested: Double, plan: [Double]) {
+            let schema = Schema([Session.self, SessionItem.self, SetLog.self, MesoBlock.self, UserProfile.self, User.self, CustomExercise.self])
+            let ctx = ModelContext(try ModelContainer(for: schema, configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none)))
+            let profile = UserProfile(minLoadIncrement: 5, unit: .lb)
+            if let base { profile.setLoadBase(base, exerciseId: ex) }
+            ctx.insert(profile)
+            let src = SessionItem(order: 1, exerciseId: ex, targetReps: 12, targetSets: 3, targetRIR: 2, suggestedLoad: last,
+                                  waveRaw: "b", repMin: 10, repMax: 12)
+            src.actualReps = [12, 12, 12]; src.actualLoads = Array(repeating: last, count: 3)
+            src.actualRIRs = [2, 2, 2]; src.plannedLoadsBySet = Array(repeating: last, count: 3)
+            src.setFeedbackBySet = Array(repeating: "", count: 3)
+            let tgt = SessionItem(order: 1, exerciseId: ex, targetReps: 12, targetSets: 3, targetRIR: 2, suggestedLoad: last,
+                                  waveRaw: "b", repMin: 10, repMax: 12)
+            tgt.plannedLoadsBySet = Array(repeating: last, count: 3)
+            let day = { (n: Int) in Calendar.current.date(byAdding: .day, value: n, to: Date())! }
+            let a = Session(date: day(-1), status: .completed, weekIndex: 2, dayLabel: "Legs A", items: [src])
+            let b = Session(date: day(20), status: .planned, weekIndex: 5, dayLabel: "Legs A", items: [tgt])
+            ctx.insert(a); ctx.insert(b); try ctx.save()
+            PlanMemoryEngine(context: ctx).carryForwardPlans(from: a)
+            return (tgt.suggestedLoad, tgt.plannedLoadsBySet)
+        }
+        let onGrid = try run(last: 136, base: 31)
+        XCTAssertEqual(onGrid.suggested, 141, accuracy: 1e-9); XCTAssertEqual(onGrid.plan, [141, 141, 141])
+        let offGrid = try run(last: 135, base: 31)
+        XCTAssertEqual(offGrid.suggested, 141, accuracy: 1e-9, "an off-grid last load lands on the base grid")
+        XCTAssertEqual(offGrid.plan, [141, 141, 141])
+        let none = try run(last: 135, base: nil)
+        XCTAssertEqual(none.suggested, 140, accuracy: 1e-9, "no base: the plain step, as before")
+        XCTAssertEqual(none.plan, [140, 140, 140])
+    }
+
 }

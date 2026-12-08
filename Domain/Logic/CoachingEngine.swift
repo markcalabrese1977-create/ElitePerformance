@@ -250,7 +250,8 @@ struct CoachingEngine {
         let unit = profile?.loadUnit ?? .lb
         return recommend(for: item, policy: policy,
                          minLoadIncrement: UserProfile.loadStep(for: item.exerciseId, profile: profile, unit: unit),
-                         unit: unit, ratingsUninformative: ratingsUninformative)
+                         unit: unit, ratingsUninformative: ratingsUninformative,
+                         loadBase: UserProfile.loadBase(for: item.exerciseId, profile: profile))
     }
 
     /// `base` plus one `step` (in `unit`). lb: the plain sum, unrounded, exactly as before. kg: snapped to the kg step, so
@@ -479,14 +480,16 @@ struct CoachingEngine {
         isProgressionExempt: Bool = false,
         loadCap: LoadCap? = nil,
         ignoreEffort: Bool = false,
-        landing: CarryForwardLanding? = nil
+        landing: CarryForwardLanding? = nil,
+        loadBase: Double = 0
     ) -> CoachingRecommendation? {
         let rec = decorate(recommendRoles(
             for: item, policy: policy, minLoadIncrement: minLoadIncrement, unit: unit, mesoPhase: mesoPhase,
             consecutiveCleanCount: consecutiveCleanCount, e1rmFloorLoad: e1rmFloorLoad,
             peakE1RM: peakE1RM, lastKnownLoad: lastKnownLoad,
             carryForwardTarget: carryForwardTarget, isProgressionExempt: isProgressionExempt, loadCap: loadCap,
-            priorExposureWasRIRHold: ratingsUninformative ? false : priorExposureWasRIRHold, ignoreEffort: ignoreEffort || ratingsUninformative
+            priorExposureWasRIRHold: ratingsUninformative ? false : priorExposureWasRIRHold, ignoreEffort: ignoreEffort || ratingsUninformative,
+            loadBase: loadBase
         ), item: item, landing: landing)
         // Whatever path produced a load, a plan-written load never exceeds the cap (an earned bump that would
         // is already turned into a hold at the cap, with its message, further down).
@@ -510,14 +513,15 @@ struct CoachingEngine {
         isProgressionExempt: Bool,
         loadCap: LoadCap?,
         priorExposureWasRIRHold: Bool,
-        ignoreEffort: Bool
+        ignoreEffort: Bool,
+        loadBase: Double = 0
     ) -> CoachingRecommendation? {
         let back = recommendBackOffs(
             for: item, policy: policy, minLoadIncrement: minLoadIncrement, unit: unit, mesoPhase: mesoPhase,
             consecutiveCleanCount: consecutiveCleanCount, e1rmFloorLoad: e1rmFloorLoad,
             peakE1RM: peakE1RM, lastKnownLoad: lastKnownLoad,
             carryForwardTarget: carryForwardTarget, isProgressionExempt: isProgressionExempt, loadCap: loadCap,
-            priorExposureWasRIRHold: priorExposureWasRIRHold, ignoreEffort: ignoreEffort
+            priorExposureWasRIRHold: priorExposureWasRIRHold, ignoreEffort: ignoreEffort, loadBase: loadBase
         )
         guard item.hasTopSet else { return back }
         // Deload keeps its maintenance message; a pain flag stops every call, top set included.
@@ -525,7 +529,7 @@ struct CoachingEngine {
         let painFlagged = item.setFeedbackBySet.contains { $0 == SetFeedback.pain.rawValue }
         if painFlagged { return back }
         guard let top = topRead(for: item, policy: policy, minLoadIncrement: minLoadIncrement, unit: unit, isProgressionExempt: isProgressionExempt,
-                                loadCap: loadCap, ignoreEffort: ignoreEffort) else {
+                                loadCap: loadCap, ignoreEffort: ignoreEffort, loadBase: loadBase) else {
             return back
         }
         let message = [top.message, back?.message].compactMap { $0 }.joined(separator: " ")
@@ -537,7 +541,7 @@ struct CoachingEngine {
     /// Judges the logged top rows: reps against topRepMin/Max, RIR against topRIR. Hold, or a
     /// one-increment bump when every top row is at the top of its range at the target difficulty.
     private static func topRead(for item: SessionItem, policy: CoachingPolicy, minLoadIncrement: Double?, unit: LoadUnit, isProgressionExempt: Bool,
-                                loadCap: LoadCap? = nil, ignoreEffort: Bool = false) -> TopRead? {
+                                loadCap: LoadCap? = nil, ignoreEffort: Bool = false, loadBase: Double = 0) -> TopRead? {
         let rows = topWorkingIndices(for: item)
         guard let lastRow = rows.last else { return nil }
         let reps = rows.map { item.actualReps[$0] }
@@ -552,6 +556,9 @@ struct CoachingEngine {
             return (n + 1, r)
         }
         let neededText = rows.count == 1 ? "\(hi)" : "\(hi) on each"
+        // The next top load sits on the lifter's base grid (no base: unchanged), so the message and the load written forward agree.
+        let heldLoad = LoadBaseGrid.snap(load, base: loadBase,
+                                         step: loadIncrement(for: item, base: load, minLoadIncrement: minLoadIncrement, unit: unit), unit: unit)
         let what = "Top set: \(compactLoad(load, unit: unit)) x \(reps.map(String.init).joined(separator: ", "))"
         let range = lo == hi ? "\(lo)" : "\(lo)–\(hi)"
 
@@ -560,20 +567,20 @@ struct CoachingEngine {
             return SetFeedback.holdsLoad(raw: item.setFeedbackBySet[idx])
         }
         if fatigue {
-            return TopRead(message: "\(what) — soreness, disruption or fatigue flagged, hold this load.", nextTopLoad: load)
+            return TopRead(message: "\(what) — soreness, disruption or fatigue flagged, hold this load.", nextTopLoad: heldLoad)
         }
         if (reps.min() ?? 0) < lo {
-            return TopRead(message: "\(what), under the range (\(range)) — hold this load.", nextTopLoad: load)
+            return TopRead(message: "\(what), under the range (\(range)) — hold this load.", nextTopLoad: heldLoad)
         }
         if adjusted.allSatisfy({ $0 >= hi }) {
             if isProgressionExempt {
-                return TopRead(message: "\(what), top of the range. Load is fixed on this exercise.", nextTopLoad: load)
+                return TopRead(message: "\(what), top of the range. Load is fixed on this exercise.", nextTopLoad: heldLoad)
             }
             if item.loadOverrideReason?.suppressesEarnedProgression == true {
                 return TopRead(message: "\(what), top of the range at a reduced load — no increase earned.", nextTopLoad: nil)
             }
             let step = loadIncrement(for: item, base: load, minLoadIncrement: minLoadIncrement, unit: unit)
-            let next = min(steppedUp(load, step: step, unit: unit), load * 2.0)
+            let next = LoadBaseGrid.snap(min(steppedUp(load, step: step, unit: unit), load * 2.0), base: loadBase, step: step, unit: unit)
             if let cap = loadCap, next > cap.max {
                 // The earned increase would pass the max: hold at the max.
                 return TopRead(message: "\(what), top of the range. \(cap.message(streakHint: false, unit: unit))", nextTopLoad: cap.max)
@@ -584,9 +591,9 @@ struct CoachingEngine {
         }
         if reps.allSatisfy({ $0 >= hi }), let clause = adjustmentClause(adjustedTops, targetRIR: targetRIR, noun: "top set", sole: rows.count == 1) {
             // At the top on the bar, but not at the planned effort: the adjusted count is what falls short.
-            return TopRead(message: "\(what), counted as \(adjusted.map(String.init).joined(separator: ", ")): \(clause). Needed \(neededText) — hold this load.", nextTopLoad: load)
+            return TopRead(message: "\(what), counted as \(adjusted.map(String.init).joined(separator: ", ")): \(clause). Needed \(neededText) — hold this load.", nextTopLoad: heldLoad)
         }
-        return TopRead(message: "\(what), needed \(neededText) — hold.", nextTopLoad: load)
+        return TopRead(message: "\(what), needed \(neededText) — hold.", nextTopLoad: heldLoad)
     }
 
     private static func recommendBackOffs(
@@ -603,8 +610,13 @@ struct CoachingEngine {
         isProgressionExempt: Bool = false,
         loadCap: LoadCap? = nil,
         priorExposureWasRIRHold: Bool = false,
-        ignoreEffort: Bool = false
+        ignoreEffort: Bool = false,
+        loadBase: Double = 0
     ) -> CoachingRecommendation? {
+        // Every next load sits on the lifter's base grid (no base: unchanged), so the message and the load written forward agree.
+        func snapG(_ v: Double) -> Double {
+            LoadBaseGrid.snap(v, base: loadBase, step: loadIncrement(for: item, base: v, minLoadIncrement: minLoadIncrement, unit: unit), unit: unit)
+        }
         let reps = item.actualReps
         let loads = item.actualLoads
 
@@ -617,7 +629,7 @@ struct CoachingEngine {
                     let hasAnyActualData = (0..<count).contains { reps[$0] > 0 || loads[$0] > 0 }
                     guard hasAnyActualData else { return nil }
                     let msg = "Maintenance session. Goal is retention — hold this load, manage fatigue, and carry it into the next block."
-                    return CoachingRecommendation(message: msg, nextSuggestedLoad: item.suggestedLoad)
+                    return CoachingRecommendation(message: msg, nextSuggestedLoad: snapG(item.suggestedLoad))
                 }
 
         // Guard 2 — No baseline: if suggestedLoad is 0 there's nothing to progress from
@@ -684,7 +696,7 @@ struct CoachingEngine {
         let primaryLoads = primaryIndices.map { loads[$0] }
         let primaryReps = primaryIndices.map { reps[$0] }
 
-        let baseLoad: Double = primaryLoads.last ?? 0
+        let baseLoad: Double = snapG(primaryLoads.last ?? 0)
 
         // (Cut 3 fix) The former ProgressionEngine `progressionDecision` sizing is no
         // longer consulted for bumps: the cluster increment it added equals loadStep's
@@ -810,7 +822,7 @@ struct CoachingEngine {
                 } else {
                     switch forward(for: item, target: carryForwardTarget, writeBlocked: writeBlocked) {
                     case .lands(let landing):
-                        msg = "\(observed) \(landing) starts at \(LoadFormatter(unit: unit).truncated(minLoad)). Build from there."
+                        msg = "\(observed) \(landing) starts at \(LoadFormatter(unit: unit).truncated(snapG(minLoad))). Build from there."
                     case .editedKept(let kept):
                         msg = "\(observed) \(kept)"
                     case .endOfChain:
@@ -819,7 +831,7 @@ struct CoachingEngine {
                         msg = "\(observed) Build from there."
                     }
                 }
-                return CoachingRecommendation(message: msg, nextSuggestedLoad: minLoad)
+                return CoachingRecommendation(message: msg, nextSuggestedLoad: snapG(minLoad))
             }
         }
 
@@ -922,14 +934,14 @@ struct CoachingEngine {
             let ceiling = Self.steppedUp(baseLoad, step: bumpIncrement, unit: unit)                                // one increment, no more
             let roundedFloor = e1rmFloorLoad.map { E1RMCalculator.rounded($0, increment: bumpIncrement, unit: unit) }
             let bumpTarget = max(ceiling, roundedFloor ?? ceiling)                // floor can only raise
-            return min(bumpTarget, ceiling, baseLoad * 2.0)                       // capped at the ceiling; RULE 6 2× cap preserved
+            return snapG(min(bumpTarget, ceiling, baseLoad * 2.0))                       // capped at the ceiling; RULE 6 2× cap preserved
         }
         // RULE 4 — Under the bottom of the range: best set below repMin → hold; ≥2
         // badly-missed primary sets → reduce 5% [was path D + project fatigue cut].
         if bestReps < repMin {
             let badMisses = primaryReps.filter { $0 < (repMin - 1) }.count
             if badMisses >= 2 {
-                let reduced = E1RMCalculator.rounded(baseLoad * 0.95, increment: minLoadIncrement ?? UnitAwareRounding.defaultIncrement(unit: unit), unit: unit)
+                let reduced = snapG(E1RMCalculator.rounded(baseLoad * 0.95, increment: minLoadIncrement ?? UnitAwareRounding.defaultIncrement(unit: unit), unit: unit))
                 let msg: String
                 let lead = "Reps came in well under the bottom of the range across multiple sets."
                 if isProgressionExempt {

@@ -42,6 +42,13 @@ done
 # (a wave block: every guarded path stays refused, nothing changes). Each test skips when its file is absent.
 A1203="${GATE_ANGELA_1203:-$HOME/Downloads/ElitePerformance_Backup_v1_2026-12-03_18-30-54.json}"; [ -f "$A1203" ] && export TEST_RUNNER_EP_ANGELA_1203="$A1203"
 M1202="${GATE_MARK_1202:-$HOME/Downloads/ElitePerformance_Backup_v1_2026-12-02_19-01-47.json}"; [ -f "$M1202" ] && export TEST_RUNNER_EP_MARK_1202="$M1202"
+# Scheduled-block ship rule: Mark's Dec 8 11:21 backup (his seeded wave block): every startup pass leaves every planned session, item and load as it was,
+# a scheduled block never changes it, and his curl customs agree with the built-ins. Needs the file; the test skips without it.
+M1121=""
+for f in "${GATE_MARK_1121:-}" "$HOME/Library/Mobile Documents/com~apple~CloudDocs/ElitePerformance_Backup_v1_2026-12-08_11-21-33.json" "$HOME/Downloads/ElitePerformance_Backup_v1_2026-12-08_11-21-33.json" "/tmp/ep_fixtures/mark_1208_1121.json"; do
+  [ -n "$f" ] && [ -f "$f" ] && { M1121="$f"; break; }
+done
+[ -n "$M1121" ] && export TEST_RUNNER_EP_MARK_1121="$M1121"
 scripts/run_bounded.sh > "$OUT_DIR/full.out" 2>&1
 grep -E "^\[phase\]|^== |^VERDICT" "$OUT_DIR/full.out"
 

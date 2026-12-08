@@ -302,12 +302,18 @@ enum PlaceholderRefresh {
     }
 
     @discardableResult
-    static func run(in context: ModelContext, now: Date = PlaceholderRefresh.clock(), policy: CoachingPolicy = .shipped) -> [Change] {
+    static func run(in context: ModelContext, now: Date = PlaceholderRefresh.clock(), policy: CoachingPolicy = .shipped,
+                    writesNoteWhenLoadIsUnchanged: Bool = true) -> [Change] {
         let profile = try? context.fetch(FetchDescriptor<UserProfile>()).first
         let custom = (try? context.fetch(FetchDescriptor<CustomExercise>())) ?? []
         let ctx = Context(profile: profile, customExercises: custom, policy: policy)
         guard let all = try? context.fetch(FetchDescriptor<Session>(sortBy: [SortDescriptor(\Session.date, order: .forward)])) else { return [] }
-        let changes = plan(sessions: all, ctx: ctx, now: now)
+        var changes = plan(sessions: all, ctx: ctx, now: now)
+        // The launch pass passes false: a "No recent data" note on a load it leaves as it is changes nothing the lifter can use, and
+        // stamps every seeded item of a block that has not started. (The no-history clean-up, noteField .clearNoHistory, stays.)
+        if !writesNoteWhenLoadIsUnchanged {
+            changes.removeAll { $0.noteOnly && $0.noteField == .coach && $0.oldLoad == $0.newLoad }
+        }
         apply(changes, ctx: ctx)
         return changes
     }
@@ -509,7 +515,8 @@ enum PlaceholderRefresh {
                 let step = CoachingEngine.loadIncrement(
                     for: item, base: raw,
                     minLoadIncrement: UserProfile.loadStep(for: item.exerciseId, profile: ctx.profile, unit: ctx.unit), unit: ctx.unit)
-                var rounded = UnitAwareRounding.round(raw, increment: step, unit: ctx.unit, mode: .down)
+                var rounded = UnitAwareRounding.round(raw, increment: step, unit: ctx.unit, mode: .down,
+                                                      base: UserProfile.loadBase(for: item.exerciseId, profile: ctx.profile))
                 var floored = ""
                 // Floor: a target whose top rep count is no more than the reps already done in the source set is not
                 // an easier ask than that set, so it never writes below that set's load (the clamp to max load still applies).
@@ -588,7 +595,7 @@ enum PlaceholderRefreshBackfill {
             BackfillLog.note("ℹ️ placeholder refresh is off.")
             return
         }
-        let changes = PlaceholderRefresh.run(in: context)
+        let changes = PlaceholderRefresh.run(in: context, writesNoteWhenLoadIsUnchanged: false)
         guard !changes.isEmpty else {
             BackfillLog.note("ℹ️ placeholder refresh not needed.")
             return

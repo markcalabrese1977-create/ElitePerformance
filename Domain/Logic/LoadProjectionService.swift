@@ -693,8 +693,8 @@ enum HistorySeedLoad {
     /// short of the next increment, the next increment is the seed (319.2 at 5 -> 320). The window is a share of
     /// the STEP, not of the load, so it is the same size for a 30 lb and a 300 lb lift: at 5 lb, 318.5 -> 315 and
     /// 104 -> 100 (exactly one lb short is not "less than").
-    static func roundedDown(_ load: Double, increment: Double, unit: LoadUnit = .lb) -> Double {
-        UnitAwareRounding.round(load, increment: increment, unit: unit, mode: .nearMissDown)
+    static func roundedDown(_ load: Double, increment: Double, unit: LoadUnit = .lb, base: Double = 0) -> Double {
+        UnitAwareRounding.round(load, increment: increment, unit: unit, mode: .nearMissDown, base: base)
     }
 
     /// How close to the next increment, as a share of the increment itself, a computed load must be to take it.
@@ -725,7 +725,8 @@ enum HistorySeedLoad {
         customExercises: [CustomExercise] = [],
         referenceDate: Date = Date(),
         role: Role = .backOff,
-        creditRIR: Bool = false
+        creditRIR: Bool = false,
+        base: Double = 0
     ) -> Double? {
         if ExerciseCatalog.isBodyweight(exerciseId: exerciseId, customExercises: customExercises) {
             return 0
@@ -752,7 +753,7 @@ enum HistorySeedLoad {
 
         let e1rm = E1RMCalculator.decayWeightedE1RM(from: candidates, referenceDate: referenceDate)
         let raw = E1RMCalculator.load(for: e1rm, reps: goalReps, targetRIR: targetRIR)
-        let seeded = roundedDown(raw, increment: loadIncrement, unit: unit)
+        let seeded = roundedDown(raw, increment: loadIncrement, unit: unit, base: base)
         return seeded > 0 ? seeded : nil
     }
 
@@ -786,12 +787,13 @@ enum HistorySeedLoad {
         factor: Double = 0.95,
         customExercises: [CustomExercise] = [],
         role: Role = .backOff,
-        creditRIR: Bool = false
+        creditRIR: Bool = false,
+        base: Double = 0
     ) -> Double? {
         if ExerciseCatalog.isBodyweight(exerciseId: exerciseId, customExercises: customExercises) { return 0 }
         guard let peak = peakE1RM(for: exerciseId, in: sessions, role: role, creditRIR: creditRIR) else { return nil }
         let seeded = roundedDown(E1RMCalculator.load(for: peak, reps: goalReps, targetRIR: targetRIR) * factor,
-                                 increment: loadIncrement, unit: unit)
+                                 increment: loadIncrement, unit: unit, base: base)
         return seeded > 0 ? seeded : nil
     }
 
@@ -838,7 +840,8 @@ enum HistorySeedLoad {
         customExercises: [CustomExercise] = [],
         referenceDate: Date = Date(),
         role: Role = .backOff,
-        creditRIR: Bool = false
+        creditRIR: Bool = false,
+        base: Double = 0
     ) -> (load: Double, source: SeedSource) {
         if ExerciseCatalog.isBodyweight(exerciseId: exerciseId, customExercises: customExercises) {
             return (0, .bodyweight)
@@ -848,12 +851,12 @@ enum HistorySeedLoad {
             return (0, .none)
         }
         if let peak = peakLoad(for: exerciseId, goalReps: goalReps, targetRIR: targetRIR, in: previousMeso,
-                               loadIncrement: loadIncrement, unit: unit, factor: factor, customExercises: customExercises, role: role, creditRIR: creditRIR) {
+                               loadIncrement: loadIncrement, unit: unit, factor: factor, customExercises: customExercises, role: role, creditRIR: creditRIR, base: base) {
             return (peak, .peak)
         }
         if let h = load(for: exerciseId, goalReps: goalReps, targetRIR: targetRIR, in: allSessions,
                         loadIncrement: loadIncrement, unit: unit, bodyWeight: bodyWeight, customExercises: customExercises,
-                        referenceDate: referenceDate, role: role, creditRIR: creditRIR) {
+                        referenceDate: referenceDate, role: role, creditRIR: creditRIR, base: base) {
             return (h, .history)
         }
         return (0, .none)

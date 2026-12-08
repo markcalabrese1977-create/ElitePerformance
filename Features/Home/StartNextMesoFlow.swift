@@ -84,6 +84,7 @@ struct StartNextMesoModel {
         case .remainingSessionHasLoggedData: return "A remaining session already has logged work, so it can't be removed. Complete or clear it first."
         case .duplicateDayLabelInWeek: return "A week of this meso has two sessions of the same day type, so the weekly pattern isn't clear."
         case .dateCollision: return "A new session would land on a day that already has a session."
+        case .scheduledBlockWaiting(let what): return "A scheduled block is waiting: \(what). Discard it in the Program tab, or let it start, before starting another."
         }
     }
 
