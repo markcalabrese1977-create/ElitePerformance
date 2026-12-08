@@ -9,10 +9,15 @@ struct ScheduledBlockSection: View {
     @Query private var blocks: [MesoBlock]
     @State private var notice = ScheduledBlockService.pendingNotice
     @State private var confirmDiscard = false
+    @State private var waiting: String?
 
     private var draft: MesoBlock? { blocks.filter { $0.status == .draft && !$0.isMaintenance && !$0.sessions.isEmpty }.min { $0.startDate < $1.startDate } }
 
     var body: some View {
+        Group {
+        if let waiting {
+            Section { Text(waiting).font(.footnote).foregroundStyle(.orange) }
+        }
         if let notice {
             Section {
                 HStack(alignment: .top) {
@@ -37,6 +42,11 @@ struct ScheduledBlockSection: View {
             .confirmationDialog("Discard \(d.name)?", isPresented: $confirmDiscard, titleVisibility: .visible) {
                 Button("Discard", role: .destructive) { ScheduledBlockService.discard(d, context: context) }
             } message: { Text("Nothing in it has been done. Your current block is not affected.") }
+        }
+        }
+        .onAppear {
+            let r = ScheduledBlockService.activateIfDue(context: context)
+            if r.outcome == .waiting { waiting = r.notice } else { waiting = nil; if r.outcome == .activated { notice = r.notice } }
         }
     }
 }

@@ -5384,6 +5384,44 @@ final class PreparedWaveProgramTests: XCTestCase {
         print("RPT smithBase: \(checked) Smith items on 31+5k, \(moved) item lines changed")
     }
 
+    /// The 7 planned sessions with no block (Mar 14 to Apr 15, 2026, from before blocks existed) never reach Today or Upcoming, on any day
+    /// of the block or after it ends on Mar 3, 2027; and a scheduled block's sessions stay out until it is active.
+    func test_today_neverShowsTheBlocklessPlannedSessions_orAScheduledBlock() throws {
+        let path = try envPath("EP_MARK_1121")
+        let cal = Calendar.current
+        let ctx = try makeContext()
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: ctx.container)
+        let all = try ctx.fetch(FetchDescriptor<Session>(sortBy: [SortDescriptor(\Session.date, order: .forward)]))
+        let blockless = all.filter { $0.meso == nil && $0.status == .planned }
+        XCTAssertEqual(blockless.count, 7)
+        XCTAssertEqual(blockless.map { cal.dateComponents([.year, .month, .day], from: $0.date) }.map { "\($0.year!)-\($0.month!)-\($0.day!)" },
+                       ["2026-3-14", "2026-3-15", "2026-3-25", "2026-4-1", "2026-4-13", "2026-4-14", "2026-4-15"])
+        let ids = Set(blockless.map(\.persistentModelID))
+        var day = cal.date(from: DateComponents(year: 2026, month: 12, day: 8))!
+        let end = cal.date(from: DateComponents(year: 2027, month: 5, day: 1))!
+        while day < end {
+            let noon = cal.date(byAdding: .hour, value: 12, to: day)!
+            XCTAssertFalse(TodaySessions.visible(all, now: noon).contains { ids.contains($0.persistentModelID) }, "\(day)")
+            if let t = TodaySessions.today(all, now: noon) { XCTAssertNotNil(t.meso, "Today shows a block's session: \(day)") }
+            day = cal.date(byAdding: .day, value: 1, to: day)!
+        }
+        // After the block ends (Mar 3, 2027) Today is empty, not filled with old sessions.
+        for d in [DateComponents(year: 2027, month: 3, day: 4), DateComponents(year: 2027, month: 3, day: 14), DateComponents(year: 2027, month: 4, day: 15)] {
+            XCTAssertNil(TodaySessions.today(all, now: cal.date(byAdding: .hour, value: 12, to: cal.date(from: d)!)!), "\(d)")
+        }
+        // A scheduled block is invisible until active.
+        try PreparedProgramSeeder.schedule(startDate: cal.date(from: DateComponents(year: 2027, month: 3, day: 5))!, deloadFirst: false, context: ctx,
+                                           now: cal.date(from: DateComponents(year: 2026, month: 12, day: 8, hour: 12))!)
+        let withDraft = try ctx.fetch(FetchDescriptor<Session>())
+        let draftIDs = Set(withDraft.filter { $0.meso?.status == .draft }.map(\.persistentModelID))
+        XCTAssertEqual(draftIDs.count, 72)
+        for d in [DateComponents(year: 2026, month: 12, day: 9), DateComponents(year: 2027, month: 3, day: 5), DateComponents(year: 2027, month: 3, day: 8)] {
+            let noon = cal.date(byAdding: .hour, value: 12, to: cal.date(from: d)!)!
+            XCTAssertFalse(TodaySessions.visible(withDraft, now: noon).contains { draftIDs.contains($0.persistentModelID) })
+            XCTAssertFalse(TodaySessions.upcoming(withDraft, now: noon).contains { draftIDs.contains($0.persistentModelID) })
+        }
+    }
+
     /// The accidental deload seed (Dec 8 10:29 backup): a second seed now sizes from the real previous block, so it is the Friday seed.
     func test_secondSeedOnTheAccidentalDeloadBackup_usesTheRealPreviousBlock_andLeavesNoEmptyBlock() throws {
         let pathA = try envPath("EP_MARK_1208"), pathB = try envPath("EP_MARK_1208B")

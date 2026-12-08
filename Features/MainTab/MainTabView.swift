@@ -79,50 +79,13 @@ struct TodayTabView: View {
         return autoBackup.status.shouldShowBanner(now: Date(), hasData: sessions.contains { $0.status == .completed })
     }
 
-    private var activeBlockSessions: [Session] {
-        let todayStart = Calendar.current.startOfDay(for: Date())
+    private var activeBlockSessions: [Session] { TodaySessions.activeBlockSessions(sessions) }
 
-        let activeSessions = sessions.filter { $0.meso?.status == .active }
-        // Carry-over: non-completed sessions still on the most recently archived
-        // block, dated from today up to (but not including) the new meso's start.
-        // Surfaces prior-block sessions in Today/Upcoming until the new program
-        // begins, while leaving them attached to their archived block so their
-        // original labels and week structure stay correct in History.
-        let activeMesoStartDate = activeSessions.compactMap { $0.meso?.startDate }.min() ?? Date()
-        let carryOverSessions = sessions.filter {
-            $0.meso?.status == .archived &&
-            $0.status != .completed &&
-            $0.date >= todayStart &&
-            $0.date < activeMesoStartDate
-        }
-        return (activeSessions + carryOverSessions).sorted { $0.date < $1.date }
-    }
+    private var visibleSessions: [Session] { TodaySessions.visible(sessions) }
 
-    private var visibleSessions: [Session] {
-        if !activeBlockSessions.isEmpty {
-            return activeBlockSessions
-        }
-        return sessions
-    }
+    private var upcomingSessions: [Session] { TodaySessions.upcoming(sessions) }
 
-    private var upcomingSessions: [Session] {
-        let cal = Calendar.current
-        let todayStart = cal.startOfDay(for: Date())
-        let tomorrowStart = cal.date(byAdding: .day, value: 1, to: todayStart)!
-
-        return visibleSessions.filter { session in
-            session.date >= tomorrowStart
-        }
-    }
-
-    private var todaySession: Session? {
-        let todayStart = Calendar.current.startOfDay(for: Date())
-        let todayEnd = Calendar.current.date(byAdding: .day, value: 1, to: todayStart)!
-
-        return visibleSessions.first(where: { session in
-            session.date >= todayStart && session.date < todayEnd
-        })
-    }
+    private var todaySession: Session? { TodaySessions.today(sessions) }
 
     private var recentlyMissed: [Session] { SessionItemEditService.recentlyMissed(in: sessions) }
 
@@ -640,5 +603,44 @@ struct MissedSessionsRow: View {
             }
         }
         .accessibilityIdentifier("missedRow")
+    }
+}
+
+
+/// Which sessions Today and Upcoming show. The active block's sessions (plus the unfinished ones left on the block just archived, from
+/// today up to the new block's start); when no active block has sessions, every session. A block scheduled ahead (`.draft`) is in neither:
+/// it appears here only once it is active. Pure, so it can be tested with a clock.
+enum TodaySessions {
+    static func activeBlockSessions(_ sessions: [Session], now: Date = Date(), calendar: Calendar = .current) -> [Session] {
+        let todayStart = calendar.startOfDay(for: now)
+        let activeSessions = sessions.filter { $0.meso?.status == .active }
+        // Carry-over: non-completed sessions still on the most recently archived block, dated from today up to (but not including) the
+        // new meso's start. Surfaces prior-block sessions in Today/Upcoming until the new program begins, while leaving them attached to
+        // their archived block so their original labels and week structure stay correct in History.
+        let activeMesoStartDate = activeSessions.compactMap { $0.meso?.startDate }.min() ?? now
+        let carryOverSessions = sessions.filter {
+            $0.meso?.status == .archived &&
+            $0.status != .completed &&
+            $0.date >= todayStart &&
+            $0.date < activeMesoStartDate
+        }
+        return (activeSessions + carryOverSessions).sorted { $0.date < $1.date }
+    }
+
+    static func visible(_ sessions: [Session], now: Date = Date(), calendar: Calendar = .current) -> [Session] {
+        let active = activeBlockSessions(sessions, now: now, calendar: calendar)
+        return active.isEmpty ? sessions : active
+    }
+
+    static func upcoming(_ sessions: [Session], now: Date = Date(), calendar: Calendar = .current) -> [Session] {
+        let todayStart = calendar.startOfDay(for: now)
+        let tomorrowStart = calendar.date(byAdding: .day, value: 1, to: todayStart)!
+        return visible(sessions, now: now, calendar: calendar).filter { $0.date >= tomorrowStart }
+    }
+
+    static func today(_ sessions: [Session], now: Date = Date(), calendar: Calendar = .current) -> Session? {
+        let todayStart = calendar.startOfDay(for: now)
+        let todayEnd = calendar.date(byAdding: .day, value: 1, to: todayStart)!
+        return visible(sessions, now: now, calendar: calendar).first { $0.date >= todayStart && $0.date < todayEnd }
     }
 }
