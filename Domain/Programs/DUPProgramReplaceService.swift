@@ -79,6 +79,9 @@ enum DUPProgramReplaceService {
             throw DUPProgramSeederError.invalidWeekdayCount(expected: template.trainingDaysPerWeek, got: weekdayCount)
         }
 
+        // Guard 0b: a block scheduled ahead is waiting; replacing the current block now would strand it. Say which.
+        if let waiting = ScheduledBlockService.refusalMessage(in: context) { throw ReplaceError.refused(waiting) }
+
         // Guard 1: clamp a past startDate to today to prevent over-deletion.
         let startDay = effectiveStartDay(for: startDate, calendar: calendar)
         if startDay != calendar.startOfDay(for: startDate) {

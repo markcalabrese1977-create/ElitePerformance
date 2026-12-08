@@ -209,7 +209,7 @@ enum SessionItemEditService {
     /// Why a candidate may not be edited: the block is not the active one, or the session is not a
     /// clean planned session.
     private static func safetyRefusal(meso: MesoBlock, session: Session) -> RefusalReason? {
-        if meso.status != .active { return .inactiveMeso }
+        if meso.status != .active && meso.status != .draft { return .inactiveMeso }   // a scheduled block is editable
         if !SessionEditSafety.isSafeToModify(session) { return .unsafe }
         return nil
     }

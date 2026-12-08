@@ -56,6 +56,8 @@ extension SessionItemEditService {
         case duplicateDayLabelInWeek
         /// A new session would land on a day that already has a session (see `collisions`).
         case dateCollision
+        /// A block is scheduled ahead; starting another now would strand it. Carries the block's name and start.
+        case scheduledBlockWaiting(String)
     }
 
     enum NextMesoError: Error, Equatable {
@@ -281,6 +283,7 @@ extension SessionItemEditService {
 
         if all.contains(where: { $0.status == .inProgress }) { refusals.append(.sessionInProgress) }
         if startDay < startOfToday { refusals.append(.startInPast) }
+        if let d = ScheduledBlockService.draft(in: context) { refusals.append(.scheduledBlockWaiting(ScheduledBlockService.description(of: d))) }
         if endOldMesoNow {
             if remaining.contains(where: { $0.status == .planned && !SessionEditSafety.isSafeToModify($0) }) {
                 refusals.append(.remainingSessionHasLoggedData)

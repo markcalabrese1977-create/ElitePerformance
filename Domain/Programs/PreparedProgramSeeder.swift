@@ -106,6 +106,8 @@ enum PreparedProgramSeeder {
             hard.append("Your current block has \(n) session\(n == 1 ? "" : "s") before \(startDay.formatted(f)) that \(n == 1 ? "is" : "are") started or logged (the first is \(first.date.formatted(f))). Finish \(n == 1 ? "it" : "them") first; nothing was changed.")
         }
 
+        if let waiting = ScheduledBlockService.refusalMessage(in: context) { hard.append(waiting) }
+
         let catalog = ExerciseCatalog.builtIn + ExerciseCatalog.customExercises(in: context)
         let rows = PreparedWaveProgram.allLifts.map { entry in
             Row(day: PreparedWaveProgram.days[entry.day].title, slot: entry.slot + 1,
@@ -127,6 +129,7 @@ enum PreparedProgramSeeder {
     static func apply(startDate: Date, deloadFirst: Bool, skipping: Set<UUID>? = nil, context: ModelContext,
                       calendar: Calendar = .current, now: Date = Date()) throws -> LoadSummary {
         let plan = plan(startDate: startDate, deloadFirst: deloadFirst, context: context, calendar: calendar, now: now)
+        if let waiting = ScheduledBlockService.refusalMessage(in: context) { throw SeedError.refused(waiting) }
         var skipped: [Session] = []
         if let skipping {
             guard plan.hardIssues.isEmpty else { throw SeedError.refused(plan.hardIssues.joined(separator: " ")) }
@@ -150,27 +153,23 @@ enum PreparedProgramSeeder {
     private static func seed(_ plan: Plan, startDate: Date, deloadFirst: Bool, context: ModelContext,
                              calendar: Calendar, now: Date) throws -> LoadSummary {
         // 1) every lift's id, adding the ones that are missing
-        var ids: [[String]] = PreparedWaveProgram.days.map { _ in [] }
-        for entry in PreparedWaveProgram.allLifts {
-            let catalog = ExerciseCatalog.builtIn + ExerciseCatalog.customExercises(in: context)
-            switch PreparedWaveProgram.resolve(entry.lift, in: catalog) {
-            case .existing(let id, _):
-                ids[entry.day].append(id)
-            case .missing(let name):
-                let added = ExerciseCatalog.addCustomExercise(name: name, primaryMuscle: entry.lift.muscle,
-                                                              isCompound: entry.lift.isCompound, in: context)
-                ids[entry.day].append(added.id)
-            }
-        }
+        let ids = resolveLiftIDs(in: context)
 
         // 2) seed (archives the active block, deletes the planned sessions on or after the start, anchors loads from history)
-        let previous = ((try? context.fetch(FetchDescriptor<MesoBlock>())) ?? [])
-            .filter { $0.status == .active && !$0.isMaintenance }
-            .max { $0.startDate < $1.startDate }
+        // The block whose results size the opening loads is the real previous block: a prepared block that was only seeded (nothing
+        // done in it) is the one being replaced, never the previous one.
+        let previous = PreviousBlock.resolve(in: context)
+        let replacedIDs = Set(((try? context.fetch(FetchDescriptor<MesoBlock>())) ?? []).filter { $0.status == .active }.map(\.persistentModelID))
         let template = PreparedWaveProgram.template(exerciseIds: ids, deloadFirst: deloadFirst)
         try DUPProgramReplaceService.replacePlannedProgram(
             startDate: plan.startDay, trainingWeekdays: PreparedWaveProgram.trainingWeekdays,
             context: context, template: template, calendar: calendar)
+
+        // A replaced block left with no session at all is not kept as an empty archived copy.
+        for b in ((try? context.fetch(FetchDescriptor<MesoBlock>())) ?? []) where replacedIDs.contains(b.persistentModelID) && b.status == .archived && !b.isMaintenance && b.sessions.isEmpty {
+            context.delete(b)
+        }
+        try? context.save()
 
         // 3) opening loads by the next-block start rules
         let blocks = (try? context.fetch(FetchDescriptor<MesoBlock>())) ?? []
@@ -181,6 +180,98 @@ enum PreparedProgramSeeder {
         // 4) the same lifecycle bookkeeping every program start does
         MesoLifecycle.confirmStartNewMeso(on: plan.startDay)
         AppStateBridge.setActiveMesoStartDate(plan.startDay, in: context)
+        return summary
+    }
+
+
+    /// Every lift's id in the template's order, adding the ones the store does not have. An exercise the loader adds, and a custom
+    /// one it finds with no muscle set, gets its muscle mapped (see `mapMuscle`), so its sets count in the weekly sets per muscle.
+    private static func resolveLiftIDs(in context: ModelContext) -> [[String]] {
+        var ids: [[String]] = PreparedWaveProgram.days.map { _ in [] }
+        for entry in PreparedWaveProgram.allLifts {
+            let catalog = ExerciseCatalog.builtIn + ExerciseCatalog.customExercises(in: context)
+            let id: String
+            switch PreparedWaveProgram.resolve(entry.lift, in: catalog) {
+            case .existing(let existing, _):
+                id = existing
+            case .missing(let name):
+                id = ExerciseCatalog.addCustomExercise(name: name, primaryMuscle: entry.lift.muscle,
+                                                       isCompound: entry.lift.isCompound, in: context).id
+            }
+            ids[entry.day].append(id)
+            mapMuscle(exerciseId: id, name: catalog.first { $0.id == id }?.name, coarse: entry.lift.muscle, in: context)
+        }
+        try? context.save()
+        return ids
+    }
+
+    /// Sets the fine muscle of a custom exercise that has none (never overwrites one the lifter set): the closest built-in's
+    /// shares by name (`MuscleSuggester`), else its coarse group's main muscle. A built-in exercise has its own table row.
+    static func mapMuscle(exerciseId: String, name: String?, coarse: MuscleGroup, in context: ModelContext) {
+        guard ExerciseMuscleShares.shares(for: exerciseId) == nil,
+              let custom = (try? context.fetch(FetchDescriptor<CustomExercise>()))?.first(where: { $0.id == exerciseId }),
+              custom.fineMuscleRaw == nil else { return }
+        let suggested = MuscleSuggester.suggest(name: name ?? custom.name, coarse: coarse)?.shares
+        var shares = suggested ?? [:]
+        if shares.isEmpty {
+            let main: FineMuscle
+            switch coarse {
+            case .chest: main = .chest
+            case .back: main = .lats
+            case .quads: main = .quads
+            case .hamstrings: main = .hamstrings
+            case .glutes: main = .glutes
+            case .shoulders: main = .sideDelts
+            case .biceps: main = .biceps
+            case .triceps: main = .triceps
+            case .calves: main = .calves
+            case .core: main = .abs
+            case .fullBody: return
+            }
+            shares = [main: 1.0]
+        }
+        guard let primary = shares.max(by: { $0.value < $1.value })?.key else { return }
+        custom.fineMuscleRaw = primary.rawValue
+        let secondary = shares.filter { $0.key != primary && $0.value > 0 && $0.value <= 0.5 }
+        custom.fineSecondaryShares = secondary.isEmpty ? nil : Dictionary(uniqueKeysWithValues: secondary.map { ($0.key.rawValue, $0.value) })
+    }
+
+    // MARK: - Schedule ahead
+
+    /// Why a block cannot be scheduled for `startDate`: it must be a Friday after today (a start today is a plain load).
+    static func scheduleIssues(startDate: Date, calendar: Calendar = .current, now: Date = Date()) -> [String] {
+        let startDay = calendar.startOfDay(for: startDate)
+        var issues: [String] = []
+        if calendar.component(.weekday, from: startDay) != PreparedWaveProgram.trainingWeekdays[0] {
+            issues.append("The program starts on a Friday (Fri to Wed, Thursday off). Pick a Friday.")
+        }
+        if startDay <= calendar.startOfDay(for: now) { issues.append("A scheduled block starts after today. To start today, load it now.") }
+        return issues
+    }
+
+    /// Seeds the program as a block that waits for its start date (`ScheduledBlockService`): the current block, its sessions and the
+    /// app's active-block bookkeeping are not touched. A block already scheduled is replaced. The opening loads written now are a
+    /// preview; they are recalculated from the latest data on the start day, and hand edits win.
+    @discardableResult
+    static func schedule(startDate: Date, deloadFirst: Bool, context: ModelContext,
+                         calendar: Calendar = .current, now: Date = Date()) throws -> LoadSummary {
+        let issues = scheduleIssues(startDate: startDate, calendar: calendar, now: now)
+        guard issues.isEmpty else { throw SeedError.refused(issues.joined(separator: " ")) }
+        if let old = ScheduledBlockService.draft(in: context) {
+            guard ScheduledBlockService.discard(old, context: context) else {
+                throw SeedError.refused("The block already scheduled has sessions that were started. Nothing was changed.")
+            }
+        }
+        let startDay = calendar.startOfDay(for: startDate)
+        let ids = resolveLiftIDs(in: context)
+        let template = PreparedWaveProgram.template(exerciseIds: ids, deloadFirst: deloadFirst)
+        try DUPProgramSeeder.seed(startDate: startDay, trainingWeekdays: PreparedWaveProgram.trainingWeekdays, context: context,
+                                  template: template, calendar: calendar, mesoName: template.name, mesoStatus: .draft,
+                                  mesoNotes: "Scheduled via the prepared program loader for \(startDay.formatted(date: .abbreviated, time: .omitted))")
+        guard let fresh = ScheduledBlockService.draft(in: context) else { return LoadSummary() }
+        ProgramGenerator.anchorLoadsForNewMeso(mesoBlock: fresh, context: context)
+        let summary = sizeOpeningLoads(of: fresh, previous: PreviousBlock.resolve(excluding: fresh, in: context), context: context, now: now)
+        try context.save()
         return summary
     }
 

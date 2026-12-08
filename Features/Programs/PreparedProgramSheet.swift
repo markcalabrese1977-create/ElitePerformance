@@ -10,12 +10,17 @@ struct PreparedProgramSheet: View {
     @StateObject private var seedGuard = SeedBackupGuard()
 
     @State private var startDate: Date = PreparedProgramSheet.defaultStart()
-    @State private var deloadFirst = true
+    @State private var deloadFirst = false
     @State private var confirming = false
     /// The sessions the lifter confirmed to skip (nil: a plain load). Set when the button is tapped, checked again by the seeder.
     @State private var skipIDs: Set<UUID>?
     @State private var failure: String?
     @State private var loaded: PreparedProgramSeeder.LoadSummary?
+    @State private var loadedScheduled = false
+    @State private var scheduleConfirm = false
+
+    /// A start after today seeds a block that waits for its day; a start today loads it now.
+    private var scheduling: Bool { Calendar.current.startOfDay(for: startDate) > Calendar.current.startOfDay(for: Date()) }
 
     /// The next Friday on or after today.
     static func defaultStart(now: Date = Date(), calendar: Calendar = .current) -> Date {
@@ -32,11 +37,12 @@ struct PreparedProgramSheet: View {
 
     var body: some View {
         let plan = plan
+        let issues = scheduling ? PreparedProgramSeeder.scheduleIssues(startDate: startDate) : plan.hardIssues
         NavigationStack {
             Form {
                 if let loaded {
                     Section("Loaded") {
-                        Text("The program is now your active block. Opening loads: \(loaded.sized) set from your history, \(loaded.anchored) kept from the history anchor, \(loaded.empty) left empty (enter on the day).")
+                        Text("\(loadedScheduled ? "The program is scheduled as your next block (Program tab). Your current block keeps running; the opening loads are recalculated on the start day. Preview: " : "The program is now your active block. Opening loads: ")\(loaded.sized) set from your history, \(loaded.anchored) kept from the history anchor, \(loaded.empty) left empty (enter on the day).")
                             .accessibilityIdentifier("preparedProgramLoaded")
                     }
                 } else {
@@ -47,11 +53,11 @@ struct PreparedProgramSheet: View {
                         Text("\(plan.totalWeeks) weeks from \(plan.startDay.formatted(date: .abbreviated, time: .omitted)).")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
-                    if !plan.hardIssues.isEmpty {
-                        Section("Can't load yet") {
-                            ForEach(plan.hardIssues, id: \.self) { Text($0).foregroundStyle(.red) }
+                    if !issues.isEmpty {
+                        Section(scheduling ? "Can't schedule yet" : "Can't load yet") {
+                            ForEach(issues, id: \.self) { Text($0).foregroundStyle(.red) }
                         }
-                    } else if !plan.toSkip.isEmpty {
+                    } else if !scheduling && !plan.toSkip.isEmpty {
                         // Planned sessions of the current block between today and the start: they can be skipped to load now.
                         Section("\(plan.toSkip.count) unfinished session\(plan.toSkip.count == 1 ? "" : "s") before the start") {
                             ForEach(plan.toSkip, id: \.persistentModelID) { s in
@@ -62,9 +68,16 @@ struct PreparedProgramSheet: View {
                         }
                     }
                     Section("What happens") {
-                        Text(plan.replace.message)
-                        Text("Your current block is archived. Your profile is not changed.")
-                            .font(.footnote).foregroundStyle(.secondary)
+                        if scheduling {
+                            Text("The program is seeded now as your next block and starts \(plan.startDay.formatted(date: .abbreviated, time: .omitted)). Your current block and its sessions are not touched until then; you can view and edit the new block in the Program tab. On the start day the opening loads are recalculated from your latest data (what you edit stays), sessions of the old block still unfinished are skipped, and its planned sessions from the start day on are removed.")
+                            if let waiting = ScheduledBlockService.draft(in: context) {
+                                Text("This replaces the block already scheduled: \(ScheduledBlockService.description(of: waiting)).").font(.footnote).foregroundStyle(.orange)
+                            }
+                        } else {
+                            Text(plan.replace.message)
+                            Text("Your current block is archived. Your profile is not changed.")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
                     }
                     Section(plan.missing.isEmpty ? "Exercises (all found)" : "Exercises (\(plan.missing.count) will be added)") {
                         ForEach(plan.rows) { row in
@@ -76,12 +89,18 @@ struct PreparedProgramSheet: View {
                         }
                     }
                     Section {
+                        if scheduling {
+                            Button("Schedule for \(plan.startDay.formatted(date: .abbreviated, time: .omitted))") { scheduleConfirm = true }
+                                .disabled(!issues.isEmpty)
+                                .accessibilityIdentifier("preparedProgramSchedule")
+                        } else {
                         Button(plan.canSkipAndLoad ? "Skip these \(plan.toSkip.count) session\(plan.toSkip.count == 1 ? "" : "s") and load" : "Load program") {
                             skipIDs = plan.canSkipAndLoad ? Set(plan.toSkip.compactMap(\.id)) : nil
                             confirming = true
                         }
                         .disabled(!(plan.isAllowed || plan.canSkipAndLoad))
                         .accessibilityIdentifier("preparedProgramLoad")
+                        }
                     }
                 }
             }
@@ -95,10 +114,24 @@ struct PreparedProgramSheet: View {
                 Text(skipIDs == nil ? "\(plan.replace.message) A backup is taken first."
                      : "The \(skipIDs?.count ?? 0) unfinished sessions before the start are marked skipped. \(plan.replace.message) A backup is taken first.")
             }
+            .alert("Schedule this program?", isPresented: $scheduleConfirm) {
+                Button("Schedule") { scheduleBlock() }
+                Button("Cancel", role: .cancel) {}
+            } message: { Text("It becomes your active block on \(startDate.formatted(date: .abbreviated, time: .omitted)). Your current block keeps running until then. A backup is taken first.") }
             .alert("Couldn't load the program", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
                 Button("OK", role: .cancel) {}
             } message: { Text(failure ?? "") }
             .seedBackupGuard(seedGuard)
+        }
+    }
+
+    private func scheduleBlock() {
+        let start = startDate, deload = deloadFirst
+        DispatchQueue.main.async {
+            seedGuard.run(container: context.container) {
+                do { loaded = try PreparedProgramSeeder.schedule(startDate: start, deloadFirst: deload, context: context); loadedScheduled = true }
+                catch { failure = error.localizedDescription }
+            }
         }
     }
 

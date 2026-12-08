@@ -5132,6 +5132,263 @@ final class PreparedWaveProgramTests: XCTestCase {
         XCTAssertEqual(Set(try ctx.fetch(FetchDescriptor<Session>()).filter { $0.skippedAt != nil && $0.skippedAt == noon }.compactMap(\.id)), skipIDs, "exactly those three carry the new skippedAt")
     }
 
+    // MARK: Scheduled block (a draft that waits for its start day)
+
+    private func envPath(_ name: String) throws -> String {
+        try XCTUnwrap(ProcessInfo.processInfo.environment[name], "set TEST_RUNNER_\(name)")
+    }
+
+    private func blockLines(_ ctx: ModelContext, status: MesoStatus = .active) throws -> [String] {
+        let b = try XCTUnwrap(try ctx.fetch(FetchDescriptor<MesoBlock>()).first { $0.name == PreparedWaveProgram.name && $0.status == status })
+        return b.sessions.sorted { ($0.date, $0.weekIndex) < ($1.date, $1.weekIndex) }.flatMap { s in
+            s.items.sorted { $0.order < $1.order }.map { i in
+                "\(s.date.timeIntervalSince1970)|\(s.weekIndex)|\(s.dayLabel ?? "-")|\(i.exerciseId.hasPrefix("custom_") ? (i.exerciseNameSnapshot ?? "?") : i.exerciseId)|\(i.waveRaw ?? "-")|\(i.targetSets)|\(i.repMin ?? -1)-\(i.repMax ?? -1)|\(i.targetRIR)|\(i.suggestedLoad)|\(i.plannedLoadsBySet)"
+            }
+        }
+    }
+
+    func test_schedule_leavesTheCurrentBlockUntouched_andActivationOnTheStartDay_doesTheSixThings() throws {
+        let ctx = try makeContext()
+        let cal = Calendar.current
+        let start1 = friday(after: Date(), weeks: 1)
+        let start2 = friday(after: Date(), weeks: 3)
+        try PreparedProgramSeeder.apply(startDate: start1, deloadFirst: false, context: ctx)
+        let blockA = try XCTUnwrap(try ctx.fetch(FetchDescriptor<MesoBlock>()).first { $0.status == .active })
+        let before = Dictionary(uniqueKeysWithValues: blockA.sessions.map { ($0.id!, fingerprint($0)) })
+        let appStart = try ctx.fetch(FetchDescriptor<AppState>()).first?.activeMesoStartDate
+
+        // Scheduling twice leaves ONE draft, the current block as it was, and no empty block anywhere.
+        try PreparedProgramSeeder.schedule(startDate: start2, deloadFirst: true, context: ctx)
+        try PreparedProgramSeeder.schedule(startDate: start2, deloadFirst: false, context: ctx)
+        let blocks = try ctx.fetch(FetchDescriptor<MesoBlock>())
+        XCTAssertEqual(blocks.filter { $0.status == .draft }.count, 1)
+        XCTAssertEqual(blocks.filter { $0.status == .active }.count, 1)
+        XCTAssertTrue(blocks.allSatisfy { !$0.sessions.isEmpty }, "no empty block")
+        XCTAssertEqual(blockA.status, .active)
+        XCTAssertEqual(Dictionary(uniqueKeysWithValues: blockA.sessions.map { ($0.id!, fingerprint($0)) }), before, "the current block is untouched")
+        XCTAssertEqual(try ctx.fetch(FetchDescriptor<AppState>()).first?.activeMesoStartDate, appStart)
+        let draft = try XCTUnwrap(ScheduledBlockService.draft(in: ctx))
+        XCTAssertEqual(draft.sessions.count, 72)
+        XCTAssertEqual(draft.startDate, start2)
+
+        // Not due yet: nothing happens.
+        XCTAssertEqual(ScheduledBlockService.activateIfDue(context: ctx, now: cal.date(byAdding: .day, value: -1, to: start2)!).outcome, .none)
+        XCTAssertEqual(draft.status, .draft)
+
+        // A hand edit on the draft wins at activation.
+        let edited = try XCTUnwrap(draft.sessions.sorted { $0.date < $1.date }.first?.items.sorted { $0.order < $1.order }.first)
+        edited.suggestedLoad = 123; edited.plannedLoadsBySet = [123, 123, 123, 123]; edited.planEdited = true
+        let pastPlanned = blockA.sessions.filter { $0.date < start2 && $0.status == .planned }
+        let laterPlanned = Set(blockA.sessions.filter { cal.startOfDay(for: $0.date) >= start2 }.compactMap(\.id))
+        XCTAssertFalse(pastPlanned.isEmpty); XCTAssertFalse(laterPlanned.isEmpty)
+
+        let at = cal.date(byAdding: .hour, value: 8, to: start2)!
+        let r = ScheduledBlockService.activateIfDue(context: ctx, now: at)
+        XCTAssertEqual(r.outcome, .activated)
+        XCTAssertTrue(r.notice?.contains("\(pastPlanned.count) unfinished sessions") == true, r.notice ?? "nil")
+        XCTAssertEqual(draft.status, .active)
+        XCTAssertEqual(blockA.status, .archived)
+        XCTAssertTrue(pastPlanned.allSatisfy { $0.skippedAt == at }, "past-dated unfinished sessions are skipped")
+        XCTAssertTrue(laterPlanned.isDisjoint(with: Set(try ctx.fetch(FetchDescriptor<Session>()).compactMap(\.id))), "the old block's planned sessions from the start day are gone")
+        XCTAssertEqual(edited.suggestedLoad, 123, "a hand edit wins"); XCTAssertEqual(edited.plannedLoadsBySet, [123, 123, 123, 123])
+        XCTAssertEqual(try ctx.fetch(FetchDescriptor<AppState>()).first?.activeMesoStartDate, start2)
+        XCTAssertEqual(ScheduledBlockService.activateIfDue(context: ctx, now: at).outcome, .none, "idempotent")
+        XCTAssertNil(ScheduledBlockService.draft(in: ctx))
+        ScheduledBlockService.dismissNotice()
+    }
+
+    func test_activation_waitsForAStartedSession_andChangesNothing() throws {
+        let ctx = try makeContext()
+        let cal = Calendar.current
+        let start1 = friday(after: Date(), weeks: 1), start2 = friday(after: Date(), weeks: 3)
+        try PreparedProgramSeeder.apply(startDate: start1, deloadFirst: false, context: ctx)
+        try PreparedProgramSeeder.schedule(startDate: start2, deloadFirst: false, context: ctx)
+        let blockA = try XCTUnwrap(try ctx.fetch(FetchDescriptor<MesoBlock>()).first { $0.status == .active })
+        let busy = try XCTUnwrap(blockA.sessions.filter { $0.date < start2 }.sorted { $0.date < $1.date }.last)
+        busy.status = .inProgress
+        let before = try ctx.fetch(FetchDescriptor<Session>()).map { fingerprint($0) + "|\($0.skippedAt != nil)" }.sorted()
+        let r = ScheduledBlockService.activateIfDue(context: ctx, now: cal.date(byAdding: .hour, value: 8, to: start2)!)
+        XCTAssertEqual(r.outcome, .waiting)
+        XCTAssertTrue(r.notice?.contains("started or has logged") == true)
+        XCTAssertEqual(try ctx.fetch(FetchDescriptor<Session>()).map { fingerprint($0) + "|\($0.skippedAt != nil)" }.sorted(), before)
+        XCTAssertEqual(blockA.status, .active); XCTAssertEqual(ScheduledBlockService.draft(in: ctx)?.status, .draft)
+    }
+
+    func test_whileADraftWaits_loadNow_replace_andNextMeso_refuse_andSayWhich() throws {
+        let ctx = try makeContext()
+        let start1 = friday(after: Date(), weeks: 1), start2 = friday(after: Date(), weeks: 3)
+        try PreparedProgramSeeder.apply(startDate: start1, deloadFirst: false, context: ctx)
+        try PreparedProgramSeeder.schedule(startDate: start2, deloadFirst: false, context: ctx)
+        XCTAssertThrowsError(try PreparedProgramSeeder.apply(startDate: friday(after: Date(), weeks: 2), deloadFirst: false, context: ctx)) {
+            XCTAssertTrue($0.localizedDescription.contains("scheduled block is waiting: \(PreparedWaveProgram.name)"), $0.localizedDescription)
+        }
+        XCTAssertThrowsError(try DUPProgramReplaceService.replacePlannedProgram(startDate: start2, trainingWeekdays: PreparedWaveProgram.trainingWeekdays, context: ctx)) {
+            XCTAssertTrue($0.localizedDescription.contains("scheduled block is waiting"))
+        }
+        let blockA = try XCTUnwrap(try ctx.fetch(FetchDescriptor<MesoBlock>()).first { $0.status == .active })
+        let plan = SessionItemEditService.planNextMeso(meso: blockA, name: "Next", startDate: start2, endOldMesoNow: true, context: ctx)
+        XCTAssertTrue(plan.refusals.contains { if case .scheduledBlockWaiting(let w) = $0 { return w.contains(PreparedWaveProgram.name) } else { return false } })
+        XCTAssertEqual(try ctx.fetch(FetchDescriptor<MesoBlock>()).count, 2, "nothing was replaced")
+    }
+
+    func test_scheduledBlock_isInvisibleToTodayAndTheLaunchPasses() throws {
+        let ctx = try makeContext()
+        let start1 = friday(after: Date(), weeks: 1), start2 = friday(after: Date(), weeks: 3)
+        try PreparedProgramSeeder.apply(startDate: start1, deloadFirst: false, context: ctx)
+        try PreparedProgramSeeder.schedule(startDate: start2, deloadFirst: false, context: ctx)
+        func everything() throws -> [String] {
+            try ctx.fetch(FetchDescriptor<Session>()).map { fingerprint($0) + "|\($0.meso?.status.rawValue ?? "-")" }.sorted()
+        }
+        let before = try everything()
+        for b in StartupBackfills.registered { b.run(ctx) }
+        XCTAssertEqual(try everything(), before, "no launch pass touches a planned session of the current or the scheduled block")
+        let drafts = try ctx.fetch(FetchDescriptor<Session>()).filter { $0.meso?.status == .draft }
+        XCTAssertEqual(drafts.count, 72)
+    }
+
+    /// Mark's Dec 8 08:59 backup: schedule Friday's block on Tuesday; nothing in the store changes; on Friday morning the activation
+    /// produces the block the old immediate seed gives (line for line), the past sessions are skipped, the replaced ones are gone.
+    func test_dec8Backup_scheduleThenActivate_equalsTheFridayMorningSeed_andChangesNothingElse() throws {
+        let path = try envPath("EP_MARK_1208")
+        EffortTracking.mode = .detailed
+        let cal = Calendar.current
+        let start = cal.date(from: DateComponents(year: 2026, month: 12, day: 11))!
+        let tuesday = cal.date(from: DateComponents(year: 2026, month: 12, day: 8, hour: 12))!
+        let friMorning = cal.date(from: DateComponents(year: 2026, month: 12, day: 11, hour: 8))!
+        let ref = try makeContext()
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: ref.container)
+        try PreparedProgramSeeder.apply(startDate: start, deloadFirst: false, context: ref, now: friMorning)
+        let reference = try blockLines(ref)
+
+        let ctx = try makeContext()
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: ctx.container)
+        func store() throws -> [UUID: String] {
+            Dictionary(uniqueKeysWithValues: try ctx.fetch(FetchDescriptor<Session>()).map { ($0.id!, fingerprint($0) + "|skipped=\($0.skippedAt != nil)") })
+        }
+        let before = try store()
+        let oldBlockCount = try ctx.fetch(FetchDescriptor<MesoBlock>()).count
+        try PreparedProgramSeeder.schedule(startDate: start, deloadFirst: false, context: ctx, now: tuesday)
+        let draftIDs = Set(try XCTUnwrap(ScheduledBlockService.draft(in: ctx)).sessions.compactMap(\.id))
+        let afterSchedule = try store()
+        for (id, was) in before { XCTAssertEqual(afterSchedule[id], was, "scheduling changes no existing session") }
+        XCTAssertEqual(Set(afterSchedule.keys).subtracting(draftIDs), Set(before.keys))
+        XCTAssertEqual(try ctx.fetch(FetchDescriptor<MesoBlock>()).count, oldBlockCount + 1)
+        XCTAssertEqual(try blockLines(ctx, status: .draft).count, reference.count)
+
+        let oldActive = try XCTUnwrap(try ctx.fetch(FetchDescriptor<MesoBlock>()).first { $0.status == .active })
+        let willSkip = Set(oldActive.sessions.filter { $0.status == .planned && $0.skippedAt == nil && cal.startOfDay(for: $0.date) < start }.compactMap(\.id))
+        let willDelete = Set(oldActive.sessions.filter { $0.status == .planned && cal.startOfDay(for: $0.date) >= start }.compactMap(\.id))
+        let r = ScheduledBlockService.activateIfDue(context: ctx, now: friMorning)
+        XCTAssertEqual(r.outcome, .activated, r.notice ?? "")
+        XCTAssertEqual(try blockLines(ctx), reference, "the activated block is the Friday-morning seed, line for line")
+        let after = try store()
+        for (id, was) in before {
+            if willDelete.contains(id) { XCTAssertNil(after[id]); continue }
+            if willSkip.contains(id) { XCTAssertEqual(after[id], was.replacingOccurrences(of: "skipped=false", with: "skipped=true")); continue }
+            XCTAssertEqual(after[id], was, "nothing else changes")
+        }
+        XCTAssertEqual(oldActive.status, .archived)
+        print("RPT scheduleThenActivate: skipped \(willSkip.count), deleted \(willDelete.count), notice: \(r.notice ?? "-")")
+        ScheduledBlockService.dismissNotice()
+    }
+
+    /// The accidental deload seed (Dec 8 10:29 backup): a second seed now sizes from the real previous block, so it is the Friday seed.
+    func test_secondSeedOnTheAccidentalDeloadBackup_usesTheRealPreviousBlock_andLeavesNoEmptyBlock() throws {
+        let pathA = try envPath("EP_MARK_1208"), pathB = try envPath("EP_MARK_1208B")
+        EffortTracking.mode = .detailed
+        let cal = Calendar.current
+        let start = cal.date(from: DateComponents(year: 2026, month: 12, day: 11))!
+        let morning = cal.date(from: DateComponents(year: 2026, month: 12, day: 11, hour: 8))!
+        let ref = try makeContext()
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: pathA), modelContainer: ref.container)
+        try PreparedProgramSeeder.apply(startDate: start, deloadFirst: false, context: ref, now: morning)
+        let reference = try blockLines(ref)
+        let ctx = try makeContext()
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: pathB), modelContainer: ctx.container)
+        try PreparedProgramSeeder.apply(startDate: start, deloadFirst: false, context: ctx, now: cal.date(from: DateComponents(year: 2026, month: 12, day: 8, hour: 11))!)
+        XCTAssertEqual(try blockLines(ctx), reference, "same loads as the preview, line for line")
+        let blocks = try ctx.fetch(FetchDescriptor<MesoBlock>())
+        XCTAssertEqual(blocks.filter { $0.name == PreparedWaveProgram.name }.count, 1, "no empty archived copy")
+        XCTAssertTrue(blocks.allSatisfy { !$0.sessions.isEmpty })
+        XCTAssertEqual(blocks.filter { $0.status == .active }.count, 1)
+    }
+
+    /// Sets per muscle of Mark's wave block, and the muscles the loader maps.
+    func test_wave_setsPerMuscle_matchTheWeeklyCounts_withTheLoaderMappingItsExercises() throws {
+        let path = try envPath("EP_MARK_1208")
+        EffortTracking.mode = .detailed
+        let cal = Calendar.current
+        let start = cal.date(from: DateComponents(year: 2026, month: 12, day: 11))!
+        let ctx = try makeContext()
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: ctx.container)
+        try PreparedProgramSeeder.schedule(startDate: start, deloadFirst: false, context: ctx, now: cal.date(from: DateComponents(year: 2026, month: 12, day: 8, hour: 12))!)
+        let draft = try XCTUnwrap(ScheduledBlockService.draft(in: ctx))
+        let customs = try ctx.fetch(FetchDescriptor<CustomExercise>())
+        let weeks = BlockSetsPerMuscle.weeks(of: draft, customs: customs)
+        XCTAssertEqual(weeks.count, 12)
+        for w in weeks {
+            let r = Dictionary(uniqueKeysWithValues: BlockSetsPerMuscle.rows(w).filter { $0.direct > 0 }.map { ($0.name, $0.direct) })
+            XCTAssertEqual(r, ["Back": 21, "Chest": 17, "Quads": 13, "Biceps": 10, "Hamstrings": 9, "Triceps": 9, "Calves": 6, "Glutes": 4, "Rear delts": 4, "Side delts": 2], "week \(w.index)")
+            XCTAssertEqual(w.unmappedSets, 0, "week \(w.index): every exercise has a muscle")
+            let weighted = Dictionary(uniqueKeysWithValues: BlockSetsPerMuscle.rows(w).map { ($0.name, $0.weighted) })
+            XCTAssertGreaterThan(weighted["Triceps"] ?? 0, 9, "weighted credits the pressing helpers")
+        }
+        // The three the loader created (they were unmapped before): Smith Machine Bench Press, Single Leg Extension, Supinated DB Curl.
+        for (name, muscle) in [("Smith Machine Bench Press", FineMuscle.chest), ("Single Leg Extension", .quads), ("Supinated DB Curl", .biceps)] {
+            let c = try XCTUnwrap(customs.first { $0.name == name }, name)
+            XCTAssertEqual(c.fineMuscleRaw, muscle.rawValue, name)
+            XCTAssertEqual(c.fineShares?[muscle], 1.0)
+        }
+    }
+
+    /// Alternating Dumbbell Curl and Seated Hammer Curl (Mark's 11:21 customs) agree with the built-in curls they resemble.
+    func test_markCurlCustoms_matchTheirBuiltInTwins() throws {
+        let path = try envPath("EP_MARK_1121")
+        let ctx = try makeContext()
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: ctx.container)
+        let customs = try ctx.fetch(FetchDescriptor<CustomExercise>())
+        let alt = try XCTUnwrap(customs.first { $0.name == "Alternating Dumbbell Curl" }?.fineShares)
+        let seated = try XCTUnwrap(customs.first { $0.name == "Seated Hammer Curl" }?.fineShares)
+        XCTAssertEqual(alt, ExerciseMuscleShares.shares(for: "barbell_curl"), "biceps 1, forearms 0.25 like the barbell curl")
+        XCTAssertEqual(seated, ExerciseMuscleShares.shares(for: "hammer_curl"), "biceps 1, forearms 0.5 like the hammer curl")
+    }
+
+    /// Ship rule: launch passes leave every session, item and load of Mark's 11:21 seeded block, and of Angela's Dec 3 backup, as they were.
+    func test_launchPasses_changeNoPlannedSessionItemOrLoad_onMark1121_andAngela1203() throws {
+        var any = false
+        for (name, key, clockDay) in [("Mark 11:21", "EP_MARK_1121", DateComponents(year: 2026, month: 12, day: 8, hour: 12)),
+                                      ("Angela Dec 3", "EP_ANGELA_1203", DateComponents(year: 2026, month: 12, day: 4, hour: 12))] {
+            guard let path = ProcessInfo.processInfo.environment[key] else { continue }
+            any = true
+            let ctx = try makeContext()
+            _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: ctx.container)
+            let now = Calendar.current.date(from: clockDay)!
+            PlaceholderRefresh.clock = { now }
+            defer { PlaceholderRefresh.clock = { Date() } }
+            // Everything but the coach note: the session, its items, every load (planned and logged).
+            func state() throws -> [String: String] {
+                Dictionary(uniqueKeysWithValues: try ctx.fetch(FetchDescriptor<Session>()).map { s in
+                    let items = s.items.sorted { $0.order < $1.order }.map { i in
+                        "\(i.exerciseId)|\(i.order)|\(i.waveRaw ?? "-")|\(i.targetSets)|\(i.repMin ?? -1)-\(i.repMax ?? -1)|\(i.targetRIR)|\(i.suggestedLoad)|\(i.plannedLoadsBySet)|\(i.plannedRepsBySet)|\(i.actualLoads)|\(i.actualReps)|\(i.actualRIRs)|\(i.planEdited)"
+                    }
+                    return (s.id!.uuidString, "\(s.status.rawValue)|\(s.date.timeIntervalSince1970)|\(s.weekIndex)|\(s.dayLabel ?? "-")|\(s.skippedAt != nil)|" + items.joined(separator: ";"))
+                })
+            }
+            func notes() throws -> [String: String] {
+                Dictionary(uniqueKeysWithValues: try ctx.fetch(FetchDescriptor<Session>()).flatMap { s in s.items.map { ("\(s.id!.uuidString)|\($0.order)", $0.coachNote ?? "-") } })
+            }
+            let before = try state(), notesBefore = try notes()
+            for b in StartupBackfills.registered { b.run(ctx) }
+            ScheduledBlockService.activateIfDue(context: ctx, now: now)
+            let after = try state()
+            XCTAssertEqual(after.count, before.count, "\(name): session count")
+            XCTAssertEqual(after.filter { before[$0.key] != $0.value }.count, 0, "\(name): launch passes change no session, item or load")
+            let noteChanges = try notes().filter { notesBefore[$0.key] != $0.value }
+            print("RPT launch \(name): \(before.count) sessions, no load or item changed; coach notes written by the startup passes: \(noteChanges.count) (\(Set(noteChanges.values).sorted()))")
+        }
+        try XCTSkipUnless(any, "set TEST_RUNNER_EP_MARK_1121 / EP_ANGELA_1203")
+    }
+
     /// Skipping never touches a completed, started or logged session: they still refuse.
     func test_skipAndLoad_neverSkipsStartedOrLoggedSessions() throws {
         let ctx = try makeContext()
