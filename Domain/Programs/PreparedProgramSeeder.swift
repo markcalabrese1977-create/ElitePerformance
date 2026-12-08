@@ -277,11 +277,16 @@ enum PreparedProgramSeeder {
 
     // MARK: - Opening loads
 
+    /// How the verdict factor combines with the RIR sizing of an opening load. `current` is the rule every start has used (factor on
+    /// top of RIR-2 sizing for every lift); `mixed` drops the factor for a progressing lift only.
+    enum OpeningLoadRule: Equatable { case current, mixed }
+
     /// Re-sizes every unedited, unlogged item of `fresh`: a working item by `HistorySeedLoad.nextMesoSeed` (the previous block's peak
     /// x its verdict's share, sized for the item's reps and RIR, so each letter gets the load for its own rep range), a deload item
     /// by `DeloadRule`. An item with no usable history keeps whatever the seeder's history anchor wrote.
     @discardableResult
-    static func sizeOpeningLoads(of fresh: MesoBlock, previous: MesoBlock?, context: ModelContext, now: Date = Date()) -> LoadSummary {
+    static func sizeOpeningLoads(of fresh: MesoBlock, previous: MesoBlock?, context: ModelContext, now: Date = Date(),
+                                 rule: OpeningLoadRule = .current) -> LoadSummary {
         let freshIDs = Set(fresh.sessions.map(\.persistentModelID))
         let history = ((try? context.fetch(FetchDescriptor<Session>())) ?? []).filter { !freshIDs.contains($0.persistentModelID) }
         let custom = (try? context.fetch(FetchDescriptor<CustomExercise>())) ?? []
@@ -325,8 +330,11 @@ enum PreparedProgramSeeder {
                                                   source: z.basis.rawValue, workingLoad: z.workingLoad, capLoad: z.capLoad))
                     } else {
                         let v = verdicts[canonical]
-                        let gate = SessionItemEditService.nextMesoGate(verdict: v?.verdict, flatForLast: v?.flatForLast ?? 0,
+                        var gate = SessionItemEditService.nextMesoGate(verdict: v?.verdict, flatForLast: v?.flatForLast ?? 0,
                                                                        fallback: SessionItemEditService.nextMesoPeakFactor)
+                        // The mixed rule: RIR-2 sizing already leaves the reserve, so a progressing lift is not cut again by the
+                        // verdict factor; a plateaued or declining one (and one with no verdict) keeps its reduction.
+                        if rule == .mixed, v?.verdict == .progressing { gate.factor = 1.0 }
                         let seed = HistorySeedLoad.nextMesoSeed(
                             for: item.exerciseId, goalReps: reps, targetRIR: item.targetRIR, previousMeso: previousSessions,
                             allSessions: history, loadIncrement: step, unit: unit, bodyWeight: profile?.bodyWeight,

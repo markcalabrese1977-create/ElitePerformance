@@ -96,7 +96,7 @@ enum ScheduledBlockService {
         try? context.save()
 
         if d.name == PreparedWaveProgram.name {
-            PreparedProgramSeeder.sizeOpeningLoads(of: d, previous: previous, context: context, now: now)
+            PreparedProgramSeeder.sizeOpeningLoads(of: d, previous: previous, context: context, now: now, rule: activationRule)
         } else {
             ProgramGenerator.anchorLoadsForNewMeso(mesoBlock: d, context: context)
         }
@@ -109,6 +109,10 @@ enum ScheduledBlockService {
         UserDefaults.standard.set(line, forKey: noticeKey)
         return Activation(outcome: .activated, notice: line)
     }
+
+    /// The opening-load rule the activation re-size uses. The seeding preview always uses the current rule. Not final: it is compared
+    /// with the lifter's first weeks before it is settled.
+    nonisolated(unsafe) static var activationRule: PreparedProgramSeeder.OpeningLoadRule = .mixed
 
     static let noticeKey = "meso.activationNotice"
     static var pendingNotice: String? { UserDefaults.standard.string(forKey: noticeKey) }

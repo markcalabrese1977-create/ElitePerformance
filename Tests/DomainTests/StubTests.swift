@@ -5275,6 +5275,8 @@ final class PreparedWaveProgramTests: XCTestCase {
         XCTAssertEqual(try ctx.fetch(FetchDescriptor<MesoBlock>()).count, oldBlockCount + 1)
         XCTAssertEqual(try blockLines(ctx, status: .draft).count, reference.count)
 
+        ScheduledBlockService.activationRule = .current   // this test pins the activation to the old immediate seed; the mixed rule has its own test
+        defer { ScheduledBlockService.activationRule = .mixed }
         let oldActive = try XCTUnwrap(try ctx.fetch(FetchDescriptor<MesoBlock>()).first { $0.status == .active })
         let willSkip = Set(oldActive.sessions.filter { $0.status == .planned && $0.skippedAt == nil && cal.startOfDay(for: $0.date) < start }.compactMap(\.id))
         let willDelete = Set(oldActive.sessions.filter { $0.status == .planned && cal.startOfDay(for: $0.date) >= start }.compactMap(\.id))
@@ -5290,6 +5292,40 @@ final class PreparedWaveProgramTests: XCTestCase {
         XCTAssertEqual(oldActive.status, .archived)
         print("RPT scheduleThenActivate: skipped \(willSkip.count), deleted \(willDelete.count), notice: \(r.notice ?? "-")")
         ScheduledBlockService.dismissNotice()
+    }
+
+    /// The mixed opening-load rule at activation: a progressing lift is sized by RIR alone; plateaued and no-verdict lifts are as before.
+    func test_activation_mixedRule_dropsTheFactorForProgressingLiftsOnly() throws {
+        let path = try envPath("EP_MARK_1208")
+        EffortTracking.mode = .detailed
+        let cal = Calendar.current
+        let start = cal.date(from: DateComponents(year: 2026, month: 12, day: 11))!
+        let friMorning = cal.date(from: DateComponents(year: 2026, month: 12, day: 11, hour: 8))!
+        let ref = try makeContext()
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: ref.container)
+        try PreparedProgramSeeder.apply(startDate: start, deloadFirst: false, context: ref, now: friMorning)
+        let reference = try blockLines(ref)
+        let ctx = try makeContext()
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: ctx.container)
+        try PreparedProgramSeeder.schedule(startDate: start, deloadFirst: false, context: ctx, now: cal.date(from: DateComponents(year: 2026, month: 12, day: 8, hour: 12))!)
+        XCTAssertEqual(ScheduledBlockService.activationRule, .mixed)
+        XCTAssertEqual(ScheduledBlockService.activateIfDue(context: ctx, now: friMorning).outcome, .activated)
+        let got = try blockLines(ctx)
+        XCTAssertEqual(got.count, reference.count)
+        var changed: [String: (Double, Double)] = [:]
+        for (g, r) in zip(got, reference) where g != r {
+            let a = g.split(separator: "|").map(String.init), b = r.split(separator: "|").map(String.init)
+            XCTAssertEqual(Array(a[0..<8]), Array(b[0..<8]), "only loads differ")
+            let ga = Double(a[8])!, rb = Double(b[8])!
+            XCTAssertGreaterThan(ga, rb, "the mixed rule opens higher, never lower: \(a[3])")
+            changed["\(a[3]) wk\(a[1]) \(a[2])"] = (rb, ga)
+        }
+        for name in ["decline_bench_press", "t_bar_row", "cable_tricep_rope_pushdown"] {
+            XCTAssertTrue(changed.keys.contains { key in key.hasPrefix(name) }, "\(name) opens higher")
+        }
+        let plateaued = ["Seated Leg Curl", "seated_leg_curl", "Smith Incline Bench Press", "hammer_curl", "dumbbell_lateral_raise"]
+        XCTAssertTrue(changed.keys.allSatisfy { k in !plateaued.contains { k.hasPrefix($0) } }, "plateaued lifts keep their reduction")
+        print("RPT mixedRule: \(changed.count) item groups open higher: " + changed.sorted { $0.key < $1.key }.prefix(12).map { "\($0.key) \($0.value.0)->\($0.value.1)" }.joined(separator: "; "))
     }
 
     /// The accidental deload seed (Dec 8 10:29 backup): a second seed now sizes from the real previous block, so it is the Friday seed.
