@@ -156,7 +156,7 @@ struct TodayTabView: View {
                                     viewModel: SessionScreenViewModel(session: session)
                                 )
                             } label: {
-                                SessionSummaryRow(session: session)
+                                SessionSummaryRow(session: session, scheduled: TodaySessions.isScheduled(session))
                             }
                         }
                     }
@@ -263,6 +263,11 @@ struct TodayTabView: View {
 
             if let session = todaySession {
                 TodaySessionCard(session: session)
+            } else if let next = TodaySessions.next(sessions) {
+                Text(TodaySessions.nextLine(next))
+                    .font(.subheadline)
+                    .fontWeight(.semibold)
+                    .accessibilityIdentifier("todayNextLine")
             } else {
                 Text("Tap on a future session to start planning your week.")
                     .font(.caption)
@@ -287,6 +292,7 @@ struct TodayTabView: View {
                 .buttonStyle(.plain)
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding()
         .background(
             RoundedRectangle(cornerRadius: 16)
@@ -385,6 +391,8 @@ struct TodaySessionCard: View {
 
 struct SessionSummaryRow: View {
     let session: Session
+    /// A session of the scheduled block (not started yet): tagged "Scheduled".
+    var scheduled = false
 
     private var exercisesText: String {
         let count = session.items.count
@@ -418,12 +426,12 @@ struct SessionSummaryRow: View {
 
             Spacer()
 
-            Text(session.status.displayTitle)
+            Text(scheduled ? "Scheduled" : session.status.displayTitle)
                 .font(.caption2)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
-                .background(statusColor.opacity(0.15))
-                .foregroundColor(statusColor)
+                .background((scheduled ? Color.orange : statusColor).opacity(0.15))
+                .foregroundColor(scheduled ? .orange : statusColor)
                 .clipShape(Capsule())
         }
         .padding(.vertical, 4)
@@ -611,15 +619,16 @@ struct MissedSessionsRow: View {
 /// today up to the new block's start); when no active block has sessions, every session. A block scheduled ahead (`.draft`) is in neither:
 /// it appears here only once it is active. Pure, so it can be tested with a clock.
 enum TodaySessions {
+    /// The active block's sessions, plus unfinished sessions of the block just archived that fall between today and the new block's start
+    /// (the next-block flow keeps the old block running until then). A skipped session is never shown: the lifter, or a block change, took
+    /// it off the plan, and it stays in its block only as history.
     static func activeBlockSessions(_ sessions: [Session], now: Date = Date(), calendar: Calendar = .current) -> [Session] {
         let todayStart = calendar.startOfDay(for: now)
-        let activeSessions = sessions.filter { $0.meso?.status == .active }
-        // Carry-over: non-completed sessions still on the most recently archived block, dated from today up to (but not including) the
-        // new meso's start. Surfaces prior-block sessions in Today/Upcoming until the new program begins, while leaving them attached to
-        // their archived block so their original labels and week structure stay correct in History.
-        let activeMesoStartDate = activeSessions.compactMap { $0.meso?.startDate }.min() ?? now
+        let activeSessions = sessions.filter { $0.meso?.status == .active && $0.skippedAt == nil }
+        let activeMesoStartDate = sessions.filter { $0.meso?.status == .active }.compactMap { $0.meso?.startDate }.min() ?? now
         let carryOverSessions = sessions.filter {
             $0.meso?.status == .archived &&
+            $0.skippedAt == nil &&
             $0.status != .completed &&
             $0.date >= todayStart &&
             $0.date < activeMesoStartDate
@@ -627,20 +636,39 @@ enum TodaySessions {
         return (activeSessions + carryOverSessions).sorted { $0.date < $1.date }
     }
 
+    /// With no active block at all, everything except skipped sessions and a block still waiting to start.
     static func visible(_ sessions: [Session], now: Date = Date(), calendar: Calendar = .current) -> [Session] {
         let active = activeBlockSessions(sessions, now: now, calendar: calendar)
-        return active.isEmpty ? sessions : active
+        return active.isEmpty ? sessions.filter { $0.skippedAt == nil && $0.meso?.status != .draft } : active
     }
+
+    /// The sessions of the scheduled block (status draft), which Upcoming shows labelled "Scheduled". Never Today.
+    static func scheduled(_ sessions: [Session]) -> [Session] {
+        sessions.filter { $0.meso?.status == .draft && $0.meso?.isMaintenance != true && $0.skippedAt == nil }
+    }
+
+    static func isScheduled(_ session: Session) -> Bool { session.meso?.status == .draft }
 
     static func upcoming(_ sessions: [Session], now: Date = Date(), calendar: Calendar = .current) -> [Session] {
         let todayStart = calendar.startOfDay(for: now)
         let tomorrowStart = calendar.date(byAdding: .day, value: 1, to: todayStart)!
-        return visible(sessions, now: now, calendar: calendar).filter { $0.date >= tomorrowStart }
+        return (visible(sessions, now: now, calendar: calendar) + scheduled(sessions))
+            .filter { $0.date >= tomorrowStart }
+            .sorted { $0.date < $1.date }
     }
 
     static func today(_ sessions: [Session], now: Date = Date(), calendar: Calendar = .current) -> Session? {
         let todayStart = calendar.startOfDay(for: now)
         let todayEnd = calendar.date(byAdding: .day, value: 1, to: todayStart)!
         return visible(sessions, now: now, calendar: calendar).first { $0.date >= todayStart && $0.date < todayEnd }
+    }
+
+    /// The first planned session after today, active block or scheduled: what "Next: Push A, Fri Dec 11" names.
+    static func next(_ sessions: [Session], now: Date = Date(), calendar: Calendar = .current) -> Session? {
+        upcoming(sessions, now: now, calendar: calendar).first { $0.status == .planned }
+    }
+
+    static func nextLine(_ session: Session) -> String {
+        "Next: \(session.dayLabel ?? "Session"), \(session.date.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day()))"
     }
 }
