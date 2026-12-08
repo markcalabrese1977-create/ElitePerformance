@@ -58,7 +58,7 @@ enum PreparedWaveProgram {
             lift(id: "seated_cable_fly", .chest, sets: 3, heavy: 10...12, moderate: 12...15),
             lift(id: "ez_bar_skull_crusher", .triceps, sets: 3, heavy: 10...12, moderate: 12...15),
             lift(id: "cable_tricep_rope_pushdown", .triceps, sets: 3, heavy: 10...12, moderate: 12...15),
-            lift(id: "cable_rear_delt_fly", .shoulders, sets: 2, heavy: 12...15, moderate: 15...20),
+            lift(id: "incline_rear_delt_fly", .shoulders, sets: 2, heavy: 12...15, moderate: 15...20),
         ]),
         Day(title: "Legs A", lifts: [
             lift(["Smith Machine Hip Thrust", "Smith Hip Thrust"], .glutes, compound: true, sets: 4, heavy: 6...8, moderate: 10...12, anchor: true),
