@@ -76,12 +76,13 @@ enum PreparedProgramSeeder {
 
         // The block being replaced must be finished before the new one starts: replacing archives it, and a session still ahead
         // of it (today or later, before the start) would be left behind in an archived block. Sessions already in the past that
-        // were never done are history, as everywhere else in the app (`remainingSessions`), and do not stop it.
+        // were never done are history, as everywhere else in the app (`remainingSessions`), and do not stop it; neither does a
+        // session the lifter skipped (`skippedAt`): it is decided, and stays in the archived block as it is.
         let blocks = (try? context.fetch(FetchDescriptor<MesoBlock>())) ?? []
         let today = calendar.startOfDay(for: now)
         let unfinished = blocks.filter { $0.status == .active && !$0.isMaintenance }
             .flatMap(\.sessions)
-            .filter { $0.status != .completed && calendar.startOfDay(for: $0.date) >= today && calendar.startOfDay(for: $0.date) < startDay }
+            .filter { $0.status != .completed && $0.skippedAt == nil && calendar.startOfDay(for: $0.date) >= today && calendar.startOfDay(for: $0.date) < startDay }
             .sorted { $0.date < $1.date }
         if let first = unfinished.first {
             let f = Date.FormatStyle(date: .abbreviated, time: .omitted)

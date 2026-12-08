@@ -4778,6 +4778,18 @@ final class PreparedWaveProgramTests: XCTestCase {
         XCTAssertTrue(plan.issues.contains { $0.contains("unfinished") }, "\(plan.issues)")
         XCTAssertThrowsError(try PreparedProgramSeeder.apply(startDate: plan.startDay, deloadFirst: true, context: ctx))
         XCTAssertEqual(meso.status, .active, "the current block is untouched")
+
+        // A skipped session (skippedAt set) is decided: it no longer stops the loader. A session that is neither done nor skipped still does.
+        let other = Session(date: cal.date(byAdding: .day, value: 3, to: Date())!, status: .planned, readinessStars: 0, weekIndex: 1, dayLabel: "Y", items: [])
+        other.meso = meso; ctx.insert(other)
+        s.skippedAt = Date()
+        try ctx.save()
+        let both = PreparedProgramSeeder.plan(startDate: friday(after: Date(), weeks: 3), deloadFirst: true, context: ctx)
+        XCTAssertTrue(both.issues.contains { $0.contains("1 unfinished") }, "only the session that is not skipped counts: \(both.issues)")
+        other.skippedAt = Date()
+        try ctx.save()
+        let none = PreparedProgramSeeder.plan(startDate: friday(after: Date(), weeks: 3), deloadFirst: true, context: ctx)
+        XCTAssertTrue(none.issues.isEmpty, "every session skipped: \(none.issues)")
     }
 
     func test_profileIsNotChanged() throws {
@@ -4992,6 +5004,63 @@ final class PreparedWaveProgramTests: XCTestCase {
         for t in filled { P("   FILLED \(t)") }
         for t in raised { P("   RAISED \(t)") }
         for t in lowered { P("   LOWERED \(t)") }
+    }
+
+    /// Mark's Dec 8 backup: Dec 8-10 skipped (skippedAt), a Dec 11 start is accepted TODAY (Dec 8), and the seeded block is the same
+    /// block the loader makes on Friday morning with those sessions simply past; the skipped sessions stay as they are in the archived block.
+    func test_dec8Backup_skippedDec8to10_acceptsADec11StartToday_andSeedsTheSameBlock() throws {
+        guard let path = ProcessInfo.processInfo.environment["EP_MARK_1208"] else { throw XCTSkip("EP_MARK_1208 not set") }
+        EffortTracking.mode = .detailed
+        let cal = Calendar.current
+        let start = cal.date(from: DateComponents(year: 2026, month: 12, day: 11))!
+        let today = cal.date(from: DateComponents(year: 2026, month: 12, day: 8, hour: 12))!
+        let fridayMorning = cal.date(from: DateComponents(year: 2026, month: 12, day: 11, hour: 8))!
+        func blockLines(_ ctx: ModelContext) throws -> [String] {
+            let fresh = try XCTUnwrap(try ctx.fetch(FetchDescriptor<MesoBlock>()).first { $0.name == PreparedWaveProgram.name })
+            return fresh.sessions.sorted { ($0.date, $0.weekIndex) < ($1.date, $1.weekIndex) }.flatMap { s in
+                s.items.sorted { $0.order < $1.order }.map { i in
+                    "\(s.date.timeIntervalSince1970)|\(s.weekIndex)|\(s.dayLabel ?? "-")|\(i.exerciseId.hasPrefix("custom_") ? (i.exerciseNameSnapshot ?? "?") : i.exerciseId)|\(i.waveRaw ?? "-")|\(i.targetSets)|\(i.repMin ?? -1)-\(i.repMax ?? -1)|\(i.targetRIR)|\(i.suggestedLoad)|\(i.plannedLoadsBySet)"
+                }
+            }
+        }
+
+        // Reference: Friday morning, nothing skipped (Dec 8-10 are simply past).
+        let ref = try makeContext()
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: ref.container)
+        try PreparedProgramSeeder.apply(startDate: start, deloadFirst: false, context: ref, now: fridayMorning)
+        let reference = try blockLines(ref)
+        XCTAssertTrue(reference.contains { $0.contains("|incline_rear_delt_fly|a|2|12-15|2|47.5|") }, "week 1 Incline Rear Delt Fly opens at 47.5")
+        XCTAssertTrue(reference.contains { $0.contains("|incline_rear_delt_fly|b|2|15-20|2|42.5|") }, "week 2 Incline Rear Delt Fly opens at 42.5")
+
+        // Today (Dec 8): refused with the sessions unskipped, accepted once Dec 8-10 are skipped.
+        let ctx = try makeContext()
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: ctx.container)
+        let refused = PreparedProgramSeeder.plan(startDate: start, deloadFirst: false, context: ctx, now: today)
+        XCTAssertFalse(refused.isAllowed, "Dec 8-10 are unfinished: \(refused.issues)")
+        let all = try ctx.fetch(FetchDescriptor<Session>())
+        let window = all.filter { $0.status == .planned && $0.meso?.status == .active && cal.startOfDay(for: $0.date) >= cal.startOfDay(for: today) && cal.startOfDay(for: $0.date) < start }
+        XCTAssertEqual(window.count, 3, "Dec 8, 9 and 10")
+        for s in window { s.skippedAt = today }
+        try ctx.save()
+        let skippedIDs = window.compactMap(\.id)
+        let before = Dictionary(uniqueKeysWithValues: window.map { ($0.id!, fingerprint($0) + "|skipped=\($0.skippedAt!.timeIntervalSince1970)") })
+        let plan = PreparedProgramSeeder.plan(startDate: start, deloadFirst: false, context: ctx, now: today)
+        XCTAssertTrue(plan.isAllowed, "\(plan.issues) \(plan.replace.message)")
+        let oldActive = try ctx.fetch(FetchDescriptor<MesoBlock>()).first { $0.status == .active }
+        try PreparedProgramSeeder.apply(startDate: start, deloadFirst: false, context: ctx, now: today)
+
+        // The seeded block matches the Friday-morning one, every session and item.
+        // (A lift added by the loader gets a fresh custom id each time, so those compare by name.)
+        XCTAssertEqual(try blockLines(ctx), reference)
+        // The skipped sessions are as they were, in the archived block.
+        XCTAssertEqual(oldActive?.status, .archived)
+        let after = try ctx.fetch(FetchDescriptor<Session>())
+        for id in skippedIDs {
+            let s = try XCTUnwrap(after.first { $0.id == id }, "a skipped session was removed")
+            XCTAssertEqual(fingerprint(s) + "|skipped=\(s.skippedAt!.timeIntervalSince1970)", before[id])
+            XCTAssertEqual(s.status, .planned)
+            XCTAssertTrue(s.meso === oldActive)
+        }
     }
 
     func test_seedOnWorkPhoneBackup_Dec5() throws { try seedOnBackup("EP_WORK_1205", tag: "dec5") }
