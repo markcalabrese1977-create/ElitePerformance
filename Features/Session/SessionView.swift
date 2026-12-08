@@ -1616,6 +1616,8 @@ private struct SessionSetRowView: View {
 // MARK: - View Model
 
 final class SessionScreenViewModel: ObservableObject {
+    /// The moment a finished session is stamped as performed (its `date` and `completedAt`). Tests pin it; the app always uses the real time.
+    nonisolated(unsafe) static var clock: () -> Date = { Date() }
     // Backing SwiftData model (what we persist to)
     let session: Session
 
@@ -2652,7 +2654,7 @@ final class SessionScreenViewModel: ObservableObject {
         if exercises.allSatisfy({ $0.isComplete }) {
             session.status = .completed
             if session.completedAt == nil {
-                let now = Date()
+                let now = Self.clock()
                 session.completedAt = now
                 session.date = now
             }
@@ -2871,7 +2873,7 @@ final class SessionScreenViewModel: ObservableObject {
         // Also update session.date to today so history and Auto+ reflect when the
         // session was actually performed, not when it was originally seeded.
         if session.completedAt == nil {
-            let now = Date()
+            let now = Self.clock()
             session.completedAt = now
             session.date = now
         }
