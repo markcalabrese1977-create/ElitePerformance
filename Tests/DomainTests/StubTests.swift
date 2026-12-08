@@ -5135,7 +5135,8 @@ final class PreparedWaveProgramTests: XCTestCase {
     // MARK: Scheduled block (a draft that waits for its start day)
 
     private func envPath(_ name: String) throws -> String {
-        try XCTUnwrap(ProcessInfo.processInfo.environment[name], "set TEST_RUNNER_\(name)")
+        guard let v = ProcessInfo.processInfo.environment[name] else { throw XCTSkip("set TEST_RUNNER_\(name)") }
+        return v
     }
 
     private func blockLines(_ ctx: ModelContext, status: MesoStatus = .active) throws -> [String] {
@@ -5229,6 +5230,22 @@ final class PreparedWaveProgramTests: XCTestCase {
         let plan = SessionItemEditService.planNextMeso(meso: blockA, name: "Next", startDate: start2, endOldMesoNow: true, context: ctx)
         XCTAssertTrue(plan.refusals.contains { if case .scheduledBlockWaiting(let w) = $0 { return w.contains(PreparedWaveProgram.name) } else { return false } })
         XCTAssertEqual(try ctx.fetch(FetchDescriptor<MesoBlock>()).count, 2, "nothing was replaced")
+    }
+
+    /// A scheduled block survives a backup and a restore: status, start date, every session, item and load.
+    func test_scheduledBlock_roundTripsThroughABackup() throws {
+        let source = ModelContext(try BackupTestSupport.makeContainer())
+        let start1 = friday(after: Date(), weeks: 1), start2 = friday(after: Date(), weeks: 3)
+        try PreparedProgramSeeder.apply(startDate: start1, deloadFirst: false, context: source)
+        try PreparedProgramSeeder.schedule(startDate: start2, deloadFirst: false, context: source)
+        let want = try blockLines(source, status: .draft)
+        let fresh = try BackupTestSupport.makeContainer()
+        try BackupTestSupport.restore(from: source, into: fresh)
+        let ctx = ModelContext(fresh)
+        let draft = try XCTUnwrap(ScheduledBlockService.draft(in: ctx))
+        XCTAssertEqual(draft.startDate, start2); XCTAssertEqual(draft.sessions.count, 72)
+        XCTAssertEqual(try blockLines(ctx, status: .draft), want)
+        XCTAssertEqual(try ctx.fetch(FetchDescriptor<MesoBlock>()).filter { $0.status == .active }.count, 1)
     }
 
     func test_scheduledBlock_isInvisibleToTodayAndTheLaunchPasses() throws {

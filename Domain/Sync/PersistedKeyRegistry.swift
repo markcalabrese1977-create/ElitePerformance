@@ -52,6 +52,7 @@ enum PersistedKeyRegistry {
         Entry(match: .exact("meso.activeStartDateEpoch"), disposition: .appState(field: "activeMesoStartDate")),
         Entry(match: .exact("meso.scheduledStartDateEpoch"), disposition: .appState(field: "scheduledNextMesoStartDate")),
         Entry(match: .exact("meso.promptSnoozeEpoch"), disposition: .appState(field: "mesoPromptSnoozeUntil")),
+        Entry(match: .exact("meso.activationNotice"), disposition: .excluded("a one-line notice of what a scheduled block did on its start day; shown once and dismissed, and the sessions it describes are in the backup")),
         Entry(match: .exact("meso.anchorDate"), disposition: .appState(field: "mesoAnchorDate")),
         Entry(match: .exact("meso.anchorDayNumber"), disposition: .appState(field: "mesoAnchorDayNumber")),
 
