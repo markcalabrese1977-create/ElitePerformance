@@ -5440,7 +5440,7 @@ final class PreparedWaveProgramTests: XCTestCase {
 
     /// The 7 planned sessions with no block (Mar 14 to Apr 15, 2026, from before blocks existed) never reach Today or Upcoming, on any day
     /// of the block or after it ends on Mar 3, 2027; and a scheduled block's sessions stay out until it is active.
-    func test_today_neverShowsTheBlocklessPlannedSessions_orAScheduledBlock() throws {
+    func test_today_neverShowsTheBlocklessPlannedSessions_orAScheduledBlockAsToday() throws {
         let path = try envPath("EP_MARK_1121")
         let cal = Calendar.current
         let ctx = try makeContext()
@@ -5463,7 +5463,7 @@ final class PreparedWaveProgramTests: XCTestCase {
         for d in [DateComponents(year: 2027, month: 3, day: 4), DateComponents(year: 2027, month: 3, day: 14), DateComponents(year: 2027, month: 4, day: 15)] {
             XCTAssertNil(TodaySessions.today(all, now: cal.date(byAdding: .hour, value: 12, to: cal.date(from: d)!)!), "\(d)")
         }
-        // A scheduled block is invisible until active.
+        // A scheduled block is never Today; Upcoming lists it (tagged Scheduled).
         try PreparedProgramSeeder.schedule(startDate: cal.date(from: DateComponents(year: 2027, month: 3, day: 5))!, deloadFirst: false, context: ctx,
                                            now: cal.date(from: DateComponents(year: 2026, month: 12, day: 8, hour: 12))!)
         let withDraft = try ctx.fetch(FetchDescriptor<Session>())
@@ -5472,7 +5472,8 @@ final class PreparedWaveProgramTests: XCTestCase {
         for d in [DateComponents(year: 2026, month: 12, day: 9), DateComponents(year: 2027, month: 3, day: 5), DateComponents(year: 2027, month: 3, day: 8)] {
             let noon = cal.date(byAdding: .hour, value: 12, to: cal.date(from: d)!)!
             XCTAssertFalse(TodaySessions.visible(withDraft, now: noon).contains { draftIDs.contains($0.persistentModelID) })
-            XCTAssertFalse(TodaySessions.upcoming(withDraft, now: noon).contains { draftIDs.contains($0.persistentModelID) })
+            XCTAssertNil(TodaySessions.today(withDraft, now: noon).flatMap { draftIDs.contains($0.persistentModelID) ? $0 : nil })
+            XCTAssertTrue(TodaySessions.upcoming(withDraft, now: noon).filter { draftIDs.contains($0.persistentModelID) }.allSatisfy(TodaySessions.isScheduled))
         }
     }
 
@@ -5691,4 +5692,42 @@ final class PreparedWaveProgramTests: XCTestCase {
         XCTAssertEqual(none.plan, [140, 140, 140])
     }
 
+
+    /// Mark's 14:39 backup (build 51): the active block starts Fri Dec 11 and Dec 8-10 of the archived block are skipped. Today must not
+    /// offer the skipped Push B (W11D4); Upcoming starts with Push A on Dec 11; with nothing today the card says "Next: Push A, Fri Dec 11".
+    func test_today_onMark1439_neverShowsSkippedSessions_andNamesTheNextOne() throws {
+        let path = try envPath("EP_MARK_1439")
+        let cal = Calendar.current
+        let ctx = try makeContext()
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: ctx.container)
+        let all = try ctx.fetch(FetchDescriptor<Session>())
+        func at(_ d: Int, _ h: Int = 15) -> Date { cal.date(from: DateComponents(year: 2026, month: 12, day: d, hour: h))! }
+        for d in [8, 9, 10] {
+            XCTAssertNil(TodaySessions.today(all, now: at(d)), "Dec \(d): no session today")
+            let up = TodaySessions.upcoming(all, now: at(d))
+            XCTAssertEqual(up.first?.dayLabel, "Push A"); XCTAssertEqual(cal.component(.day, from: try XCTUnwrap(up.first).date), 11)
+            XCTAssertTrue(up.allSatisfy { $0.skippedAt == nil && $0.meso?.status == .active }, "Dec \(d): only the active block's, none skipped")
+            let line = try XCTUnwrap(TodaySessions.next(all, now: at(d)).map(TodaySessions.nextLine))
+            XCTAssertTrue(line.hasPrefix("Next: Push A, Fri") && line.hasSuffix("Dec 11"), line)
+        }
+        XCTAssertEqual(TodaySessions.today(all, now: at(11, 8))?.dayLabel, "Push A", "on the start day the active block is Today")
+        let skipped = all.filter { $0.skippedAt != nil }
+        XCTAssertGreaterThan(skipped.count, 0)
+        for s in skipped { XCTAssertFalse(TodaySessions.visible(all, now: s.date).contains { $0.persistentModelID == s.persistentModelID }) }
+        print("RPT today1439: \(TodaySessions.next(all, now: at(8)).map(TodaySessions.nextLine) ?? "-")")
+    }
+
+    /// A scheduled block appears in Upcoming (tagged by `isScheduled`), never as Today, and "Next:" names it when the current block has nothing.
+    func test_today_scheduledBlock_showsInUpcoming_notAsToday_andNextNamesIt() throws {
+        let ctx = try makeContext()
+        let cal = Calendar.current
+        let now = cal.date(from: DateComponents(year: 2026, month: 12, day: 8, hour: 12))!
+        let start = friday(after: now, weeks: 1)
+        try PreparedProgramSeeder.schedule(startDate: start, deloadFirst: false, context: ctx, now: now)
+        let all = try ctx.fetch(FetchDescriptor<Session>())
+        XCTAssertNil(TodaySessions.today(all, now: now))
+        let up = TodaySessions.upcoming(all, now: now)
+        XCTAssertFalse(up.isEmpty); XCTAssertTrue(up.allSatisfy(TodaySessions.isScheduled))
+        XCTAssertEqual(TodaySessions.next(all, now: now)?.dayLabel, "Push A")
+    }
 }
