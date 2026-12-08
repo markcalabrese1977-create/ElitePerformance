@@ -39,14 +39,12 @@ struct ProgramPlanView: View {
 
     // MARK: - Body
 
-    private var activeBlockFutureSessions: [Session] {
-        let today0 = Calendar.current.startOfDay(for: Date())
+    private var activeBlockFutureSessions: [Session] { ProgramListSessions.activeBlockFuture(sessions) }
 
-        return sessions.filter { session in
-            session.status != .completed &&
-            session.date >= today0 &&
-            session.meso?.status == .active
-        }
+    /// Sessions of the active block from the scheduled start on that the scheduled block replaces (hidden above, counted here).
+    private var replacedCount: Int {
+        let start = ScheduledBlockService.scheduledStart(in: sessions)
+        return sessions.filter { ScheduledBlockService.isReplaced($0, scheduledStart: start) }.count
     }
 
     private var legacyFutureSessions: [Session] {
@@ -119,6 +117,11 @@ struct ProgramPlanView: View {
                     Text("\(activeBlockSessionCount) upcoming session\(activeBlockSessionCount == 1 ? "" : "s")")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    if replacedCount > 0, let start = ScheduledBlockService.scheduledStart(in: sessions) {
+                        Text("\(replacedCount) more from \(start.formatted(.dateTime.month(.abbreviated).day())) on are replaced by the scheduled block.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
 
                     // Not only in the menu: it is how goal, equipment, schedule, session length and joints are changed.
                     if let onChangeProgram {
@@ -678,5 +681,20 @@ struct ChangeProgramRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.borderless)
+    }
+}
+
+/// The Program list's sessions of the active block. Pure, so the tests read what the screen shows.
+enum ProgramListSessions {
+    /// Unfinished sessions of the active block from today on, without the ones a scheduled block replaces.
+    static func activeBlockFuture(_ sessions: [Session], now: Date = Date(), calendar: Calendar = .current) -> [Session] {
+        let today0 = calendar.startOfDay(for: now)
+        let start = ScheduledBlockService.scheduledStart(in: sessions, calendar: calendar)
+        return sessions.filter { session in
+            session.status != .completed &&
+            session.date >= today0 &&
+            session.meso?.status == .active &&
+            !ScheduledBlockService.isReplaced(session, scheduledStart: start, calendar: calendar)
+        }
     }
 }

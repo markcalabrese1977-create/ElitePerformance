@@ -5730,4 +5730,34 @@ final class PreparedWaveProgramTests: XCTestCase {
         XCTAssertFalse(up.isEmpty); XCTAssertTrue(up.allSatisfy(TodaySessions.isScheduled))
         XCTAssertEqual(TodaySessions.next(all, now: now)?.dayLabel, "Push A")
     }
+
+    /// Work-phone backup Dec 8 15:29: a block is scheduled for Fri Dec 11 while the old block still has sessions Dec 11-16. Today/Upcoming
+    /// and the Program list show each of those days once, as the scheduled session; the old block's card counts only sessions before it.
+    func test_scheduledBlock_hidesTheActiveBlocksReplacedSessions_onWorkPhone1529() throws {
+        let path = try envPath("EP_MARK_1529")
+        let cal = Calendar.current
+        let ctx = try makeContext()
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: ctx.container)
+        let now = cal.date(from: DateComponents(year: 2026, month: 12, day: 8, hour: 16))!
+        let all = try ctx.fetch(FetchDescriptor<Session>())
+        let start = try XCTUnwrap(ScheduledBlockService.scheduledStart(in: all))
+        XCTAssertEqual(cal.component(.day, from: start), 11)
+        let replaced = all.filter { ScheduledBlockService.isReplaced($0, scheduledStart: start) }
+        XCTAssertFalse(replaced.isEmpty)
+        XCTAssertTrue(replaced.contains { cal.component(.day, from: $0.date) == 12 && $0.meso?.status == .active }, "the old block's Dec 12 is replaced")
+        func perDay(_ list: [Session]) -> [Date: [Session]] { Dictionary(grouping: list.filter { cal.startOfDay(for: $0.date) >= start }, by: { cal.startOfDay(for: $0.date) }) }
+        let up = TodaySessions.upcoming(all, now: now)
+        for (day, ss) in perDay(up) { XCTAssertEqual(ss.count, 1, "\(day): one session"); XCTAssertEqual(ss.first?.meso?.status, .draft, "\(day): the scheduled one") }
+        XCTAssertTrue(up.filter { cal.startOfDay(for: $0.date) < start }.allSatisfy { $0.meso?.status == .active }, "before the start: the active block")
+        let list = ProgramListSessions.activeBlockFuture(all, now: now)
+        XCTAssertTrue(list.allSatisfy { cal.startOfDay(for: $0.date) < start }, "the Program list's active block stops at the scheduled start")
+        let activeAfter = all.filter { $0.meso?.status == .active && $0.status == .planned && cal.startOfDay(for: $0.date) >= start }
+        XCTAssertEqual(Set(activeAfter.map(\.persistentModelID)), Set(replaced.map(\.persistentModelID)), "exactly what activation will delete")
+        // Activation then deletes exactly the hidden ones.
+        let ids = Set(replaced.compactMap(\.id))
+        let r = ScheduledBlockService.activateIfDue(context: ctx, now: cal.date(from: DateComponents(year: 2026, month: 12, day: 11, hour: 8))!)
+        XCTAssertEqual(r.outcome, .activated, r.notice ?? "")
+        let left = Set(try ctx.fetch(FetchDescriptor<Session>()).compactMap(\.id))
+        XCTAssertTrue(ids.isDisjoint(with: left), "every hidden session is gone after activation")
+    }
 }

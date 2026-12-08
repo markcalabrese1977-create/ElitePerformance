@@ -624,7 +624,11 @@ enum TodaySessions {
     /// it off the plan, and it stays in its block only as history.
     static func activeBlockSessions(_ sessions: [Session], now: Date = Date(), calendar: Calendar = .current) -> [Session] {
         let todayStart = calendar.startOfDay(for: now)
-        let activeSessions = sessions.filter { $0.meso?.status == .active && $0.skippedAt == nil }
+        // While a block is scheduled, the active block's sessions from its start day on are replaced by it: shown once, as Scheduled.
+        let scheduledStart = ScheduledBlockService.scheduledStart(in: sessions, calendar: calendar)
+        let activeSessions = sessions.filter {
+            $0.meso?.status == .active && $0.skippedAt == nil && !ScheduledBlockService.isReplaced($0, scheduledStart: scheduledStart, calendar: calendar)
+        }
         let activeMesoStartDate = sessions.filter { $0.meso?.status == .active }.compactMap { $0.meso?.startDate }.min() ?? now
         let carryOverSessions = sessions.filter {
             $0.meso?.status == .archived &&

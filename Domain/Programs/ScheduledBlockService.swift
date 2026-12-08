@@ -17,6 +17,21 @@ enum ScheduledBlockService {
             .min { $0.startDate < $1.startDate }
     }
 
+    /// The start day of the block waiting to start, read from the sessions already in hand (nil when none waits).
+    static func scheduledStart(in sessions: [Session], calendar: Calendar = .current) -> Date? {
+        sessions.compactMap { $0.meso }
+            .filter { $0.status == .draft && !$0.isMaintenance }
+            .map { calendar.startOfDay(for: $0.startDate) }.min()
+    }
+
+    /// True for a session activation will delete: the active block's planned, unlogged session on or after the scheduled start. Lists
+    /// hide these (the scheduled block's sessions stand in their place), so the same day never shows twice and an edit is never made to
+    /// a session that is about to go. The same rule as `activateIfDue`'s deletion.
+    static func isReplaced(_ session: Session, scheduledStart: Date?, calendar: Calendar = .current) -> Bool {
+        guard let start = scheduledStart, let meso = session.meso, meso.status == .active, !meso.isMaintenance else { return false }
+        return session.status == .planned && !SessionEditSafety.hasLoggedData(session) && calendar.startOfDay(for: session.date) >= start
+    }
+
     /// "Heavy / Moderate Wave (starts Fri, Dec 11)": what the replace and next-block flows name when they refuse.
     static func description(of block: MesoBlock) -> String {
         "\(block.name) (starts \(block.startDate.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day())))"
