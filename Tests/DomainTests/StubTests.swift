@@ -4561,6 +4561,13 @@ final class ReducedSessionTests: XCTestCase {
     private func run(pattern: String, reduced: Bool, toggleOnThenOff: Bool = false) throws -> (before: ([String], [String]), after: ([String], [String]), session: Session, all: [Session], vm: SessionScreenViewModel, ctx: ModelContext) {
         EffortTracking.mode = .detailed
         let (ctx, all) = try markContainer()
+        // The completion stamps the session with "now" (its date moves there), and the next-session target is whatever follows that date.
+        // Pin "now" to the backup's export time (or EP_REDUCED_NOW, an ISO-8601 time, to prove the date dependence) so the result does not age.
+        let pinnedNow = ProcessInfo.processInfo.environment["EP_REDUCED_NOW"].flatMap { ISO8601DateFormatter().date(from: $0) }
+            ?? ProcessInfo.processInfo.environment["EP_MARK_1202"].flatMap { FixtureClock.exportedAt($0) } ?? Date()
+        SessionScreenViewModel.clock = { pinnedNow }
+        PlaceholderRefresh.clock = { pinnedNow }   // the same moment for the placeholder refresh that runs at persist
+        addTeardownBlock { SessionScreenViewModel.clock = { Date() }; PlaceholderRefresh.clock = { Date() } }
         let s = try XCTUnwrap(all.first { $0.status == .planned && $0.meso?.status == .active && $0.items.contains { $0.suggestedLoad > 0 } })
         let meso = try XCTUnwrap(s.meso)
         let others = all.filter { $0.meso?.id != meso.id }
