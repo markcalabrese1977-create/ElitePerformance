@@ -1074,6 +1074,24 @@ final class MaxLoadTests: XCTestCase {
         XCTAssertTrue(fresh.plannedLoadsBySet.allSatisfy { $0 <= 150 })
     }
 
+    func test_anchorLoadsForNewMeso_bodyweightExerciseKeepsZeroLoad() throws {
+        let ctx = try makeContext()
+        let p = profile(max: nil)
+        p.bodyWeight = 180
+        ctx.insert(p)
+        let hist = item("push_up", reps: [12, 12, 12], load: 0, suggested: 0)
+        let past = Session(date: day(-30), status: .completed, weekIndex: 1, dayLabel: "Day A", items: [hist])
+        let block = MesoBlock(name: "New", startDate: day(1), status: .active, totalWeeks: 4)
+        let fresh = item("push_up", reps: [0, 0, 0], load: 0, suggested: 0, planned: [0, 0, 0])
+        let next = Session(date: day(2), status: .planned, weekIndex: 1, dayLabel: "Day A", items: [fresh])
+        ctx.insert(past); ctx.insert(block); ctx.insert(next)
+        next.meso = block
+        try ctx.save()
+        ProgramGenerator.anchorLoadsForNewMeso(mesoBlock: block, context: ctx)
+        XCTAssertEqual(fresh.suggestedLoad, 0, "a bodyweight exercise is never anchored, even with logged history")
+        XCTAssertTrue(fresh.plannedLoadsBySet.allSatisfy { $0 == 0 })
+    }
+
     // MARK: Backup
 
     private func backupContainer() throws -> ModelContainer {

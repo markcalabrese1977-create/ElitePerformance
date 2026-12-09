@@ -27,6 +27,7 @@ enum ProgramGenerator {
         let profile = try? context.fetch(profileDescriptor).first
         let unit = profile?.loadUnit ?? .lb
         let bodyWeight = profile?.bodyWeight
+        let customExercises = (try? context.fetch(FetchDescriptor<CustomExercise>())) ?? []
 
         let allSessionsDescriptor = FetchDescriptor<Session>(
             sortBy: [SortDescriptor(\Session.date, order: .forward)]
@@ -45,6 +46,7 @@ enum ProgramGenerator {
         for session in mesoBlock.sessions.sorted(by: { $0.date < $1.date }) {
             for item in session.items {
                 guard item.suggestedLoad == 0 else { continue }
+                guard !ExerciseCatalog.isBodyweight(exerciseId: item.exerciseId, customExercises: customExercises) else { continue }
 
                 let canonicalId = ExerciseCatalog.canonicalExerciseId(for: item.exerciseId)
 
