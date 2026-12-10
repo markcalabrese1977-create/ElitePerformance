@@ -181,6 +181,7 @@ struct MissingDataView: View {
     @State private var typed = ""
 
     var body: some View {
+        ScrollView {
         VStack(alignment: .leading, spacing: 16) {
             Text(StartupGate.missingDataMessage).font(.title2.bold())
             Text("The last time the app opened successfully it held \(expected) completed sessions; now it holds none.")
@@ -211,6 +212,8 @@ struct MissingDataView: View {
             }
             Spacer()
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(24)
+        }
     }
 }
