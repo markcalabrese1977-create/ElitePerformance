@@ -187,7 +187,7 @@ struct MissingDataView: View {
             Text("The last time the app opened successfully it held \(expected) completed sessions; now it holds none.")
             if let error = gate.missingDataError { Text(error).foregroundStyle(.red) }
             if let unavailable = gate.unavailableBackup {
-                Text("Your newest backup, from \(unavailable.date.formatted(date: .abbreviated, time: .shortened)), couldn't be fetched.")
+                Text("The newest backup (\(unavailable.date.formatted(date: .abbreviated, time: .shortened))) couldn't be used.")
                 Text(unavailable.reason)
                 Button("Try again") { Task { await gate.retryUnavailableBackup() } }
                     .buttonStyle(.borderedProminent)
