@@ -5417,6 +5417,61 @@ final class PreparedWaveProgramTests: XCTestCase {
         ScheduledBlockService.dismissNotice()
     }
 
+    // MARK: Starting maintenance while a block is scheduled
+
+    private func scheduledWorld(_ ctx: ModelContext) throws -> (blockA: MesoBlock, draft: MesoBlock, start2: Date, maintStart: Date) {
+        let start1 = friday(after: Date(), weeks: 1), start2 = friday(after: Date(), weeks: 3)
+        try PreparedProgramSeeder.apply(startDate: start1, deloadFirst: false, context: ctx)
+        try PreparedProgramSeeder.schedule(startDate: start2, deloadFirst: false, context: ctx)
+        let blockA = try XCTUnwrap(try ctx.fetch(FetchDescriptor<MesoBlock>()).first { $0.status == .active })
+        return (blockA, try XCTUnwrap(ScheduledBlockService.draft(in: ctx)), start2, friday(after: Date(), weeks: 2))
+    }
+
+    func test_startingMaintenance_neverDeletesAScheduledBlocksSessions_thenActivationEndsTheMaintenanceBlock() throws {
+        let cal = Calendar.current
+        for path in ["seed(from:)", "seedFromNewProgram"] {
+            let ctx = try makeContext()
+            let w = try scheduledWorld(ctx)
+            let draftIDs = Set(w.draft.sessions.compactMap(\.id)), draftBlockID = w.draft.persistentModelID
+            XCTAssertEqual(draftIDs.count, 72)
+            if path == "seed(from:)" {
+                try MaintenanceProgramSeeder.seed(from: w.blockA, trainingWeekdays: PreparedWaveProgram.trainingWeekdays, totalWeeks: 4, startDate: w.maintStart, context: ctx)
+            } else {
+                try MaintenanceProgramSeeder.seedFromNewProgram(template: PPL3WeekTemplate.template, totalWeeks: 4, startDate: w.maintStart, context: ctx)
+            }
+            let all = try ctx.fetch(FetchDescriptor<Session>())
+            XCTAssertEqual(Set(all.filter { $0.meso?.persistentModelID == draftBlockID }.compactMap(\.id)), draftIDs, "\(path): every draft session is still there")
+            XCTAssertTrue(w.draft.sessions.allSatisfy { !$0.isDeleted && $0.modelContext != nil }, path)
+            XCTAssertEqual(ScheduledBlockService.draft(in: ctx)?.persistentModelID, draftBlockID, "\(path): the draft is still found")
+            XCTAssertEqual(w.draft.status, .draft)
+            let maint = try XCTUnwrap(try ctx.fetch(FetchDescriptor<MesoBlock>()).first { $0.isMaintenance && $0.status == .active }, path)
+
+            // On the draft's date activation ends the maintenance block (skip, delete, archive) and starts the draft.
+            let at = cal.date(byAdding: .hour, value: 8, to: w.start2)!
+            let before = maint.sessions.filter { $0.status == .planned && cal.startOfDay(for: $0.date) < w.start2 }
+            let later = Set(maint.sessions.filter { $0.status == .planned && cal.startOfDay(for: $0.date) >= w.start2 }.compactMap(\.id))
+            ScheduledBlockService.dismissNotice()
+            XCTAssertEqual(ScheduledBlockService.activateIfDue(context: ctx, now: at).outcome, .activated, path)
+            XCTAssertEqual(maint.status, .archived, path); XCTAssertEqual(w.draft.status, .active, path)
+            XCTAssertTrue(before.allSatisfy { $0.skippedAt == at }, "\(path): its unfinished sessions before the start are skipped")
+            XCTAssertTrue(later.isDisjoint(with: Set(try ctx.fetch(FetchDescriptor<Session>()).compactMap(\.id))), "\(path): its planned sessions from the start day are gone")
+            XCTAssertEqual(Set(w.draft.sessions.compactMap(\.id)), draftIDs, path)
+            ScheduledBlockService.dismissNotice()
+        }
+    }
+
+    func test_extendingAndRepairingAMaintenanceBlock_leavesAScheduledBlockAlone() throws {
+        let ctx = try makeContext()
+        let w = try scheduledWorld(ctx)
+        try MaintenanceProgramSeeder.seed(from: w.blockA, trainingWeekdays: PreparedWaveProgram.trainingWeekdays, totalWeeks: 4, startDate: w.maintStart, context: ctx)
+        let maint = try XCTUnwrap(try ctx.fetch(FetchDescriptor<MesoBlock>()).first { $0.isMaintenance && $0.status == .active })
+        let draftIDs = Set(w.draft.sessions.compactMap(\.id))
+        try MaintenanceProgramSeeder.extend(block: maint, additionalWeeks: 2, context: ctx)
+        try MaintenanceProgramSeeder.repairExtension(block: maint, originalWeeks: 4, additionalWeeks: 2, context: ctx)
+        XCTAssertEqual(Set(w.draft.sessions.compactMap(\.id)), draftIDs)
+        XCTAssertEqual(ScheduledBlockService.draft(in: ctx)?.persistentModelID, w.draft.persistentModelID)
+    }
+
     func test_whileADraftWaits_loadNow_replace_andNextMeso_refuse_andSayWhich() throws {
         let ctx = try makeContext()
         let start1 = friday(after: Date(), weeks: 1), start2 = friday(after: Date(), weeks: 3)

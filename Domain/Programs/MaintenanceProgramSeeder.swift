@@ -27,14 +27,15 @@ enum MaintenanceProgramSeeder {
             block.status = .archived
         }
 
-        // 2) Delete non-completed sessions on or after startDate
+        // 2) Delete non-completed sessions on or after startDate. A block scheduled ahead (status .draft) is not being replaced by
+        // this: its sessions stay, and ScheduledBlockService ends this maintenance block when the draft's start day comes.
         let sessionDescriptor = FetchDescriptor<Session>(
             sortBy: [SortDescriptor(\.date, order: .forward)]
         )
         let allSessions = try context.fetch(sessionDescriptor)
         let sessionsToDelete = allSessions.filter { session in
             let sessionDay = calendar.startOfDay(for: session.date)
-            return sessionDay >= startDay && session.status != .completed
+            return sessionDay >= startDay && session.status != .completed && session.meso?.status != .draft
         }
         for session in sessionsToDelete {
             context.delete(session)
@@ -170,14 +171,15 @@ enum MaintenanceProgramSeeder {
             block.status = .archived
         }
 
-        // 2) Delete non-completed sessions on or after startDate
+        // 2) Delete non-completed sessions on or after startDate. A block scheduled ahead (status .draft) is not being replaced by
+        // this: its sessions stay, and ScheduledBlockService ends this maintenance block when the draft's start day comes.
         let sessionDescriptor = FetchDescriptor<Session>(
             sortBy: [SortDescriptor(\.date, order: .forward)]
         )
         let allSessions = try context.fetch(sessionDescriptor)
         let sessionsToDelete = allSessions.filter { session in
             let sessionDay = calendar.startOfDay(for: session.date)
-            return sessionDay >= startDay && session.status != .completed
+            return sessionDay >= startDay && session.status != .completed && session.meso?.status != .draft
         }
         for session in sessionsToDelete {
             context.delete(session)
