@@ -5496,6 +5496,30 @@ final class PreparedWaveProgramTests: XCTestCase {
         }
     }
 
+    /// While a block waits, an active maintenance block's planned, unlogged sessions from the draft's start day are replaced like any
+    /// active block's: gone from Today/Upcoming and the Program list, counted in "N more are replaced" (activation deletes exactly these).
+    func test_whileADraftWaits_anActiveMaintenanceBlocksSessionsFromTheStart_areReplaced_onTodayTheProgramListAndTheCount() throws {
+        let cal = Calendar.current
+        let ctx = try makeContext()
+        let w = try scheduledWorld(ctx)
+        try MaintenanceProgramSeeder.seed(from: w.blockA, trainingWeekdays: PreparedWaveProgram.trainingWeekdays, totalWeeks: 6, startDate: w.maintStart, context: ctx)
+        let maint = try XCTUnwrap(try ctx.fetch(FetchDescriptor<MesoBlock>()).first { $0.isMaintenance && $0.status == .active })
+        let all = try ctx.fetch(FetchDescriptor<Session>())
+        let now = cal.date(byAdding: .day, value: -1, to: w.maintStart)!
+        let from = maint.sessions.filter { $0.status == .planned && cal.startOfDay(for: $0.date) >= w.start2 }
+        let before = maint.sessions.filter { $0.status == .planned && cal.startOfDay(for: $0.date) < w.start2 }
+        XCTAssertFalse(from.isEmpty); XCTAssertFalse(before.isEmpty)
+        let fromIDs = Set(from.compactMap(\.id)), beforeIDs = Set(before.compactMap(\.id))
+        func ids(_ l: [Session]) -> Set<UUID> { Set(l.compactMap(\.id)) }
+        let today = ids(TodaySessions.activeBlockSessions(all, now: now)), upcoming = ids(TodaySessions.upcoming(all, now: now))
+        let program = ids(ProgramListSessions.activeBlockFuture(all, now: now))
+        for (name, shown) in [("Today's block list", today), ("Upcoming", upcoming), ("Program list", program)] {
+            XCTAssertTrue(shown.isDisjoint(with: fromIDs), "\(name): maintenance sessions from the draft's start are hidden")
+            XCTAssertTrue(beforeIDs.isSubset(of: shown), "\(name): the ones before the start still show")
+        }
+        XCTAssertEqual(ProgramListSessions.replacedCount(all), from.count, "counted as replaced")
+    }
+
     func test_extendingAndRepairingAMaintenanceBlock_leavesAScheduledBlockAlone() throws {
         let ctx = try makeContext()
         let w = try scheduledWorld(ctx)

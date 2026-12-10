@@ -24,11 +24,11 @@ enum ScheduledBlockService {
             .map { calendar.startOfDay(for: $0.startDate) }.min()
     }
 
-    /// True for a session activation will delete: the active block's planned, unlogged session on or after the scheduled start. Lists
+    /// True for a session activation will delete: the active block's (an active maintenance block's too) planned, unlogged session on or after the scheduled start. Lists
     /// hide these (the scheduled block's sessions stand in their place), so the same day never shows twice and an edit is never made to
     /// a session that is about to go. The same rule as `activateIfDue`'s deletion.
     static func isReplaced(_ session: Session, scheduledStart: Date?, calendar: Calendar = .current) -> Bool {
-        guard let start = scheduledStart, let meso = session.meso, meso.status == .active, !meso.isMaintenance else { return false }
+        guard let start = scheduledStart, let meso = session.meso, meso.status == .active else { return false }
         return session.status == .planned && !SessionEditSafety.hasLoggedData(session) && calendar.startOfDay(for: session.date) >= start
     }
 

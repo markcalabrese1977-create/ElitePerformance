@@ -42,10 +42,7 @@ struct ProgramPlanView: View {
     private var activeBlockFutureSessions: [Session] { ProgramListSessions.activeBlockFuture(sessions) }
 
     /// Sessions of the active block from the scheduled start on that the scheduled block replaces (hidden above, counted here).
-    private var replacedCount: Int {
-        let start = ScheduledBlockService.scheduledStart(in: sessions)
-        return sessions.filter { ScheduledBlockService.isReplaced($0, scheduledStart: start) }.count
-    }
+    private var replacedCount: Int { ProgramListSessions.replacedCount(sessions) }
 
     private var legacyFutureSessions: [Session] {
         let today0 = Calendar.current.startOfDay(for: Date())
@@ -686,6 +683,13 @@ struct ChangeProgramRow: View {
 
 /// The Program list's sessions of the active block. Pure, so the tests read what the screen shows.
 enum ProgramListSessions {
+    /// The "N more are replaced by the scheduled block" count: the active block's (a maintenance block's included) planned, unlogged
+    /// sessions from the scheduled start on.
+    static func replacedCount(_ sessions: [Session], calendar: Calendar = .current) -> Int {
+        let start = ScheduledBlockService.scheduledStart(in: sessions, calendar: calendar)
+        return sessions.filter { ScheduledBlockService.isReplaced($0, scheduledStart: start, calendar: calendar) }.count
+    }
+
     /// Unfinished sessions of the active block from today on, without the ones a scheduled block replaces.
     static func activeBlockFuture(_ sessions: [Session], now: Date = Date(), calendar: Calendar = .current) -> [Session] {
         let today0 = calendar.startOfDay(for: now)
