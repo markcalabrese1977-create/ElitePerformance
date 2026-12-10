@@ -69,6 +69,7 @@ for f in "${GATE_MARK_1121:-}" "$HOME/Library/Mobile Documents/com~apple~CloudDo
   [ -n "$f" ] && [ -f "$f" ] && { M1121="$f"; break; }
 done
 [ -n "$M1121" ] && export TEST_RUNNER_EP_MARK_1121="$M1121"
+export TEST_CAP="${TEST_CAP:-900}"  # a full test run takes 550-590s, past run_bounded.sh's 480s default; a caller's TEST_CAP still wins
 scripts/run_bounded.sh > "$OUT_DIR/full.out" 2>&1
 TEST_RC=$?
 grep -E "^\[phase\]|^== |^VERDICT" "$OUT_DIR/full.out"
