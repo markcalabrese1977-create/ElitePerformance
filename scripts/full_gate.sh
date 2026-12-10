@@ -19,9 +19,13 @@ if ! take_lock; then
   take_lock || { echo "could not take gate lock $LOCK; exiting"; exit 5; }
 fi
 release_lock() { [ "$(cat "$LOCK/pid" 2>/dev/null)" = "$$" ] && rm -rf "$LOCK"; }
-trap release_lock EXIT
-trap 'release_lock; exit 130' INT
-trap 'release_lock; exit 143' TERM
+# Stop every process the gate started (run_bounded.sh, xcodebuild, the simulator test host...), deepest first, so an interrupted gate
+# leaves nothing running behind it. The children run in the background and are waited for below: bash only runs a trap while it is in `wait`.
+kill_tree() { local c; for c in $(pgrep -P "$1" 2>/dev/null); do kill_tree "$c"; kill "$c" 2>/dev/null; done; }
+cleanup() { release_lock; kill_tree $$; }
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
 cd "$(dirname "$0")/.." || exit 3
 TAG="${1:-full}"
@@ -69,14 +73,28 @@ for f in "${GATE_MARK_1121:-}" "$HOME/Library/Mobile Documents/com~apple~CloudDo
   [ -n "$f" ] && [ -f "$f" ] && { M1121="$f"; break; }
 done
 [ -n "$M1121" ] && export TEST_RUNNER_EP_MARK_1121="$M1121"
+# Mark's Dec 8 backups (StubTests / PreparedWaveProgramTests): 08:59 is the Tuesday-morning state the schedule-then-activate test (EP_MARK_1208) needs;
+# 14:39 and 15:29 are the work-phone backups (EP_MARK_1439, EP_MARK_1529). The 10:29 accidental-deload backup (EP_MARK_1208B) is not on this Mac.
+for pair in "EP_MARK_1208:${GATE_MARK_1208:-$HOME/Downloads/ElitePerformance_Backup_v1_2026-12-08_08-59-13.json}" \
+            "EP_MARK_1208B:${GATE_MARK_1208B:-}" \
+            "EP_MARK_1439:${GATE_MARK_1439:-$HOME/Downloads/ElitePerformance_Backup_v1_2026-12-08_14-39-31.json}" \
+            "EP_MARK_1529:${GATE_MARK_1529:-$HOME/Downloads/ElitePerformance_Backup_v1_2026-12-08_15-29-45.json}"; do
+  [ -f "${pair#*:}" ] && export "TEST_RUNNER_${pair%%:*}=${pair#*:}"
+done
 export TEST_CAP="${TEST_CAP:-900}"  # a full test run takes 550-590s, past run_bounded.sh's 480s default; a caller's TEST_CAP still wins
-scripts/run_bounded.sh > "$OUT_DIR/full.out" 2>&1
+scripts/run_bounded.sh > "$OUT_DIR/full.out" 2>&1 &
+wait $!
 TEST_RC=$?
 grep -E "^\[phase\]|^== |^VERDICT" "$OUT_DIR/full.out"
+# Tests that skipped (a pinned fixture was absent, or the test skips itself): named, so a silent gap is never read as a pass.
+SKIPPED="$(grep -hE "^Test Case .* skipped " "$OUT_DIR/test.log" 2>/dev/null | sed -E "s/^Test Case '-\[ElitePerformanceTests\.([^ ]+) ([^]]+)\]'.*/\1.\2/" | sort -u)"
+echo "== SKIPPED tests: $(printf '%s' "$SKIPPED" | grep -c .)"
+[ -n "$SKIPPED" ] && printf '%s\n' "$SKIPPED" | sed 's/^/   skipped: /'
 
 REL_START=$SECONDS
 xcodebuild build -configuration Release -project ElitePerformance.xcodeproj -scheme ElitePerformance \
-  -destination "generic/platform=iOS" -derivedDataPath "$OUT_DIR/rel" CODE_SIGNING_ALLOWED=NO EP_ALLOW_DIRTY=1 > "$OUT_DIR/rel.log" 2>&1
+  -destination "generic/platform=iOS" -derivedDataPath "$OUT_DIR/rel" CODE_SIGNING_ALLOWED=NO EP_ALLOW_DIRTY=1 > "$OUT_DIR/rel.log" 2>&1 &
+wait $!
 RC=$?
 echo "[phase] release build $((SECONDS - REL_START))s (exit $RC)"
 
