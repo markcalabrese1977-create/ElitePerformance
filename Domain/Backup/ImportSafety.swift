@@ -451,6 +451,19 @@ final class StartupGate: ObservableObject {
     @Published private(set) var newestBackupSummary: BackupContentSummary?
     @Published private(set) var backupLookupDone = false
     @Published private(set) var missingDataError: String?
+    /// What the lookup is doing right now ("Downloading from iCloud…"); nil when idle.
+    @Published private(set) var lookupStatus: String?
+    /// The newest backup could not be fetched (iCloud download failed or timed out). The walk STOPS here: an older backup is only
+    /// looked at when the user chooses "Use an older backup".
+    struct UnavailableBackup: Equatable { let date: Date; let reason: String }
+    @Published private(set) var unavailableBackup: UnavailableBackup?
+    /// The lookup walk: candidates newest first (one per file name), and the next one to try.
+    private var candidates: [AutoBackupFile] = []
+    private var nextCandidate = 0
+    private var walkID = 0
+    private var lookup: Task<Void, Never>?
+    /// The local temp copy of `newestBackup`, which the restore reads. The gate owns it and removes it on restore or abandon.
+    private var keptCopy: URL?
     static let missingDataMessage = "Your training data wasn't found. Nothing has been changed."
     /// Set once when a marker's safety copy is missing; the app carries on and shows a one-time, non-blocking alert.
     @Published var showsMissingSnapshotNotice = false
@@ -475,6 +488,11 @@ final class StartupGate: ObservableObject {
     static let defaultLegacyFinder: @MainActor (ModelContainer, Int) -> LegacyStoreRelocation.Finding? = LegacyStoreRelocation.defaultFinder
     private let sentinel: DataSentinelStore
     private let findBackups: @Sendable () -> [AutoBackupFile]
+    /// Same shape as `BackupFileMaterializer.materialize`: gets a backup into a local temp copy (downloading it from iCloud first).
+    typealias Materialize = (URL, @MainActor (String) -> Void) async throws -> URL
+    static let defaultMaterialize: Materialize = { url, status in try await BackupFileMaterializer().materialize(url, status: status) }
+    private let materialize: Materialize
+    private let isICloudItem: @Sendable (URL) -> Bool
     private let log: (String) -> Void
 
     /// `backupFirst` runs after the interrupted-import check has been answered and BEFORE any backfill, and the backfills wait
@@ -489,10 +507,14 @@ final class StartupGate: ObservableObject {
          offered: LegacyStoreRelocation.OfferedStore = LegacyStoreRelocation.OfferedStore(),
          runBackfills: @escaping @MainActor (ModelContainer) -> Void = { StartupBackfills.run(using: $0) },
          findBackups: @escaping @Sendable () -> [AutoBackupFile] = StartupGate.defaultFindBackups,
+         materialize: @escaping Materialize = StartupGate.defaultMaterialize,
+         isICloudItem: @escaping @Sendable (URL) -> Bool = { FileManager.default.isUbiquitousItem(at: $0) },
          log: @escaping (String) -> Void = { print($0) }) {
         self.log = log
         self.sentinel = sentinel
         self.findBackups = findBackups
+        self.materialize = materialize
+        self.isICloudItem = isICloudItem
         self.directory = directory
         self.backupFirst = backupFirst
         self.legacyFinder = legacyFinder
@@ -577,22 +599,102 @@ final class StartupGate: ObservableObject {
         startupGuard.run(container: container, onContinueWithoutBackup: onContinueWithoutBackup, proceed: work)
     }
 
-    /// The newest backup that decodes and holds completed sessions.
-    func loadNewestBackup() async {
-        let finder = findBackups
-        let files = await Task.detached(priority: .utility) { finder() }.value
-        newestBackup = nil; newestBackupSummary = nil
+    /// One backup per file name, newest first. When a name exists both locally and in iCloud the local file is the one kept.
+    static func dedupedByName(_ files: [AutoBackupFile], isICloudItem: (URL) -> Bool) -> [AutoBackupFile] {
+        var byName: [String: AutoBackupFile] = [:]
         for f in files {
-            if let s = try? BackupContentSummary.of(file: f.url), s.completedSessions > 0 { newestBackup = f; newestBackupSummary = s; break }
+            let name = f.url.lastPathComponent
+            if let have = byName[name] {
+                if isICloudItem(have.url) && !isICloudItem(f.url) { byName[name] = f }
+            } else {
+                byName[name] = f
+            }
         }
-        backupLookupDone = true
+        return byName.values.sorted { $0.date > $1.date }
     }
 
-    /// The one option: restore the newest verified backup through the coordinator (snapshot, marker and sentinel included).
+    /// Looks for the newest backup that decodes and holds completed sessions, newest first. Each candidate is fetched to a local copy
+    /// (iCloud files are downloaded first) and read from the copy, both off the main thread. A candidate that cannot be fetched STOPS
+    /// the walk in the "unavailable" state; an older backup is never offered unless the user asks for it.
+    func loadNewestBackup() async {
+        if let running = lookup { await running.value; return }        // one lookup at a time: a second caller joins it
+        let task = Task { await runLookup() }
+        lookup = task
+        await task.value
+    }
+
+    private func runLookup() async {
+        defer { lookup = nil }
+        walkID += 1
+        let id = walkID
+        discardKeptCopy()
+        newestBackup = nil; newestBackupSummary = nil; unavailableBackup = nil; lookupStatus = nil
+        backupLookupDone = false
+        let finder = findBackups
+        let files = await Task.detached(priority: .utility) { finder() }.value
+        guard id == walkID else { return }
+        candidates = Self.dedupedByName(files, isICloudItem: isICloudItem)
+        nextCandidate = 0
+        await walk(id)
+    }
+
+    /// "Try again": the same backup that could not be fetched.
+    func retryUnavailableBackup() async {
+        guard unavailableBackup != nil else { return }
+        walkID += 1
+        discardKeptCopy()
+        await walk(walkID)
+    }
+
+    /// "Use an older backup": carry on from the candidate after the one that could not be fetched.
+    func useOlderBackup() async {
+        guard unavailableBackup != nil else { return }
+        walkID += 1
+        discardKeptCopy()
+        nextCandidate += 1
+        await walk(walkID)
+    }
+
+    private func walk(_ id: Int) async {
+        unavailableBackup = nil; backupLookupDone = false
+        while nextCandidate < candidates.count {
+            let f = candidates[nextCandidate]
+            lookupStatus = "Looking for a backup…"
+            let copy: URL
+            do {
+                copy = try await materialize(f.url, { [weak self] text in if self?.walkID == id { self?.lookupStatus = text } })
+            } catch {
+                guard id == walkID else { return }
+                lookupStatus = nil
+                unavailableBackup = UnavailableBackup(date: f.date, reason: error.localizedDescription)
+                log("⚠️ Missing-data recovery: the newest backup \(f.url.lastPathComponent) could not be fetched (\(error.localizedDescription)); not looking at older ones")
+                return
+            }
+            let summary = await Task.detached(priority: .utility) { try? BackupContentSummary.of(file: copy) }.value
+            guard id == walkID else { try? FileManager.default.removeItem(at: copy); return }
+            if let summary, summary.completedSessions > 0 {
+                keptCopy = copy
+                newestBackup = f; newestBackupSummary = summary
+                lookupStatus = nil; backupLookupDone = true
+                return
+            }
+            try? FileManager.default.removeItem(at: copy)     // nothing to restore from it: not kept
+            nextCandidate += 1
+        }
+        lookupStatus = nil; backupLookupDone = true
+    }
+
+    private func discardKeptCopy() {
+        if let copy = keptCopy { try? FileManager.default.removeItem(at: copy) }
+        keptCopy = nil
+    }
+
+    /// The one option: restore the newest verified backup, from its local copy, through the coordinator (snapshot, marker and sentinel included).
     func restoreNewestBackup() {
-        guard let container, let backup = newestBackup else { return }
+        guard let container, newestBackup != nil, let copy = keptCopy else { return }
         do {
-            try BackupRestoreCoordinator.restore(from: backup.url, container: container, snapshotDirectory: directory, sentinel: sentinel)
+            try BackupRestoreCoordinator.restore(from: copy, container: container, snapshotDirectory: directory, sentinel: sentinel)
+            discardKeptCopy()
             missingData = nil; missingDataError = nil
             NotificationCenter.default.post(name: .didRestoreBackup, object: nil)
             startLaunchWork(container) { [weak self] in self?.backfills(container); self?.launching = false }
@@ -610,6 +712,7 @@ final class StartupGate: ObservableObject {
     func continueWithEmptyData(typed: String) -> Bool {
         guard Self.acceptsContinue(typed: typed), let container, backupLookupDone, newestBackup == nil else { return false }
         sentinel.record(0)
+        discardKeptCopy()
         missingData = nil
         startLaunchWork(container) { [weak self] in self?.backfills(container); self?.launching = false }
         return true

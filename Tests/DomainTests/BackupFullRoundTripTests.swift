@@ -1198,9 +1198,12 @@ final class MissingDataSentinelTests: XCTestCase {
         return (c, ctx)
     }
     @MainActor
-    private func gate(_ counts: Counts2, backups: @escaping @Sendable () -> [AutoBackupFile] = { [] }) -> StartupGate {
+    private func gate(_ counts: Counts2, backups: @escaping @Sendable () -> [AutoBackupFile] = { [] },
+                      materialize: @escaping StartupGate.Materialize = StartupGate.defaultMaterialize,
+                      isICloudItem: @escaping @Sendable (URL) -> Bool = { FileManager.default.isUbiquitousItem(at: $0) }) -> StartupGate {
         StartupGate(directory: dir, sentinel: sentinel,
-                    backupFirst: { _ in counts.before += 1; return .success(nil) }, runBackfills: { _ in counts.backfills += 1 }, findBackups: backups)
+                    backupFirst: { _ in counts.before += 1; return .success(nil) }, runBackfills: { _ in counts.backfills += 1 }, findBackups: backups,
+                    materialize: materialize, isICloudItem: isICloudItem)
     }
     private final class Counts2 { var before = 0, backfills = 0 }
 
@@ -1334,6 +1337,177 @@ final class MissingDataSentinelTests: XCTestCase {
         g.begin(container: try BackupTestSupport.makeContainer())
         await g.loadNewestBackup()
         XCTAssertNil(g.newestBackup, "restoring a backup with no completed sessions would not bring the data back")
+    }
+
+    // MARK: recovery fetches the backup first (the materializer), and never silently falls back to an older one
+
+    /// A stand-in for `BackupFileMaterializer`: copies into `copies`, records what it was asked for, and can fail named files or
+    /// serve a different (readable) file for a URL that is not readable directly (an evicted iCloud file).
+    private final class FakeFetch {
+        let copies: URL
+        var asked: [URL] = []
+        var failNames: Set<String> = []
+        var serve: [String: URL] = [:]
+        var statusSeenByGate: String?
+        nonisolated(unsafe) weak var gate: StartupGate?
+        init(copies: URL) { self.copies = copies; try? FileManager.default.createDirectory(at: copies, withIntermediateDirectories: true) }
+        var materialize: StartupGate.Materialize {
+            { [self] url, status in
+                asked.append(url)
+                await status("Downloading from iCloud…")
+                statusSeenByGate = await MainActor.run { gate?.lookupStatus }
+                let name = url.lastPathComponent
+                if failNames.contains(name) { throw BackupFileMaterializer.Failure.failed("simulated: no network") }
+                let copy = copies.appendingPathComponent("restore_\(UUID().uuidString).json")
+                try FileManager.default.copyItem(at: serve[name] ?? url, to: copy)
+                return copy
+            }
+        }
+        var leftover: [String] { ((try? FileManager.default.contentsOfDirectory(atPath: copies.path)) ?? []).filter { $0.hasPrefix("restore_") } }
+    }
+
+    private func makeBackup(_ folder: String, at seconds: TimeInterval, completed: Bool = true) throws -> AutoBackupFile {
+        let src: ModelContext
+        if completed { src = try populated().1 } else {
+            let c = try BackupTestSupport.makeContainer(); src = ModelContext(c)
+            src.insert(Session(date: Date(), status: .planned, weekIndex: 1, dayLabel: "P", items: [])); try src.save()
+        }
+        let live = try BackupContentSummary.of(store: src)
+        return try AutoBackupEngine.place(temp: try BackupTestSupport.exportFile(src), live: live, into: dir.appendingPathComponent(folder),
+                                          now: Date(timeIntervalSince1970: seconds), coordinated: false)
+    }
+    /// A listing entry whose file is not there (an iCloud file that is not downloaded: reading its URL directly fails).
+    private func unreadable(_ folder: String, at seconds: TimeInterval) -> AutoBackupFile {
+        let date = Date(timeIntervalSince1970: seconds)
+        return AutoBackupFile(url: dir.appendingPathComponent(folder).appendingPathComponent(AutoBackupEngine.fileName(for: date)), date: date)
+    }
+    private let tOld: TimeInterval = 1_800_000_000, tNew: TimeInterval = 1_800_100_000
+
+    @MainActor
+    func test_a_anEvictedNewestBackup_isFetchedFirst_thenOffered_andRestores() async throws {
+        let good = try makeBackup("stash", at: tNew)
+        let evicted = unreadable("icloud", at: tNew)
+        XCTAssertThrowsError(try Data(contentsOf: evicted.url), "its own URL cannot be read")
+        let live = try BackupContentSummary.of(file: good.url)
+        sentinel.record(live.completedSessions)
+        let fetch = FakeFetch(copies: dir.appendingPathComponent("copies")); fetch.serve[evicted.url.lastPathComponent] = good.url
+        let lost = try BackupTestSupport.makeContainer(); let counts = Counts2()
+        let g = gate(counts, backups: { [evicted] in [evicted] }, materialize: fetch.materialize, isICloudItem: { _ in true })
+        fetch.gate = g
+        g.begin(container: lost); settle(g)
+        await g.loadNewestBackup()
+        XCTAssertEqual(g.newestBackup, evicted)
+        XCTAssertEqual(g.newestBackupSummary?.completedSessions, live.completedSessions)
+        XCTAssertEqual(fetch.asked, [evicted.url])
+        XCTAssertEqual(fetch.statusSeenByGate, "Downloading from iCloud…", "the materializer's status text is published while it works")
+        g.restoreNewestBackup(); await settleAsync(g)
+        XCTAssertNil(g.missingData); XCTAssertNil(g.missingDataError)
+        XCTAssertEqual(try BackupContentSummary.of(store: ModelContext(lost)).verifiedCounts, live.verifiedCounts, "the data is back")
+        XCTAssertEqual(counts.backfills, 1)
+    }
+
+    @MainActor
+    func test_b_aNewestBackupThatCannotBeFetched_stopsTheWalk_andTheOlderOneIsNotOffered() async throws {
+        let older = try makeBackup("local", at: tOld)
+        let newest = unreadable("icloud", at: tNew)
+        sentinel.record(5)
+        let fetch = FakeFetch(copies: dir.appendingPathComponent("copies")); fetch.failNames = [newest.url.lastPathComponent]
+        let lost = try BackupTestSupport.makeContainer(); let counts = Counts2()
+        let g = gate(counts, backups: { [newest, older] in [newest, older] }, materialize: fetch.materialize, isICloudItem: { $0.path.contains("/icloud/") })
+        g.begin(container: lost); settle(g)
+        await g.loadNewestBackup()
+        XCTAssertEqual(g.unavailableBackup?.date, newest.date, "the unavailable state names the newest backup")
+        XCTAssertTrue(g.unavailableBackup?.reason.contains("simulated: no network") == true, "\(String(describing: g.unavailableBackup))")
+        XCTAssertNil(g.newestBackup, "the older backup is not offered"); XCTAssertNil(g.newestBackupSummary)
+        XCTAssertEqual(fetch.asked, [newest.url], "the older backup was not even looked at")
+        g.restoreNewestBackup(); await settleAsync(g)
+        XCTAssertNotNil(g.missingData, "restore does nothing")
+        XCTAssertEqual(try BackupContentSummary.of(store: ModelContext(lost)).completedSessions, 0)
+        XCTAssertFalse(g.continueWithEmptyData(typed: "CONTINUE"), "empty data is not offered while a backup is merely unavailable")
+        XCTAssertEqual(sentinel.completedSessions, 5); XCTAssertEqual(counts.backfills, 0); XCTAssertEqual(fetch.leftover, [])
+    }
+
+    @MainActor
+    func test_c_retryAfterAFailure_offersTheNewestBackup() async throws {
+        let good = try makeBackup("stash", at: tNew); let older = try makeBackup("local", at: tOld)
+        let newest = unreadable("icloud", at: tNew)
+        sentinel.record(5)
+        let fetch = FakeFetch(copies: dir.appendingPathComponent("copies"))
+        fetch.failNames = [newest.url.lastPathComponent]; fetch.serve[newest.url.lastPathComponent] = good.url
+        let g = gate(Counts2(), backups: { [newest, older] in [newest, older] }, materialize: fetch.materialize, isICloudItem: { _ in false })
+        g.begin(container: try BackupTestSupport.makeContainer()); settle(g)
+        await g.loadNewestBackup()
+        XCTAssertNotNil(g.unavailableBackup)
+        fetch.failNames = []                                      // the network is back
+        await g.retryUnavailableBackup()
+        XCTAssertNil(g.unavailableBackup)
+        XCTAssertEqual(g.newestBackup, newest); XCTAssertEqual(g.newestBackup?.date, newest.date)
+        XCTAssertEqual(fetch.asked, [newest.url, newest.url], "the same backup was asked for again, the older one never")
+        XCTAssertTrue(g.backupLookupDone)
+    }
+
+    @MainActor
+    func test_d_useAnOlderBackup_offersTheOlderOneWithItsOwnDate() async throws {
+        let older = try makeBackup("local", at: tOld)
+        let newest = unreadable("icloud", at: tNew)
+        let live = try BackupContentSummary.of(file: older.url)
+        sentinel.record(live.completedSessions)
+        let fetch = FakeFetch(copies: dir.appendingPathComponent("copies")); fetch.failNames = [newest.url.lastPathComponent]
+        let lost = try BackupTestSupport.makeContainer()
+        let g = gate(Counts2(), backups: { [newest, older] in [newest, older] }, materialize: fetch.materialize, isICloudItem: { _ in false })
+        g.begin(container: lost); settle(g)
+        await g.loadNewestBackup()
+        await g.useOlderBackup()
+        XCTAssertNil(g.unavailableBackup)
+        XCTAssertEqual(g.newestBackup, older); XCTAssertEqual(g.newestBackup?.date, older.date)
+        XCTAssertNotEqual(older.date, newest.date)
+        g.restoreNewestBackup(); await settleAsync(g)
+        XCTAssertEqual(try BackupContentSummary.of(store: ModelContext(lost)).verifiedCounts, live.verifiedCounts)
+    }
+
+    @MainActor
+    func test_e_theSameNameInICloudAndLocal_usesTheLocalFile_andNeverAsksForTheICloudTwin() async throws {
+        let local = try makeBackup("local", at: tNew)
+        let twin = AutoBackupFile(url: dir.appendingPathComponent("icloud").appendingPathComponent(local.url.lastPathComponent), date: local.date)
+        XCTAssertEqual(twin.url.lastPathComponent, local.url.lastPathComponent)
+        sentinel.record(5)
+        for order in [[twin, local], [local, twin]] {
+            let fetch = FakeFetch(copies: dir.appendingPathComponent("copies_\(UUID().uuidString)"))
+            let g = gate(Counts2(), backups: { order }, materialize: fetch.materialize, isICloudItem: { $0.path.contains("/icloud/") })
+            g.begin(container: try BackupTestSupport.makeContainer()); settle(g)
+            await g.loadNewestBackup()
+            XCTAssertEqual(g.newestBackup, local)
+            XCTAssertEqual(fetch.asked, [local.url], "the iCloud twin was never asked for")
+        }
+    }
+
+    @MainActor
+    func test_f_noTempCopyRemains_afterARestore_aZeroSessionSkip_orAnAbandonedKeptCopy() async throws {
+        let older = try makeBackup("a", at: tOld)
+        let empty = try makeBackup("b", at: tNew, completed: false)
+        let live = try BackupContentSummary.of(file: older.url)
+        sentinel.record(live.completedSessions)
+        let fetch = FakeFetch(copies: dir.appendingPathComponent("copies"))
+        let lost = try BackupTestSupport.makeContainer()
+        let g = gate(Counts2(), backups: { [empty, older] in [empty, older] }, materialize: fetch.materialize, isICloudItem: { _ in false })
+        g.begin(container: lost); settle(g)
+        await g.loadNewestBackup()
+        XCTAssertEqual(g.newestBackup, older, "the 0-session newest backup was skipped")
+        XCTAssertEqual(fetch.asked, [empty.url, older.url])
+        XCTAssertEqual(fetch.leftover.count, 1, "the skipped one's copy is gone; only the kept copy remains")
+        await g.loadNewestBackup()                                // looking again abandons the kept copy
+        XCTAssertEqual(fetch.leftover.count, 1, "the abandoned kept copy was removed before the new one was made")
+        g.restoreNewestBackup(); await settleAsync(g)
+        XCTAssertEqual(try BackupContentSummary.of(store: ModelContext(lost)).verifiedCounts, live.verifiedCounts)
+        XCTAssertEqual(fetch.leftover, [], "nothing left after the restore")
+        // and when the walk ends with nothing, every copy has been removed and the empty-data way forward opens
+        sentinel.record(5)
+        let fetch2 = FakeFetch(copies: dir.appendingPathComponent("copies2"))
+        let g2 = gate(Counts2(), backups: { [empty] in [empty] }, materialize: fetch2.materialize, isICloudItem: { _ in false })
+        g2.begin(container: try BackupTestSupport.makeContainer()); settle(g2)
+        await g2.loadNewestBackup()
+        XCTAssertNil(g2.newestBackup); XCTAssertNil(g2.unavailableBackup); XCTAssertEqual(fetch2.leftover, [])
+        XCTAssertTrue(g2.continueWithEmptyData(typed: "CONTINUE")); XCTAssertEqual(fetch2.leftover, [])
     }
 }
 

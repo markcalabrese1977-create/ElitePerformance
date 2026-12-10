@@ -185,8 +185,15 @@ struct MissingDataView: View {
             Text(StartupGate.missingDataMessage).font(.title2.bold())
             Text("The last time the app opened successfully it held \(expected) completed sessions; now it holds none.")
             if let error = gate.missingDataError { Text(error).foregroundStyle(.red) }
-            if !gate.backupLookupDone {
-                ProgressView("Looking for a backup…")
+            if let unavailable = gate.unavailableBackup {
+                Text("Your newest backup, from \(unavailable.date.formatted(date: .abbreviated, time: .shortened)), couldn't be fetched.")
+                Text(unavailable.reason)
+                Button("Try again") { Task { await gate.retryUnavailableBackup() } }
+                    .buttonStyle(.borderedProminent)
+                Button("Use an older backup") { Task { await gate.useOlderBackup() } }
+                    .buttonStyle(.bordered)
+            } else if !gate.backupLookupDone {
+                ProgressView(gate.lookupStatus ?? "Looking for a backup…")
             } else if let backup = gate.newestBackup, let summary = gate.newestBackupSummary {
                 Text("Newest verified backup: \(backup.date.formatted(date: .abbreviated, time: .shortened)) · \(summary.completedSessions) completed sessions.")
                 Button("Restore newest backup") { gate.restoreNewestBackup() }
