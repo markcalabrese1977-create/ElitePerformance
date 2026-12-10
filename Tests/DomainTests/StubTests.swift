@@ -5178,7 +5178,7 @@ final class PreparedWaveProgramTests: XCTestCase {
 
         // A hand edit on the draft wins at activation.
         let edited = try XCTUnwrap(draft.sessions.sorted { $0.date < $1.date }.first?.items.sorted { $0.order < $1.order }.first)
-        edited.suggestedLoad = 123; edited.plannedLoadsBySet = [123, 123, 123, 123]; edited.planEdited = true; try ctx.save()
+        edited.suggestedLoad = 123; edited.plannedLoadsBySet = [123, 123, 123, 123]; edited.planEdited = true
         let pastPlanned = blockA.sessions.filter { $0.date < start2 && $0.status == .planned }
         let laterPlanned = Set(blockA.sessions.filter { cal.startOfDay(for: $0.date) >= start2 }.compactMap(\.id))
         XCTAssertFalse(pastPlanned.isEmpty); XCTAssertFalse(laterPlanned.isEmpty)
@@ -5206,7 +5206,7 @@ final class PreparedWaveProgramTests: XCTestCase {
         try PreparedProgramSeeder.schedule(startDate: start2, deloadFirst: false, context: ctx)
         let blockA = try XCTUnwrap(try ctx.fetch(FetchDescriptor<MesoBlock>()).first { $0.status == .active })
         let busy = try XCTUnwrap(blockA.sessions.filter { $0.date < start2 }.sorted { $0.date < $1.date }.last)
-        busy.status = .inProgress; try ctx.save()     // activation refuses to start over unsaved changes
+        busy.status = .inProgress
         let before = try ctx.fetch(FetchDescriptor<Session>()).map { fingerprint($0) + "|\($0.skippedAt != nil)" }.sorted()
         let r = ScheduledBlockService.activateIfDue(context: ctx, now: cal.date(byAdding: .hour, value: 8, to: start2)!)
         XCTAssertEqual(r.outcome, .waiting)
@@ -5399,21 +5399,57 @@ final class PreparedWaveProgramTests: XCTestCase {
         ScheduledBlockService.dismissNotice()
     }
 
-    func test_activation_refusesToStartWithUnsavedChangesInTheContext_andStartsOnceTheyAreSaved() throws {
+    func test_activation_savesPendingUnrelatedEdits_thenActivates() throws {
         let ctx = try makeContext()
         let w = try maintenanceWorld(ctx)
         ScheduledBlockService.dismissNotice()
         w.maint.notes = "an unsaved edit"
         XCTAssertTrue(ctx.hasChanges)
+        var saves = 0
+        ScheduledBlockService.saveContext = { saves += 1; try $0.save() }
+        defer { ScheduledBlockService.saveContext = { try $0.save() } }
+        let r = ScheduledBlockService.activateIfDue(context: ctx, now: w.at)
+        XCTAssertEqual(r.outcome, .activated)
+        XCTAssertEqual(saves, 2, "the pending edits are saved first, then the activation's own save")
+        XCTAssertEqual(w.maint.notes, "an unsaved edit", "the caller's edit survived")
+        XCTAssertFalse(ctx.hasChanges)
+        XCTAssertEqual(w.draft.status, .active); XCTAssertEqual(w.maint.status, .archived)
+        ScheduledBlockService.dismissNotice()
+    }
+
+    func test_activation_withAFailingPreSave_returnsFailed_andChangesNothing() throws {
+        let ctx = try makeContext()
+        let w = try maintenanceWorld(ctx)
+        ScheduledBlockService.dismissNotice()
+        w.maint.notes = "an unsaved edit"
         let storeBefore = try storeState(ctx), defaultsBefore = activationDefaults()
+        ScheduledBlockService.saveContext = { _ in throw SaveFailure() }
+        defer { ScheduledBlockService.saveContext = { try $0.save() } }
         let r = ScheduledBlockService.activateIfDue(context: ctx, now: w.at)
         XCTAssertEqual(r.outcome, .failed)
+        XCTAssertEqual(try storeState(ctx), storeBefore, "activation changed no session, skip flag, block status or AppState")
+        XCTAssertEqual(activationDefaults(), defaultsBefore)
+        XCTAssertNil(ScheduledBlockService.pendingNotice)
+        XCTAssertEqual(w.draft.status, .draft); XCTAssertEqual(w.maint.status, .active)
+        XCTAssertEqual(ScheduledBlockService.draft(in: ctx)?.persistentModelID, w.draft.persistentModelID, "the draft stays due")
+        ScheduledBlockService.saveContext = { try $0.save() }
+        XCTAssertEqual(ScheduledBlockService.activateIfDue(context: ctx, now: w.at).outcome, .activated, "the next call retries")
+        ScheduledBlockService.dismissNotice()
+    }
+
+    func test_activation_waiting_savesPendingEdits_andChangesNothingElse() throws {
+        let ctx = try makeContext()
+        let w = try maintenanceWorld(ctx)
+        ScheduledBlockService.dismissNotice()
+        let busy = try XCTUnwrap(w.maint.sessions.first { $0.status == .planned && Calendar.current.startOfDay(for: $0.date) >= w.start2 })
+        busy.status = .inProgress
+        let storeBefore = try storeState(ctx), defaultsBefore = activationDefaults()
+        let r = ScheduledBlockService.activateIfDue(context: ctx, now: w.at)
+        XCTAssertEqual(r.outcome, .waiting)
+        XCTAssertFalse(ctx.hasChanges, "the pending edit was saved")
         XCTAssertEqual(try storeState(ctx), storeBefore)
         XCTAssertEqual(activationDefaults(), defaultsBefore)
-        XCTAssertEqual(w.maint.notes, "an unsaved edit", "the caller's pending change was not rolled back")
-        XCTAssertEqual(w.draft.status, .draft)
-        try ctx.save()
-        XCTAssertEqual(ScheduledBlockService.activateIfDue(context: ctx, now: w.at).outcome, .activated)
+        XCTAssertEqual(w.draft.status, .draft); XCTAssertEqual(w.maint.status, .active)
         ScheduledBlockService.dismissNotice()
     }
 

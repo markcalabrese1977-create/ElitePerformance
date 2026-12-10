@@ -73,18 +73,13 @@ enum ScheduledBlockService {
     /// 3. The current block is archived and the draft becomes the active block.
     /// 4. Opening loads are re-sized from the latest data (hand-edited items and anything logged keep their numbers).
     /// 1-4 are one transaction: one save. If it fails everything is put back and the outcome is `.failed` (the draft stays due, the next
-    /// call retries); with unsaved changes already in the context it refuses the same way, before touching anything.
+    /// call retries). Pending edits already in the context are saved first (a failing save of those is `.failed` too, nothing changed).
     /// 5. Only after the save: the app's active-start bookkeeping moves to the start day, and the notice is written.
     @discardableResult
     static func activateIfDue(context: ModelContext, calendar: Calendar = .current, now: Date = Date()) -> Activation {
         guard let d = draft(in: context) else { return .none }
         let startDay = calendar.startOfDay(for: d.startDate)
         guard startDay <= calendar.startOfDay(for: now) else { return .none }
-
-        // The caller's own unsaved edits are never part of this: a rollback would discard them.
-        guard !context.hasChanges else {
-            return Activation(outcome: .failed, notice: "\(d.name) can't start yet: the app has unsaved changes. Nothing was changed; it will try again.")
-        }
 
         let blocks = (try? context.fetch(FetchDescriptor<MesoBlock>())) ?? []
         let activeBlocks = blocks.filter { $0.status == .active }
@@ -105,7 +100,14 @@ enum ScheduledBlockService {
             + mine.filter { day($0) >= startDay && ($0.status == .inProgress || ($0.status == .planned && SessionEditSafety.hasLoggedData($0))) }
         if let first = heldBack.sorted(by: { $0.date < $1.date }).first {
             let f = Date.FormatStyle(date: .abbreviated, time: .omitted)
+            try? saveContext(context)     // the caller's pending edits are saved; nothing of activation's is changed
             return Activation(outcome: .waiting, notice: "\(d.name) can't start yet: the \(first.dayLabel ?? "session") on \(first.date.formatted(f)) is started or has logged sets. Finish it and the new block starts.")
+        }
+
+        // Activation is going ahead: first save whatever is already pending (the caller's own edits), so the single save below
+        // holds only activation's changes and a rollback on its failure can never discard anyone else's.
+        do { try saveContext(context) } catch {
+            return Activation(outcome: .failed, notice: "\(d.name) couldn't start because your data couldn't be saved. Nothing was changed; it will try again.")
         }
 
         let toSkip = unfinishedBefore
