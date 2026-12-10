@@ -5252,6 +5252,102 @@ final class PreparedWaveProgramTests: XCTestCase {
         ScheduledBlockService.dismissNotice()
     }
 
+    // MARK: Activation ends an ACTIVE maintenance block like any block being replaced
+
+    /// An active maintenance block (the prepared block's sessions, flagged maintenance) and a draft due on `start2`.
+    private func maintenanceWorld(_ ctx: ModelContext) throws -> (maint: MesoBlock, draft: MesoBlock, start2: Date, at: Date) {
+        let cal = Calendar.current
+        let start1 = friday(after: Date(), weeks: 1), start2 = friday(after: Date(), weeks: 3)
+        try PreparedProgramSeeder.apply(startDate: start1, deloadFirst: false, context: ctx)
+        try PreparedProgramSeeder.schedule(startDate: start2, deloadFirst: false, context: ctx)
+        let maint = try XCTUnwrap(try ctx.fetch(FetchDescriptor<MesoBlock>()).first { $0.status == .active })
+        maint.isMaintenance = true; maint.name = "Maintenance Block"
+        try ctx.save()
+        let draft = try XCTUnwrap(ScheduledBlockService.draft(in: ctx))
+        return (maint, draft, start2, cal.date(byAdding: .hour, value: 8, to: start2)!)
+    }
+
+    func test_activation_endsAnActiveMaintenanceBlock_skippingItsUnfinishedSessionsBeforeTheStart() throws {
+        let ctx = try makeContext(); let cal = Calendar.current
+        let w = try maintenanceWorld(ctx)
+        let before = w.maint.sessions.filter { $0.status == .planned && $0.skippedAt == nil && cal.startOfDay(for: $0.date) < w.start2 }
+        XCTAssertFalse(before.isEmpty)
+        ScheduledBlockService.dismissNotice()
+        let r = ScheduledBlockService.activateIfDue(context: ctx, now: w.at)
+        XCTAssertEqual(r.outcome, .activated)
+        XCTAssertTrue(before.allSatisfy { $0.skippedAt == w.at }, "the maintenance block's unfinished sessions before the start are skipped")
+        XCTAssertTrue(r.notice?.contains("\(before.count) unfinished session") == true, r.notice ?? "nil")
+        XCTAssertEqual(w.maint.status, .archived); XCTAssertEqual(w.draft.status, .active)
+        ScheduledBlockService.dismissNotice()
+    }
+
+    func test_activation_deletesAnActiveMaintenanceBlocksPlannedSessionsFromTheStart_andKeepsTheDraft() throws {
+        let ctx = try makeContext(); let cal = Calendar.current
+        let w = try maintenanceWorld(ctx)
+        let later = Set(w.maint.sessions.filter { $0.status == .planned && cal.startOfDay(for: $0.date) >= w.start2 }.compactMap(\.id))
+        XCTAssertFalse(later.isEmpty)
+        let draftCount = w.draft.sessions.count
+        XCTAssertEqual(ScheduledBlockService.activateIfDue(context: ctx, now: w.at).outcome, .activated)
+        let left = Set(try ctx.fetch(FetchDescriptor<Session>()).compactMap(\.id))
+        XCTAssertTrue(later.isDisjoint(with: left), "its planned, unlogged sessions from the start day are gone")
+        XCTAssertEqual(w.draft.sessions.count, draftCount, "the new block keeps every session")
+        ScheduledBlockService.dismissNotice()
+    }
+
+    func test_activation_waitsWhenAnActiveMaintenanceSessionIsStartedOrLogged_andChangesNothing() throws {
+        let cal = Calendar.current
+        for variant in ["startedBeforeTheStart", "loggedOnTheStartDayOrLater"] {
+            let ctx = try makeContext()
+            let w = try maintenanceWorld(ctx)
+            if variant == "startedBeforeTheStart" {
+                let busy = try XCTUnwrap(w.maint.sessions.filter { $0.date < w.start2 }.sorted { $0.date < $1.date }.last)
+                busy.status = .inProgress
+            } else {
+                let logged = try XCTUnwrap(w.maint.sessions.filter { cal.startOfDay(for: $0.date) >= w.start2 && $0.status == .planned }.sorted { $0.date < $1.date }.first)
+                let item = try XCTUnwrap(logged.items.first); item.actualReps = [8]; item.actualLoads = [100]
+            }
+            try ctx.save()
+            let state = { try ctx.fetch(FetchDescriptor<Session>()).map { self.fingerprint($0) + "|\($0.skippedAt != nil)" }.sorted() }
+            let was = try state()
+            ScheduledBlockService.dismissNotice()
+            let r = ScheduledBlockService.activateIfDue(context: ctx, now: w.at)
+            XCTAssertEqual(r.outcome, .waiting, variant)
+            XCTAssertTrue(r.notice?.contains("started or has logged") == true, variant)
+            XCTAssertEqual(try state(), was, "\(variant): nothing changed")
+            XCTAssertEqual(w.maint.status, .active, variant); XCTAssertEqual(w.draft.status, .draft, variant)
+        }
+    }
+
+    func test_activation_leavesAnActiveMaintenanceBlocksCompletedSessionsAlone_whileTheRestIsReplaced() throws {
+        let ctx = try makeContext(); let cal = Calendar.current
+        let w = try maintenanceWorld(ctx)
+        let sorted = w.maint.sessions.sorted { $0.date < $1.date }
+        let doneEarly = try XCTUnwrap(sorted.first { $0.date < w.start2 })
+        let doneLate = try XCTUnwrap(sorted.last { cal.startOfDay(for: $0.date) >= w.start2 })
+        doneEarly.status = .completed; doneLate.status = .completed
+        // Bystanders: an already-archived maintenance block, an archived regular block and a block-less session keep everything.
+        let after = cal.date(byAdding: .day, value: 10, to: w.start2)!
+        func planned(_ label: String, block: MesoBlock?) -> Session {
+            let item = SessionItem(order: 1, exerciseId: "t_bar_row", exerciseNameSnapshot: "T-Bar Row", targetReps: 8, targetSets: 3, targetRIR: 2, suggestedLoad: 100)
+            let s = Session(date: after, status: .planned, readinessStars: 0, weekIndex: 1, dayLabel: label, items: [item]); s.meso = block; ctx.insert(s); return s
+        }
+        let oldMaint = MesoBlock(name: "Old Maint", startDate: w.start2, status: .archived, totalWeeks: 4); oldMaint.isMaintenance = true
+        let oldReg = MesoBlock(name: "Old", startDate: cal.date(byAdding: .day, value: -90, to: Date())!, status: .archived, totalWeeks: 4)
+        ctx.insert(oldMaint); ctx.insert(oldReg)
+        let bystanders = [planned("OldMaint", block: oldMaint), planned("Old", block: oldReg), planned("None", block: nil)]
+        try ctx.save()
+        let bystanderState = bystanders.map { fingerprint($0) + "|\($0.skippedAt != nil)" }
+        let completedState = [doneEarly, doneLate].map { fingerprint($0) + "|\($0.skippedAt != nil)" }
+        let toGo = w.maint.sessions.filter { $0.status == .planned && cal.startOfDay(for: $0.date) >= w.start2 }.count
+        XCTAssertGreaterThan(toGo, 0)
+        XCTAssertEqual(ScheduledBlockService.activateIfDue(context: ctx, now: w.at).outcome, .activated)
+        XCTAssertEqual([doneEarly, doneLate].map { fingerprint($0) + "|\($0.skippedAt != nil)" }, completedState, "completed sessions are not skipped, deleted or changed")
+        XCTAssertTrue([doneEarly, doneLate].allSatisfy { !$0.isDeleted && $0.modelContext != nil && $0.meso?.persistentModelID == w.maint.persistentModelID })
+        XCTAssertEqual(w.maint.sessions.filter { $0.status == .planned && cal.startOfDay(for: $0.date) >= w.start2 }.count, 0, "while its planned ones from the start day are gone")
+        XCTAssertEqual(bystanders.map { fingerprint($0) + "|\($0.skippedAt != nil)" }, bystanderState, "archived blocks (maintenance or not) and block-less sessions are untouched")
+        ScheduledBlockService.dismissNotice()
+    }
+
     func test_whileADraftWaits_loadNow_replace_andNextMeso_refuse_andSayWhich() throws {
         let ctx = try makeContext()
         let start1 = friday(after: Date(), weeks: 1), start2 = friday(after: Date(), weeks: 3)

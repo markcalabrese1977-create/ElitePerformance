@@ -69,7 +69,7 @@ enum ScheduledBlockService {
     ///
     /// 1. Sessions of the current block dated before the start that are still planned and unlogged are skipped (`skippedAt`), one
     ///    line says so; a session that is started or has logged sets holds the start back instead (`.waiting`, nothing changed).
-    /// 2. The planned, unlogged sessions of the block being archived (and only that block) dated on or after the start are deleted.
+    /// 2. The planned, unlogged sessions of the block(s) being archived (an active maintenance block included, and only those) dated on or after the start are deleted.
     /// 3. The current block is archived and the draft becomes the active block.
     /// 4. Opening loads are re-sized from the latest data (hand-edited items and anything logged keep their numbers).
     /// 5. The app's active-start bookkeeping moves to the start day.
@@ -86,11 +86,12 @@ enum ScheduledBlockService {
         let activeIDs = Set(activeBlocks.map(\.persistentModelID))
         func day(_ s: Session) -> Date { calendar.startOfDay(for: s.date) }
 
-        // Sessions that belong to what is being replaced: the active (non-maintenance) blocks' own. A meso-less session, a maintenance
-        // block's, and any already-archived block's are never skipped, deleted or counted.
+        // Sessions that belong to what is being replaced: the active blocks' own, a maintenance block's included (an active maintenance
+        // block is archived below like any other, so its sessions are handled the same way). A meso-less session and any
+        // already-archived block's (maintenance or not) are never skipped, deleted or counted.
         let mine = sessions.filter { s in
             guard !draftIDs.contains(s.persistentModelID), let m = s.meso else { return false }
-            return activeIDs.contains(m.persistentModelID) && !m.isMaintenance
+            return activeIDs.contains(m.persistentModelID)
         }
         let unfinishedBefore = mine.filter { $0.status != .completed && $0.skippedAt == nil && day($0) < startDay }
         let heldBack = unfinishedBefore.filter { !($0.status == .planned && SessionEditSafety.isSafeToModify($0)) }
