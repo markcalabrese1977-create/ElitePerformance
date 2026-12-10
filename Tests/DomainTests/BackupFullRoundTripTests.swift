@@ -1428,6 +1428,32 @@ final class MissingDataSentinelTests: XCTestCase {
     }
 
     @MainActor
+    func test_g_aNewestBackupThatFetchesButCannotBeDecoded_isUnavailable_andTheOlderOneIsNotOffered() async throws {
+        let older = try makeBackup("local", at: tOld)
+        let newest = unreadable("icloud", at: tNew)
+        let garbage = dir.appendingPathComponent("garbage.json")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try Data("{ this is not a backup".utf8).write(to: garbage)
+        sentinel.record(5)
+        let fetch = FakeFetch(copies: dir.appendingPathComponent("copies")); fetch.serve[newest.url.lastPathComponent] = garbage
+        let lost = try BackupTestSupport.makeContainer()
+        let g = gate(Counts2(), backups: { [newest, older] in [newest, older] }, materialize: fetch.materialize, isICloudItem: { _ in false })
+        g.begin(container: lost); settle(g)
+        await g.loadNewestBackup()
+        XCTAssertEqual(g.unavailableBackup?.date, newest.date, "the unavailable state names the newest backup")
+        XCTAssertTrue(g.unavailableBackup?.reason.contains("could not be read") == true, "\(String(describing: g.unavailableBackup))")
+        XCTAssertNil(g.newestBackup, "the older backup is not offered"); XCTAssertNil(g.newestBackupSummary)
+        XCTAssertEqual(fetch.asked, [newest.url])
+        XCTAssertEqual(fetch.leftover, [], "the unreadable copy was removed")
+        g.restoreNewestBackup(); await settleAsync(g)
+        XCTAssertNotNil(g.missingData, "restore does nothing")
+        XCTAssertFalse(g.continueWithEmptyData(typed: "CONTINUE"))
+        // and the way forward is the same two actions
+        await g.useOlderBackup()
+        XCTAssertEqual(g.newestBackup, older)
+    }
+
+    @MainActor
     func test_c_retryAfterAFailure_offersTheNewestBackup() async throws {
         let good = try makeBackup("stash", at: tNew); let older = try makeBackup("local", at: tOld)
         let newest = unreadable("icloud", at: tNew)

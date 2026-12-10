@@ -453,7 +453,7 @@ final class StartupGate: ObservableObject {
     @Published private(set) var missingDataError: String?
     /// What the lookup is doing right now ("Downloading from iCloud…"); nil when idle.
     @Published private(set) var lookupStatus: String?
-    /// The newest backup could not be fetched (iCloud download failed or timed out). The walk STOPS here: an older backup is only
+    /// The newest backup could not be fetched (iCloud download failed or timed out) or could not be read. The walk STOPS here: an older backup is only
     /// looked at when the user chooses "Use an older backup".
     struct UnavailableBackup: Equatable { let date: Date; let reason: String }
     @Published private(set) var unavailableBackup: UnavailableBackup?
@@ -670,9 +670,20 @@ final class StartupGate: ObservableObject {
                 log("⚠️ Missing-data recovery: the newest backup \(f.url.lastPathComponent) could not be fetched (\(error.localizedDescription)); not looking at older ones")
                 return
             }
-            let summary = await Task.detached(priority: .utility) { try? BackupContentSummary.of(file: copy) }.value
+            let read = await Task.detached(priority: .utility) { Result { try BackupContentSummary.of(file: copy) } }.value
             guard id == walkID else { try? FileManager.default.removeItem(at: copy); return }
-            if let summary, summary.completedSessions > 0 {
+            let summary: BackupContentSummary
+            switch read {
+            case .success(let s): summary = s
+            case .failure(let error):
+                // fetched but not a readable backup: like a failed fetch, never a reason to quietly offer an older one
+                try? FileManager.default.removeItem(at: copy)
+                lookupStatus = nil
+                unavailableBackup = UnavailableBackup(date: f.date, reason: "The backup file could not be read (\(error.localizedDescription)). Nothing was changed.")
+                log("⚠️ Missing-data recovery: the newest backup \(f.url.lastPathComponent) was fetched but could not be read (\(error.localizedDescription)); not looking at older ones")
+                return
+            }
+            if summary.completedSessions > 0 {
                 keptCopy = copy
                 newestBackup = f; newestBackupSummary = summary
                 lookupStatus = nil; backupLookupDone = true
