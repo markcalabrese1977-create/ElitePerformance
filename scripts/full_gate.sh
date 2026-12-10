@@ -3,6 +3,26 @@
 # Prints wall time per phase (Debug build, test run, Release build) and the 10 slowest tests from the xcresult.
 #
 # Usage: scripts/full_gate.sh [tag]      Env: GATE_FIXTURE (default: the 2026-10-30 backup in ~/Downloads), OUT_DIR
+# Exit: the test run's exit if nonzero (run_bounded.sh: 1 FAIL, 2 CRASH/HANG/TIMEOUT, 3 build problem), else the Release build's; 5 = another gate holds the lock.
+
+# One gate at a time: a mkdir lock holding the owner's PID. A live holder -> exit 5 before OUT_DIR is touched; a dead holder's lock is taken over.
+LOCK="${TMPDIR:-/tmp}/ep_gate.lock"
+take_lock() { mkdir "$LOCK" 2>/dev/null && echo $$ > "$LOCK/pid"; }
+if ! take_lock; then
+  HOLDER="$(cat "$LOCK/pid" 2>/dev/null)"
+  if [ -n "$HOLDER" ] && kill -0 "$HOLDER" 2>/dev/null; then
+    echo "gate lock $LOCK is held by PID $HOLDER ($(ps -o command= -p "$HOLDER" 2>/dev/null)); exiting"
+    exit 5
+  fi
+  echo "gate lock $LOCK was held by PID ${HOLDER:-unknown}, which is not running; taking it over"
+  rm -rf "$LOCK"
+  take_lock || { echo "could not take gate lock $LOCK; exiting"; exit 5; }
+fi
+release_lock() { [ "$(cat "$LOCK/pid" 2>/dev/null)" = "$$" ] && rm -rf "$LOCK"; }
+trap release_lock EXIT
+trap 'release_lock; exit 130' INT
+trap 'release_lock; exit 143' TERM
+
 cd "$(dirname "$0")/.." || exit 3
 TAG="${1:-full}"
 OUT_DIR="${OUT_DIR:-${TMPDIR:-/tmp}/ep_gate_$TAG}"; mkdir -p "$OUT_DIR"; export OUT_DIR
@@ -50,6 +70,7 @@ for f in "${GATE_MARK_1121:-}" "$HOME/Library/Mobile Documents/com~apple~CloudDo
 done
 [ -n "$M1121" ] && export TEST_RUNNER_EP_MARK_1121="$M1121"
 scripts/run_bounded.sh > "$OUT_DIR/full.out" 2>&1
+TEST_RC=$?
 grep -E "^\[phase\]|^== |^VERDICT" "$OUT_DIR/full.out"
 
 REL_START=$SECONDS
@@ -81,4 +102,6 @@ else
   grep -hE "^Test Case .* (passed|failed) \(" "$OUT_DIR/test.log" 2>/dev/null \
     | sed -E "s/^Test Case '-\[(.*)\]' (passed|failed) \(([0-9.]+) seconds\)\./\3s  \1/" | sort -rn | head -10
 fi
-[ "$RC" = 0 ]
+echo "GATE: tests exit $TEST_RC, release exit $RC"
+[ "$TEST_RC" -ne 0 ] && exit "$TEST_RC"
+exit "$RC"
