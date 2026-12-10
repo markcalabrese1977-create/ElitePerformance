@@ -290,10 +290,11 @@ enum PreparedProgramSeeder {
 
     /// Re-sizes every unedited, unlogged item of `fresh`: a working item by `HistorySeedLoad.nextMesoSeed` (the previous block's peak
     /// x its verdict's share, sized for the item's reps and RIR, so each letter gets the load for its own rep range), a deload item
-    /// by `DeloadRule`. An item with no usable history keeps whatever the seeder's history anchor wrote.
+    /// by `DeloadRule`. An item with no usable history keeps whatever the seeder's history anchor wrote. `savesWhenDone: false` leaves the
+    /// edits pending for a caller that makes one save of its own (activation).
     @discardableResult
     static func sizeOpeningLoads(of fresh: MesoBlock, previous: MesoBlock?, context: ModelContext, now: Date = Date(),
-                                 rule: OpeningLoadRule = .current) -> LoadSummary {
+                                 rule: OpeningLoadRule = .current, savesWhenDone: Bool = true) -> LoadSummary {
         let freshIDs = Set(fresh.sessions.map(\.persistentModelID))
         let history = ((try? context.fetch(FetchDescriptor<Session>())) ?? []).filter { !freshIDs.contains($0.persistentModelID) }
         let custom = (try? context.fetch(FetchDescriptor<CustomExercise>())) ?? []
@@ -382,7 +383,7 @@ enum PreparedProgramSeeder {
             }
         }
         summary.sources = sources
-        try? context.save()
+        if savesWhenDone { try? context.save() }
         return summary
     }
 }

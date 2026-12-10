@@ -58,7 +58,7 @@ enum ScheduledBlockService {
     // MARK: - Activation
 
     struct Activation: Equatable {
-        enum Outcome: Equatable { case none, activated, waiting }
+        enum Outcome: Equatable { case none, activated, waiting, failed }
         let outcome: Outcome
         /// One line for the lifter: what started and what was skipped, or what is holding the start back.
         let notice: String?
@@ -72,12 +72,19 @@ enum ScheduledBlockService {
     /// 2. The planned, unlogged sessions of the block(s) being archived (an active maintenance block included, and only those) dated on or after the start are deleted.
     /// 3. The current block is archived and the draft becomes the active block.
     /// 4. Opening loads are re-sized from the latest data (hand-edited items and anything logged keep their numbers).
-    /// 5. The app's active-start bookkeeping moves to the start day.
+    /// 1-4 are one transaction: one save. If it fails everything is put back and the outcome is `.failed` (the draft stays due, the next
+    /// call retries); with unsaved changes already in the context it refuses the same way, before touching anything.
+    /// 5. Only after the save: the app's active-start bookkeeping moves to the start day, and the notice is written.
     @discardableResult
     static func activateIfDue(context: ModelContext, calendar: Calendar = .current, now: Date = Date()) -> Activation {
         guard let d = draft(in: context) else { return .none }
         let startDay = calendar.startOfDay(for: d.startDate)
         guard startDay <= calendar.startOfDay(for: now) else { return .none }
+
+        // The caller's own unsaved edits are never part of this: a rollback would discard them.
+        guard !context.hasChanges else {
+            return Activation(outcome: .failed, notice: "\(d.name) can't start yet: the app has unsaved changes. Nothing was changed; it will try again.")
+        }
 
         let blocks = (try? context.fetch(FetchDescriptor<MesoBlock>())) ?? []
         let activeBlocks = blocks.filter { $0.status == .active }
@@ -102,29 +109,43 @@ enum ScheduledBlockService {
         }
 
         let toSkip = unfinishedBefore
-        for s in toSkip { s.skippedAt = now }
         let toDelete = mine.filter { $0.status == .planned && !SessionEditSafety.hasLoggedData($0) && day($0) >= startDay }
-        for s in toDelete { context.delete(s) }
-
         let previous = PreviousBlock.resolve(excluding: d, in: context)
+        // What the opening-load sizing will edit, so a failed save can put it back (rollback() does not revert property edits).
+        let loadsBefore = d.sessions.flatMap(\.items).map { ($0, $0.suggestedLoad, $0.plannedLoadsBySet) }
+
+        // Every store change, in memory, then ONE save. Nothing outside the store (bookkeeping, notice) is written before it succeeds.
+        for s in toSkip { s.skippedAt = now }
+        for s in toDelete { context.delete(s) }
         for b in activeBlocks { b.status = .archived }
         d.status = .active
-        try? context.save()
-
         if d.name == PreparedWaveProgram.name {
-            PreparedProgramSeeder.sizeOpeningLoads(of: d, previous: previous, context: context, now: now, rule: activationRule)
+            PreparedProgramSeeder.sizeOpeningLoads(of: d, previous: previous, context: context, now: now, rule: activationRule, savesWhenDone: false)
         } else {
-            ProgramGenerator.anchorLoadsForNewMeso(mesoBlock: d, context: context)
+            ProgramGenerator.anchorLoadsForNewMeso(mesoBlock: d, context: context, savesWhenDone: false)
         }
+        do {
+            try saveContext(context)
+        } catch {
+            for s in toSkip { s.skippedAt = nil }
+            for b in activeBlocks { b.status = .active }
+            d.status = .draft
+            for (item, load, plan) in loadsBefore { item.suggestedLoad = load; item.plannedLoadsBySet = plan }
+            context.rollback()
+            return Activation(outcome: .failed, notice: "\(d.name) couldn't start because your data couldn't be saved. Nothing was changed; it will try again.")
+        }
+
         MesoLifecycle.confirmStartNewMeso(on: startDay)
         AppStateBridge.setActiveMesoStartDate(startDay, in: context)
-        try? context.save()
 
         var line = "\(d.name) started."
         if !toSkip.isEmpty { line += " \(toSkip.count) unfinished session\(toSkip.count == 1 ? "" : "s") from your last block \(toSkip.count == 1 ? "was" : "were") skipped." }
         UserDefaults.standard.set(line, forKey: noticeKey)
         return Activation(outcome: .activated, notice: line)
     }
+
+    /// The one save activation makes (a seam: tests make it throw). Everything activation changes in the store lands in it.
+    nonisolated(unsafe) static var saveContext: (ModelContext) throws -> Void = { try $0.save() }
 
     /// The opening-load rule the activation re-size uses. The seeding preview always uses the current rule. Not final: it is compared
     /// with the lifter's first weeks before it is settled.

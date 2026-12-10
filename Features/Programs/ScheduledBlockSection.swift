@@ -46,7 +46,7 @@ struct ScheduledBlockSection: View {
         }
         .onAppear {
             let r = ScheduledBlockService.activateIfDue(context: context)
-            if r.outcome == .waiting { waiting = r.notice } else { waiting = nil; if r.outcome == .activated { notice = r.notice } }
+            if r.outcome == .waiting || r.outcome == .failed { waiting = r.notice } else { waiting = nil; if r.outcome == .activated { notice = r.notice } }
         }
     }
 }

@@ -5178,7 +5178,7 @@ final class PreparedWaveProgramTests: XCTestCase {
 
         // A hand edit on the draft wins at activation.
         let edited = try XCTUnwrap(draft.sessions.sorted { $0.date < $1.date }.first?.items.sorted { $0.order < $1.order }.first)
-        edited.suggestedLoad = 123; edited.plannedLoadsBySet = [123, 123, 123, 123]; edited.planEdited = true
+        edited.suggestedLoad = 123; edited.plannedLoadsBySet = [123, 123, 123, 123]; edited.planEdited = true; try ctx.save()
         let pastPlanned = blockA.sessions.filter { $0.date < start2 && $0.status == .planned }
         let laterPlanned = Set(blockA.sessions.filter { cal.startOfDay(for: $0.date) >= start2 }.compactMap(\.id))
         XCTAssertFalse(pastPlanned.isEmpty); XCTAssertFalse(laterPlanned.isEmpty)
@@ -5206,7 +5206,7 @@ final class PreparedWaveProgramTests: XCTestCase {
         try PreparedProgramSeeder.schedule(startDate: start2, deloadFirst: false, context: ctx)
         let blockA = try XCTUnwrap(try ctx.fetch(FetchDescriptor<MesoBlock>()).first { $0.status == .active })
         let busy = try XCTUnwrap(blockA.sessions.filter { $0.date < start2 }.sorted { $0.date < $1.date }.last)
-        busy.status = .inProgress
+        busy.status = .inProgress; try ctx.save()     // activation refuses to start over unsaved changes
         let before = try ctx.fetch(FetchDescriptor<Session>()).map { fingerprint($0) + "|\($0.skippedAt != nil)" }.sorted()
         let r = ScheduledBlockService.activateIfDue(context: ctx, now: cal.date(byAdding: .hour, value: 8, to: start2)!)
         XCTAssertEqual(r.outcome, .waiting)
@@ -5345,6 +5345,75 @@ final class PreparedWaveProgramTests: XCTestCase {
         XCTAssertTrue([doneEarly, doneLate].allSatisfy { !$0.isDeleted && $0.modelContext != nil && $0.meso?.persistentModelID == w.maint.persistentModelID })
         XCTAssertEqual(w.maint.sessions.filter { $0.status == .planned && cal.startOfDay(for: $0.date) >= w.start2 }.count, 0, "while its planned ones from the start day are gone")
         XCTAssertEqual(bystanders.map { fingerprint($0) + "|\($0.skippedAt != nil)" }, bystanderState, "archived blocks (maintenance or not) and block-less sessions are untouched")
+        ScheduledBlockService.dismissNotice()
+    }
+
+    // MARK: A failed save does not report success
+
+    private struct SaveFailure: Error {}
+    private static let activationDefaultsKeys = ["meso.activeStartDateEpoch", "meso.scheduledStartDateEpoch", "meso.promptSnoozeEpoch", ScheduledBlockService.noticeKey]
+    private func activationDefaults() -> [String] { Self.activationDefaultsKeys.map { "\($0)=\(String(describing: UserDefaults.standard.object(forKey: $0)))" } }
+    private func storeState(_ ctx: ModelContext) throws -> [String] {
+        var out = try ctx.fetch(FetchDescriptor<Session>()).map { fingerprint($0) + "|skipped=\($0.skippedAt?.timeIntervalSince1970 ?? -1)|block=\($0.meso?.name ?? "-")" }
+        out += try ctx.fetch(FetchDescriptor<MesoBlock>()).map { "block \($0.name) \($0.status.rawValue) maint=\($0.isMaintenance)" }
+        out.append("appstart=\(String(describing: try ctx.fetch(FetchDescriptor<AppState>()).first?.activeMesoStartDate))")
+        return out.sorted()
+    }
+
+    func test_activation_withAFailingSave_changesNothing_reportsFailed_andTheNextCallActivates() throws {
+        let ctx = try makeContext(); let cal = Calendar.current
+        let w = try maintenanceWorld(ctx)                       // skips, deletes, archives, and sizes loads: every kind of change
+        let probe = try XCTUnwrap(w.draft.sessions.sorted { $0.date < $1.date }.first?.items.sorted { $0.order < $1.order }
+            .first { !$0.planEdited && !ExerciseCatalog.isBodyweight(exerciseId: $0.exerciseId, customExercises: []) })
+        // History for the probe's lift, so activation's sizing has something to size from (and overwrites the probe's number).
+        let hist = SessionItem(order: 1, exerciseId: probe.exerciseId, targetReps: 8, targetSets: 3, targetRIR: 2, suggestedLoad: 100)
+        hist.actualReps = [8, 8, 8]; hist.actualLoads = [100, 100, 100]; hist.actualRIRs = [2, 2, 2]
+        let done = Session(date: cal.date(byAdding: .day, value: -20, to: Date())!, status: .completed, readinessStars: 0, weekIndex: 1, dayLabel: "Hist", items: [hist])
+        ctx.insert(done)
+        probe.suggestedLoad = 987; probe.plannedLoadsBySet = [987, 987, 987, 987]; try ctx.save()
+        ScheduledBlockService.dismissNotice()
+        let storeBefore = try storeState(ctx), defaultsBefore = activationDefaults()
+        let draftLoadsBefore = w.draft.sessions.flatMap { $0.items.map { "\($0.suggestedLoad)|\($0.plannedLoadsBySet)" } }
+        defer { ScheduledBlockService.saveContext = { try $0.save() } }
+
+        ScheduledBlockService.saveContext = { _ in throw SaveFailure() }
+        let r = ScheduledBlockService.activateIfDue(context: ctx, now: w.at)
+        XCTAssertEqual(r.outcome, .failed)
+        XCTAssertTrue(r.notice?.contains("Nothing was changed") == true, r.notice ?? "nil")
+        XCTAssertEqual(try storeState(ctx), storeBefore, "no session, skip flag, block status or AppState changed")
+        XCTAssertEqual(activationDefaults(), defaultsBefore, "no UserDefaults bookkeeping and no notice was written")
+        XCTAssertNil(ScheduledBlockService.pendingNotice)
+        XCTAssertEqual(w.draft.sessions.flatMap { $0.items.map { "\($0.suggestedLoad)|\($0.plannedLoadsBySet)" } }, draftLoadsBefore, "opening loads are back as they were")
+        XCTAssertEqual(probe.suggestedLoad, 987)
+        XCTAssertFalse(ctx.hasChanges, "the context was rolled back")
+        XCTAssertEqual(ScheduledBlockService.draft(in: ctx)?.persistentModelID, w.draft.persistentModelID, "the draft stays due")
+        XCTAssertTrue(try ctx.fetch(FetchDescriptor<Session>()).allSatisfy { !$0.isDeleted })
+
+        ScheduledBlockService.saveContext = { try $0.save() }
+        let ok = ScheduledBlockService.activateIfDue(context: ctx, now: w.at)
+        XCTAssertEqual(ok.outcome, .activated, "the next call retries and activates normally")
+        XCTAssertEqual(w.draft.status, .active); XCTAssertEqual(w.maint.status, .archived)
+        XCTAssertNotEqual(probe.suggestedLoad, 987, "the opening loads were sized")
+        XCTAssertEqual(try ctx.fetch(FetchDescriptor<AppState>()).first?.activeMesoStartDate, w.start2)
+        XCTAssertEqual(ScheduledBlockService.pendingNotice, ok.notice)
+        ScheduledBlockService.dismissNotice()
+    }
+
+    func test_activation_refusesToStartWithUnsavedChangesInTheContext_andStartsOnceTheyAreSaved() throws {
+        let ctx = try makeContext()
+        let w = try maintenanceWorld(ctx)
+        ScheduledBlockService.dismissNotice()
+        w.maint.notes = "an unsaved edit"
+        XCTAssertTrue(ctx.hasChanges)
+        let storeBefore = try storeState(ctx), defaultsBefore = activationDefaults()
+        let r = ScheduledBlockService.activateIfDue(context: ctx, now: w.at)
+        XCTAssertEqual(r.outcome, .failed)
+        XCTAssertEqual(try storeState(ctx), storeBefore)
+        XCTAssertEqual(activationDefaults(), defaultsBefore)
+        XCTAssertEqual(w.maint.notes, "an unsaved edit", "the caller's pending change was not rolled back")
+        XCTAssertEqual(w.draft.status, .draft)
+        try ctx.save()
+        XCTAssertEqual(ScheduledBlockService.activateIfDue(context: ctx, now: w.at).outcome, .activated)
         ScheduledBlockService.dismissNotice()
     }
 

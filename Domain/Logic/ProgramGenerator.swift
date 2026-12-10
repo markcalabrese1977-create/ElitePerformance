@@ -22,7 +22,7 @@ enum ProgramGenerator {
     ///
     /// Mirrors MaintenanceProgramSeeder.anchorLoadsFromFullHistory's
     /// direct-history approach, used by the sibling Path-B seeding flow.
-    static func anchorLoadsForNewMeso(mesoBlock: MesoBlock, context: ModelContext) {
+    static func anchorLoadsForNewMeso(mesoBlock: MesoBlock, context: ModelContext, savesWhenDone: Bool = true) {
         let profileDescriptor = FetchDescriptor<UserProfile>()
         let profile = try? context.fetch(profileDescriptor).first
         let unit = profile?.loadUnit ?? .lb
@@ -97,6 +97,6 @@ enum ProgramGenerator {
             }
         }
 
-        try? context.save()
+        if savesWhenDone { try? context.save() }
     }
 }
