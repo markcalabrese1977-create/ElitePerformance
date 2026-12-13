@@ -1009,6 +1009,86 @@ final class AutoBackupTests: XCTestCase {
         XCTAssertTrue(AutoBackupEngine.list(in: dir).contains { $0.date == t(-600) }, "the larger history survives")
     }
 
+    // MARK: guard backups (beforeMesoSeed) are protected for 14 days, the newest 10
+
+    /// A SeedBackupGuard backup, then a later backup the same day: the plain rules keep one backup a day, so the guard backup
+    /// used to be rotated away by the very next one.
+    @MainActor
+    func test_guardBackup_survivesALaterSessionCompletedBackupTheSameDay() async throws {
+        let (c, _) = try populated()
+        let status = freshStatus()
+        let firstResult = try await service(status, now: t(0)).backUpBeforeMesoSeed(container: c).get()
+        let first = try XCTUnwrap(firstResult)
+        let later = t(0).addingTimeInterval(60)
+        service(status, now: later).sessionCompleted(container: c)
+        let deadline = Date().addingTimeInterval(10)
+        while status.lastSuccess != later && Date() < deadline { try await Task.sleep(nanoseconds: 50_000_000) }
+        XCTAssertEqual(status.lastSuccess, later, "the second backup finished (recorded after its prune)")
+        let names = AutoBackupEngine.list(in: dir).map { $0.url.lastPathComponent }
+        XCTAssertEqual(names.count, 2, "both remain: \(names)")
+        XCTAssertTrue(names.contains(first.url.lastPathComponent), "the guard backup is still there")
+    }
+
+    /// 14 days is the limit: a guard backup older than that is pruned by the normal rules.
+    @MainActor
+    func test_guardBackup_olderThan14Days_isPrunedByTheNormalRules() async throws {
+        let (old, status, names) = try await guardBackup(daysOld: 21)
+        XCTAssertFalse(names.contains(old.url.lastPathComponent), "a 21-day-old guard backup is no longer protected")
+        XCTAssertFalse(status.guardBackups.contains(old.url.lastPathComponent), "and it is dropped from the record")
+    }
+
+    /// The other side of the limit (so the test above is not vacuous): at 11 days it is still protected.
+    @MainActor
+    func test_guardBackup_11DaysOld_isStillProtected() async throws {
+        let (young, status, names) = try await guardBackup(daysOld: 11)
+        XCTAssertTrue(names.contains(young.url.lastPathComponent), "an 11-day-old guard backup survives the rotation")
+        XCTAssertTrue(status.guardBackups.contains(young.url.lastPathComponent))
+    }
+
+    /// A guard backup `daysOld` days before a manual backup, with a placeholder backup on every day in between, so the plain
+    /// rules would prune it (it is the newest of no day, week or month: the ages used, 11 and 21 days from t(0), fall mid-week and mid-month, since the
+    /// default Gregorian calendar starts weeks on Sunday). Returns it, the status and the names left on disk.
+    @MainActor
+    private func guardBackup(daysOld: Int) async throws -> (AutoBackupFile, AutoBackupStatusStore, [String]) {
+        let (c, _) = try populated()
+        let status = freshStatus()
+        let placed = try await service(status, now: t(-Double(daysOld))).backUpBeforeMesoSeed(container: c).get()
+        let file = try XCTUnwrap(placed)
+        for d in (1 - daysOld)...(-1) { try Data("{}".utf8).write(to: dir.appendingPathComponent(AutoBackupEngine.fileName(for: t(Double(d))))) }
+        _ = try await service(status, now: t(0)).backUpNow(container: c).get()
+        return (file, status, AutoBackupEngine.list(in: dir).map { $0.url.lastPathComponent })
+    }
+
+    /// Twelve guard backups inside 14 days: only the newest 10 are protected and recorded.
+    @MainActor
+    func test_twelveGuardBackups_protectTheNewest10_andTheRecordHoldsTen() async throws {
+        let (c, _) = try populated()
+        let status = freshStatus()
+        var files: [AutoBackupFile] = []
+        for k in 0..<12 {      // a minute apart on one day: the plain rules would keep only the last
+            let placed = try await service(status, now: t(0).addingTimeInterval(Double(k) * 60)).backUpBeforeMesoSeed(container: c).get()
+            files.append(try XCTUnwrap(placed))
+        }
+        let newest10 = files.suffix(10).reversed().map { $0.url.lastPathComponent }
+        XCTAssertEqual(status.guardBackups, newest10, "the record holds exactly the newest 10, newest first")
+        let names = Set(AutoBackupEngine.list(in: dir).map { $0.url.lastPathComponent })
+        XCTAssertEqual(names, Set(newest10), "the 10 are on disk; the 2 oldest were pruned by the normal rules")
+    }
+
+    /// A recorded name whose file is gone is dropped at the next backup.
+    @MainActor
+    func test_aRecordedGuardBackup_whoseFileIsGone_isDroppedFromTheRecord() async throws {
+        let (c, _) = try populated()
+        let status = freshStatus()
+        let realResult = try await service(status, now: t(0)).backUpBeforeMesoSeed(container: c).get()
+        let real = try XCTUnwrap(realResult)
+        try FileManager.default.removeItem(at: real.url)
+        let ghost = AutoBackupEngine.fileName(for: t(0).addingTimeInterval(-3600))     // recorded, never on disk
+        status.guardBackups = [real.url.lastPathComponent, ghost]
+        _ = try await service(status, now: t(0).addingTimeInterval(60)).backUpNow(container: c).get()
+        XCTAssertEqual(status.guardBackups, [], "neither name has a file any more")
+    }
+
     // MARK: no iCloud
 
     @MainActor

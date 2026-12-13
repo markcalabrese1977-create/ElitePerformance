@@ -92,6 +92,29 @@ enum AutoBackupEngine {
 
     static func fileName(for date: Date) -> String { prefix + stamp.string(from: date) + ".json" }
 
+    /// How long, and how many, guard backups (reason `beforeMesoSeed`, taken by SeedBackupGuard before a new block is seeded) are
+    /// protected from pruning. 14 days covers a full rotation of the program plus a week, so the data from before a seed is
+    /// still there when its result has been lived with; 10 bounds the storage a burst of seeds can pin.
+    static let guardBackupProtectionDays = 14
+    static let guardBackupProtectionCount = 10
+
+    /// The time in a backup's file name, nil when the name is not one of ours.
+    static func date(fromFileName name: String) -> Date? {
+        guard name.hasPrefix(prefix), name.hasSuffix(".json") else { return nil }
+        return stamp.date(from: String(name.dropFirst(prefix.count).dropLast(5)))
+    }
+
+    /// The recorded guard backups still worth protecting at `now`, newest first: under 14 days old by the time in the file name,
+    /// the newest 10, and whose file still exists. Anything else is dropped from the record.
+    static func retainedGuardBackups(_ recorded: [String], now: Date, fileExists: (String) -> Bool) -> [String] {
+        let limit = TimeInterval(guardBackupProtectionDays) * 86_400
+        let dated = Set(recorded).compactMap { name -> (String, Date)? in
+            guard let d = date(fromFileName: name), now.timeIntervalSince(d) < limit, fileExists(name) else { return nil }
+            return (name, d)
+        }
+        return dated.sorted { $0.1 > $1.1 }.prefix(guardBackupProtectionCount).map(\.0)
+    }
+
     /// Newest first. Only files this service wrote (by name) are listed, and so ever pruned.
     static func list(in directory: URL) -> [AutoBackupFile] {
         let urls = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
@@ -246,6 +269,11 @@ struct AutoBackupStatusStore {
     var lastBuildChangeBackup: String? {
         get { defaults.string(forKey: "autoBackup.lastBuildChangeBackup") }
         nonmutating set { defaults.set(newValue, forKey: "autoBackup.lastBuildChangeBackup") }
+    }
+    /// File names of the backups SeedBackupGuard took (reason `beforeMesoSeed`), newest first; pruning keeps the recent ones.
+    var guardBackups: [String] {
+        get { defaults.stringArray(forKey: "autoBackup.guardBackups") ?? [] }
+        nonmutating set { defaults.set(newValue, forKey: "autoBackup.guardBackups") }
     }
     var bannerDismissedDay: String? {
         get { defaults.string(forKey: "autoBackup.bannerDismissedDay") }
@@ -473,19 +501,29 @@ final class AutoBackupService: ObservableObject {
         let stamp = now()
         let protectedName = status.lastBuildChangeBackup
         let isBuildChange = reason == .buildChanged
-        let outcome = await Task.detached(priority: .utility) { () -> (AutoBackupDestination, Result<AutoBackupFile, Error>, AutoBackupDestination.ICloudAvailability?) in
+        let recordedGuards = status.guardBackups
+        let isGuard = reason == .beforeMesoSeed
+        let localDirectory = localBackupsDirectory
+        let outcome = await Task.detached(priority: .utility) { () -> (AutoBackupDestination, Result<AutoBackupFile, Error>, AutoBackupDestination.ICloudAvailability?, [String]) in
             let destination = resolver()
             let availability: AutoBackupDestination.ICloudAvailability? = destination.isOffDevice ? .available : availabilityCheck()
             do {
                 let file = try AutoBackupEngine.place(temp: pending.temp, live: pending.live, into: destination.directory, now: stamp,
                                                       coordinated: destination.isOffDevice)
-                var keep = Set([protectedName].compactMap { $0 })
+                // Guard backups: this one (when it is one) plus the recorded ones that are still recent, at most 10, and still on
+                // disk (in this destination or the local folder, so a switch between iCloud and local does not forget them).
+                let fm = FileManager.default
+                let retained = AutoBackupEngine.retainedGuardBackups(recordedGuards + (isGuard ? [file.url.lastPathComponent] : []), now: stamp) { name in
+                    fm.fileExists(atPath: destination.directory.appendingPathComponent(name).path)
+                        || fm.fileExists(atPath: localDirectory.appendingPathComponent(name).path)
+                }
+                var keep = Set([protectedName].compactMap { $0 }).union(retained)
                 if isBuildChange { keep.insert(file.url.lastPathComponent) }
                 AutoBackupEngine.prune(in: destination.directory, protecting: keep)
-                return (destination, .success(file), availability)
-            } catch { return (destination, .failure(error), availability) }
+                return (destination, .success(file), availability, retained)
+            } catch { return (destination, .failure(error), availability, recordedGuards) }
         }.value
-        let (destination, result, availability) = outcome
+        let (destination, result, availability, retainedGuards) = outcome
         if let availability { iCloudAvailability = availability }
         let c = pending.live.verifiedCounts
         let counts = "sessions=\(c[0]) history=\(c[1]) custom=\(c[2]) blocks=\(c[3])"
@@ -495,6 +533,7 @@ final class AutoBackupService: ObservableObject {
             log("ℹ️ AutoBackup [\(reason.rawValue)] \(where_) verified · \(counts) · \(file.url.lastPathComponent)")
             status.recordSuccess(at: stamp, offDevice: destination.isOffDevice)
             if isBuildChange { status.lastBuildChangeBackup = file.url.lastPathComponent }
+            status.guardBackups = retainedGuards
             if let launchCommit { status.lastLaunchCommit = launchCommit }
             lastError = nil
             statusRevision += 1
