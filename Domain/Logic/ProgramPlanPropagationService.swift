@@ -53,9 +53,9 @@ struct ProgramPlanPropagationService {
     /// (`DaySlot`: dayLabel plus its place among that week's sessions of the label, by programIndex), SAME wave letter(s). Never the
     /// source itself. The weekday is not part of it, so a session slid to another day still receives the edit; a later week with
     /// no session at that place is skipped (no fallback to another occurrence).
-    static func targets(from source: Session, in context: ModelContext) -> [Session] {
+    static func targets(from source: Session, in context: ModelContext, now: Date = Date()) -> [Session] {
         guard !WavePrescriptionGuard.isWaveBasedBlock(source), let slot = source.daySlot else { return [] }
-        let today = Calendar.current.startOfDay(for: Date())
+        let today = Calendar.current.startOfDay(for: now)
         let pool: [Session]
         if let meso = source.meso { pool = meso.sessions } else { return [] }
         let waves = waveLetters(source)

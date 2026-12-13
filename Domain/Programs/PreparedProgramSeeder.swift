@@ -113,7 +113,7 @@ enum PreparedProgramSeeder {
             Row(day: PreparedWaveProgram.days[entry.day].title, slot: entry.slot + 1,
                 resolution: PreparedWaveProgram.resolve(entry.lift, in: catalog))
         }
-        let replace = DUPProgramReplaceService.plan(startDate: startDay, context: context, calendar: calendar)
+        let replace = DUPProgramReplaceService.plan(startDate: startDay, context: context, calendar: calendar, now: now)
         return Plan(startDay: startDay, deloadFirst: deloadFirst, rows: rows, replace: replace, hardIssues: hard, toSkip: skippable)
     }
 
@@ -163,7 +163,7 @@ enum PreparedProgramSeeder {
         let template = PreparedWaveProgram.template(exerciseIds: ids, deloadFirst: deloadFirst)
         try DUPProgramReplaceService.replacePlannedProgram(
             startDate: plan.startDay, trainingWeekdays: PreparedWaveProgram.trainingWeekdays,
-            context: context, template: template, calendar: calendar)
+            context: context, template: template, calendar: calendar, now: now)
 
         // A replaced block left with no session at all is not kept as an empty archived copy.
         for b in ((try? context.fetch(FetchDescriptor<MesoBlock>())) ?? []) where replacedIDs.contains(b.persistentModelID) && b.status == .archived && !b.isMaintenance && b.sessions.isEmpty {

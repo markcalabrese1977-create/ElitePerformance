@@ -37,8 +37,8 @@ enum DUPProgramReplaceService {
     }
 
     /// The sessions a replacement from `startDate` deletes, and any that forbid it. Same selection the replacement uses.
-    static func plan(startDate: Date, context: ModelContext, calendar: Calendar = .current) -> Plan {
-        let startDay = effectiveStartDay(for: startDate, calendar: calendar)
+    static func plan(startDate: Date, context: ModelContext, calendar: Calendar = .current, now: Date = Date()) -> Plan {
+        let startDay = effectiveStartDay(for: startDate, calendar: calendar, now: now)
         let all = (try? context.fetch(FetchDescriptor<Session>(sortBy: [SortDescriptor(\.date, order: .forward)]))) ?? []
         // Guard 2: never hard-delete maintenance sessions: they ride their archived maintenance block.
         let affected = all.filter {
@@ -55,8 +55,8 @@ enum DUPProgramReplaceService {
     /// Exposed so callers can ask what the seeder will do without re-deriving it.
     /// The meso labeling anchor in particular must land on exactly this day, or
     /// W/D labels count from a different date than the block actually starts.
-    static func effectiveStartDay(for startDate: Date, calendar: Calendar = .current) -> Date {
-        max(calendar.startOfDay(for: startDate), calendar.startOfDay(for: Date()))
+    static func effectiveStartDay(for startDate: Date, calendar: Calendar = .current, now: Date = Date()) -> Date {
+        max(calendar.startOfDay(for: startDate), calendar.startOfDay(for: now))
     }
 
     /// Replaces all non-completed sessions on or after the chosen start date
@@ -70,7 +70,8 @@ enum DUPProgramReplaceService {
         context: ModelContext,
         template: ProgramTemplate = DUP10WeekTemplate.template,
         calendar: Calendar = .current,
-        overrides: PreviewOverrides? = nil
+        overrides: PreviewOverrides? = nil,
+        now: Date = Date()
     ) throws {
         // Guard 0: the seeder refuses a weekday count the template does not train. Check before anything is archived or
         // deleted, so a refusal leaves the store untouched.
@@ -83,13 +84,13 @@ enum DUPProgramReplaceService {
         if let waiting = ScheduledBlockService.refusalMessage(in: context) { throw ReplaceError.refused(waiting) }
 
         // Guard 1: clamp a past startDate to today to prevent over-deletion.
-        let startDay = effectiveStartDay(for: startDate, calendar: calendar)
+        let startDay = effectiveStartDay(for: startDate, calendar: calendar, now: now)
         if startDay != calendar.startOfDay(for: startDate) {
             print("⚠️ replacePlannedProgram: startDate \(calendar.startOfDay(for: startDate)) is in the past — clamping to today.")
         }
 
         // Guard 3: logged work is never deleted. An in-progress session, or a planned one with logged sets, stops the replacement.
-        let plan = plan(startDate: startDate, context: context, calendar: calendar)
+        let plan = plan(startDate: startDate, context: context, calendar: calendar, now: now)
         guard plan.isAllowed else { throw ReplaceError.refused(plan.message) }
 
         // 1) Archive any currently active meso blocks
