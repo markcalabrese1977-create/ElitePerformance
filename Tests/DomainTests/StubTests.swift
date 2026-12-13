@@ -4408,7 +4408,9 @@ final class WaveGuardConvertedBlockTests: XCTestCase {
         XCTAssertTrue(ProgramPlanPropagationService.isDeloadSession(try XCTUnwrap(lowerC.last)))
         // the Program tab apply, from the last trained Lower C (Dec 3): Dec 10 through the Jan 28 deload
         let dec3 = try XCTUnwrap(all.last { $0.dayLabel == "Lower C" && $0.status == .completed })
-        let targets = ProgramPlanPropagationService.targets(from: dec3, in: ctx)
+        // today = the fixture's export time (Angela's 2026-12-03 18:30:54 backup), not the real clock
+        let exported = Calendar.current.date(from: DateComponents(year: 2026, month: 12, day: 3, hour: 18, minute: 30, second: 54))!
+        let targets = ProgramPlanPropagationService.targets(from: dec3, in: ctx, now: exported)
         XCTAssertEqual(targets.map(\.date), lowerC.map(\.date))
         // the in-session add dialog on Dec 10
         XCTAssertTrue(SessionScreenViewModel(session: try XCTUnwrap(lowerC.first)).addedExerciseCanPropagate)
@@ -4878,7 +4880,9 @@ final class PreparedWaveProgramTests: XCTestCase {
         EffortTracking.mode = .detailed
         let cal = Calendar.current
         let start = cal.date(from: DateComponents(year: 2026, month: 12, day: 18))!
-        try XCTSkipIf(Date() > start, "the Dec 18 start is in the past")
+        // today = the fixture's export time (Mark's 2026-12-02 19:01:47 backup), not the real clock
+        let exported = cal.date(from: DateComponents(year: 2026, month: 12, day: 2, hour: 19, minute: 1, second: 47))!
+        try XCTSkipIf(exported > start, "the Dec 18 start is in the past")
         let ctx = try makeContext()
         _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: ctx.container)
         func P(_ s: String) { print("PREP18|\(s)") }
