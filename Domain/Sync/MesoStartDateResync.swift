@@ -20,7 +20,7 @@ enum MesoStartDateResync {
             return
         }
         let current: Date? = cal.startOfDay(for: stored)
-        AppStateBridge.setActiveMesoStartDate(wanted, in: context)
+        AppStateBridge.setActiveMesoStartDate(wanted, clearingSchedule: false, in: context)
         let f = Date.FormatStyle(date: .abbreviated, time: .omitted)
         BackfillLog.note("✅ meso start date re-synced: \(current.map { $0.formatted(f) } ?? "unset") -> \(wanted.formatted(f)).")
     }

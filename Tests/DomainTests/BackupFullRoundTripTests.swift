@@ -7252,3 +7252,81 @@ final class SameEveryWeekAngelaTests: XCTestCase {
         XCTAssertEqual(lowered, [], "no conversion lowers a planned load")
     }
 }
+
+// MARK: - The rollover sheet's writes survive a relaunch
+
+/// The sheet writes through AppStateBridge, so AppState stays the single authority: a relaunch's
+/// `restoreUserDefaultsFromAppStateIfAvailable` must leave what the lifter chose as it was.
+final class MesoRolloverPersistenceTests: XCTestCase {
+    private var sandbox: DefaultsSandbox!
+    private var ctx: ModelContext!
+    private let cal = Calendar.current
+    private let scheduledKey = "meso.scheduledStartDateEpoch"
+    private let snoozeKey = "meso.promptSnoozeEpoch"
+    private func day(_ n: Int) -> Date { cal.date(byAdding: .day, value: n, to: cal.startOfDay(for: Date()))! }
+    private func udDate(_ key: String) -> Date? {
+        let t = UserDefaults.standard.double(forKey: key); return t > 0 ? Date(timeIntervalSince1970: t) : nil
+    }
+    private var state: AppState { AppStateBridge.shared(in: ctx) }
+
+    override func setUpWithError() throws {
+        sandbox = DefaultsSandbox()
+        ctx = ModelContext(try BackupTestSupport.makeContainer())
+        // A block that is due today, with a snooze already set.
+        AppStateBridge.setScheduledNextMesoStartDate(day(0), in: ctx)
+        AppStateBridge.setMesoPromptSnoozeUntil(day(1), in: ctx)
+    }
+    override func tearDown() { sandbox.restore(); super.tearDown() }
+
+    /// Runs the relaunch restore and returns the three dates it leaves in the defaults and in AppState.
+    private func afterRelaunch() -> (ud: [Date?], app: [Date?]) {
+        AppStateBridge.restoreUserDefaultsFromAppStateIfAvailable(in: ctx)
+        return ([udDate(scheduledKey), udDate(snoozeKey)], [state.scheduledNextMesoStartDate, state.mesoPromptSnoozeUntil])
+    }
+
+    func test_delayOneDay_survivesRelaunch() {
+        MesoRolloverActions.delay(byDays: 1, in: ctx)
+        let r = afterRelaunch()
+        XCTAssertEqual(r.ud[0], day(1)); XCTAssertEqual(r.app[0], day(1))
+        XCTAssertNil(r.ud[1], "a delay clears the snooze"); XCTAssertNil(r.app[1])
+    }
+
+    func test_delayOneWeek_survivesRelaunch() {
+        MesoRolloverActions.delay(byDays: 7, in: ctx)
+        let r = afterRelaunch()
+        XCTAssertEqual(r.ud[0], day(7)); XCTAssertEqual(r.app[0], day(7))
+        XCTAssertNil(r.ud[1]); XCTAssertNil(r.app[1])
+    }
+
+    func test_reschedule_survivesRelaunch() {
+        MesoRolloverActions.reschedule(to: day(12), in: ctx)
+        let r = afterRelaunch()
+        XCTAssertEqual(r.ud[0], day(12)); XCTAssertEqual(r.app[0], day(12))
+        XCTAssertNil(r.ud[1]); XCTAssertNil(r.app[1])
+    }
+
+    func test_notNow_survivesRelaunch() {
+        AppStateBridge.setMesoPromptSnoozeUntil(nil, in: ctx)
+        MesoRolloverActions.snoozeUntilTomorrow(in: ctx)
+        let r = afterRelaunch()
+        XCTAssertEqual(r.ud[1], day(1)); XCTAssertEqual(r.app[1], day(1))
+        XCTAssertEqual(r.ud[0], day(0), "the scheduled start is untouched"); XCTAssertEqual(r.app[0], day(0))
+    }
+
+    func test_startToday_clearsBothDatesInAppStateAndDefaults_andSurvivesRelaunch() {
+        MesoRolloverActions.startToday(in: ctx)
+        XCTAssertNil(state.scheduledNextMesoStartDate); XCTAssertNil(state.mesoPromptSnoozeUntil)
+        XCTAssertNil(udDate(scheduledKey)); XCTAssertNil(udDate(snoozeKey))
+        let r = afterRelaunch()
+        XCTAssertNil(r.ud[0]); XCTAssertNil(r.ud[1]); XCTAssertNil(r.app[0]); XCTAssertNil(r.app[1])
+        XCTAssertEqual(state.activeMesoStartDate, day(0))
+        XCTAssertFalse(MesoLifecycle.isRolloverDue(), "no prompt comes back after a relaunch")
+    }
+
+    func test_anyBlockStart_clearsTheScheduledStartAndSnooze_butTheSilentResyncDoesNot() {
+        AppStateBridge.setActiveMesoStartDate(day(-2), clearingSchedule: false, in: ctx)
+        XCTAssertEqual(state.scheduledNextMesoStartDate, day(0)); XCTAssertEqual(state.mesoPromptSnoozeUntil, day(1))
+        AppStateBridge.setActiveMesoStartDate(day(0), in: ctx)
+        XCTAssertNil(state.scheduledNextMesoStartDate); XCTAssertNil(state.mesoPromptSnoozeUntil)
+    }
+}

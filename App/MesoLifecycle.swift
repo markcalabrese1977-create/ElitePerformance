@@ -98,6 +98,35 @@ enum MesoLifecycle {
 }
 
 
+/// The rollover sheet's four actions. Each writes through `AppStateBridge` (AppState is the authority; the bridge mirrors to
+/// UserDefaults), so what the lifter chose survives a relaunch's `restoreUserDefaultsFromAppStateIfAvailable`.
+enum MesoRolloverActions {
+    /// Moves the scheduled start `days` later (as `MesoLifecycle.delayScheduledStart`), clearing the snooze.
+    static func delay(byDays days: Int, in context: ModelContext) {
+        guard let scheduled = MesoLifecycle.scheduledStartDate else { return }
+        let cal = Calendar.current
+        let start = cal.startOfDay(for: scheduled)
+        reschedule(to: cal.date(byAdding: .day, value: max(1, days), to: start) ?? start, in: context)
+    }
+
+    static func reschedule(to date: Date, in context: ModelContext) {
+        AppStateBridge.setScheduledNextMesoStartDate(date, in: context)
+        AppStateBridge.setMesoPromptSnoozeUntil(nil, in: context)
+    }
+
+    /// "Not now": the prompt is held until tomorrow.
+    static func snoozeUntilTomorrow(in context: ModelContext) {
+        let cal = Calendar.current
+        let tomorrow = cal.date(byAdding: .day, value: 1, to: cal.startOfDay(for: Date())) ?? Date()
+        AppStateBridge.setMesoPromptSnoozeUntil(tomorrow, in: context)
+    }
+
+    static func startToday(_ date: Date = Date(), in context: ModelContext) {
+        MesoLifecycle.confirmStartNewMeso(on: date)
+        AppStateBridge.setActiveMesoStartDate(date, in: context)   // also clears the scheduled start and snooze in AppState
+    }
+}
+
 /// App-layer seam between program seeding (Domain) and the meso lifecycle (App).
 ///
 /// The Domain seeders deliberately know nothing about MesoLifecycle — they only

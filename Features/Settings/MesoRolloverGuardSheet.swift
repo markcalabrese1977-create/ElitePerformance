@@ -26,8 +26,7 @@ struct MesoRolloverGuardSheet: View {
                 Section {
                     Button {
                         let startDate = Date()
-                        MesoLifecycle.confirmStartNewMeso(on: startDate)
-                        AppStateBridge.setActiveMesoStartDate(startDate, in: context)
+                        MesoRolloverActions.startToday(startDate, in: context)
                         isPresented = false
                         Haptics.success()
                     } label: {
@@ -37,14 +36,14 @@ struct MesoRolloverGuardSheet: View {
 
                 Section("Delay") {
                     Button {
-                        MesoLifecycle.delayScheduledStart(byDays: 1)
+                        MesoRolloverActions.delay(byDays: 1, in: context)
                         isPresented = false
                     } label: {
                         Text("Delay 1 day")
                     }
 
                     Button {
-                        MesoLifecycle.delayScheduledStart(byDays: 7)
+                        MesoRolloverActions.delay(byDays: 7, in: context)
                         isPresented = false
                     } label: {
                         Text("Delay 1 week")
@@ -55,7 +54,7 @@ struct MesoRolloverGuardSheet: View {
                     DatePicker("New start date", selection: $rescheduleDate, displayedComponents: [.date])
 
                     Button {
-                        MesoLifecycle.scheduleNextMeso(on: rescheduleDate)
+                        MesoRolloverActions.reschedule(to: rescheduleDate, in: context)
                         isPresented = false
                     } label: {
                         Text("Reschedule")
@@ -64,7 +63,7 @@ struct MesoRolloverGuardSheet: View {
 
                 Section {
                     Button {
-                        MesoLifecycle.snoozePromptUntilTomorrow()
+                        MesoRolloverActions.snoozeUntilTomorrow(in: context)
                         isPresented = false
                     } label: {
                         Text("Not now (remind me tomorrow)")

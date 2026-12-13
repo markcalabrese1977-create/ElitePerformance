@@ -149,9 +149,16 @@ enum AppStateBridge {
         syncToUserDefaults(from: state)
     }
 
-    static func setActiveMesoStartDate(_ date: Date?, in context: ModelContext) {
+    /// Starting a block: sets the active start date and, by default, clears the scheduled next-meso date and the prompt snooze in
+    /// AppState (the single authority), so a relaunch cannot restore a rollover prompt for a block that already started. Only the
+    /// silent re-sync of the date (`MesoStartDateResync`) passes `clearingSchedule: false`: it starts nothing.
+    static func setActiveMesoStartDate(_ date: Date?, clearingSchedule: Bool = true, in context: ModelContext) {
         let state = shared(in: context)
         state.activeMesoStartDate = date.map { Calendar.current.startOfDay(for: $0) }
+        if clearingSchedule, date != nil {
+            state.scheduledNextMesoStartDate = nil
+            state.mesoPromptSnoozeUntil = nil
+        }
         state.updatedAt = Date()
         try? context.save()
         syncToUserDefaults(from: state)
