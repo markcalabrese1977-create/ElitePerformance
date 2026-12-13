@@ -1250,7 +1250,8 @@ final class InsertDeloadRealBackupTests: XCTestCase {
         let ctx = ModelContext(container)
         let blocks = try ctx.fetch(FetchDescriptor<MesoBlock>()).filter { $0.status == .active }
         let block = try XCTUnwrap(blocks.max { $0.sessions.count < $1.sessions.count }, "no active block in the backup")
-        let now = Date()
+        // The fixture's export time (2026-10-30 19:02:11 local), not the real clock: the block's eligible deload weeks depend on "today".
+        let now = Calendar.current.date(from: DateComponents(year: 2026, month: 10, day: 30, hour: 19, minute: 2, second: 11))!
         let calendar = Calendar.current
 
         // Next-meso date: use the backup's if the app restored one, else a sentinel so the shift is visible.
