@@ -835,6 +835,27 @@ final class AutoBackupTests: XCTestCase {
         let d = destination ?? .local(dir)
         return AutoBackupService(status: status, resolveDestination: { d }, now: { now }, currentCommit: { commit }, log: log)
     }
+    /// Two callers (e.g. the daily backup and a pre-seed backup) must not overlap: the second joins the run in flight.
+    @MainActor func test_place_whileABackupIsRunning_joinsItInsteadOfOverlapping() async throws {
+        let (c, _) = try populated()
+        let d = dir!
+        var lines: [String] = []
+        // A slow destination lookup keeps the first run in flight while the second caller arrives.
+        let svc = AutoBackupService(status: freshStatus(),
+                                    resolveDestination: { Thread.sleep(forTimeInterval: 0.4); return .local(d) },
+                                    log: { lines.append($0) })
+        let first = try svc.export(container: c)
+        let second = try svc.export(container: c)
+        async let a = svc.place(first, reason: .manual, launchCommit: nil)
+        async let b = svc.place(second, reason: .beforeMesoSeed, launchCommit: nil)
+        let (fileA, fileB) = try await (a, b)
+        XCTAssertEqual(fileA.url, fileB.url, "the second caller got the run already in flight")
+        XCTAssertEqual(AutoBackupEngine.list(in: dir).count, 1, "one backup, not two overlapping")
+        XCTAssertEqual(lines.filter { $0.contains("verified") }.count, 1, lines.joined(separator: "\n"))
+        XCTAssertFalse(svc.isRunning)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: (second.directory ?? second.temp).path), "the joined caller's export was cleaned up")
+    }
+
     private func waitForBackups(_ count: Int, timeout: TimeInterval = 10) throws {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {

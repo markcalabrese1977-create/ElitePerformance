@@ -448,7 +448,23 @@ final class AutoBackupService: ObservableObject {
 
     /// The asynchronous half: look up the destination off the main thread, verify, place, prune, record. Logs exactly one line
     /// per attempt: trigger, destination (iCloud / local), verified or FAILED, and the counts.
+    /// One backup at a time: a caller that arrives while another run is in flight joins that run (its own export is discarded)
+    /// and gets the same file, so two backups can never overlap.
     func place(_ pending: Pending, reason: Reason, launchCommit: String?) async throws -> AutoBackupFile {
+        if let running = inFlight {
+            log("ℹ️ AutoBackup [\(reason.rawValue)] joined the backup already running")
+            try? FileManager.default.removeItem(at: pending.directory ?? pending.temp)
+            return try await running.value
+        }
+        let run = Task { @MainActor in try await self.performPlace(pending, reason: reason, launchCommit: launchCommit) }
+        inFlight = run
+        defer { inFlight = nil }
+        return try await run.value
+    }
+
+    private var inFlight: Task<AutoBackupFile, Error>?
+
+    private func performPlace(_ pending: Pending, reason: Reason, launchCommit: String?) async throws -> AutoBackupFile {
         isRunning = true
         defer { isRunning = false; try? FileManager.default.removeItem(at: pending.directory ?? pending.temp) }   // what `export` created: its own directory
         let resolver = resolveDestination
