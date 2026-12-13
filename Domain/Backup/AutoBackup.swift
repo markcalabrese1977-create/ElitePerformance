@@ -448,25 +448,26 @@ final class AutoBackupService: ObservableObject {
 
     /// The asynchronous half: look up the destination off the main thread, verify, place, prune, record. Logs exactly one line
     /// per attempt: trigger, destination (iCloud / local), verified or FAILED, and the counts.
-    /// One backup at a time: a caller that arrives while another run is in flight joins that run (its own export is discarded)
-    /// and gets the same file, so two backups can never overlap.
+    /// One backup at a time: a caller that arrives while another run is in flight waits for it to finish, then places its OWN export
+    /// and returns its own file. Runs go in arrival order and never overlap.
     func place(_ pending: Pending, reason: Reason, launchCommit: String?) async throws -> AutoBackupFile {
-        if let running = inFlight {
-            log("ℹ️ AutoBackup [\(reason.rawValue)] joined the backup already running")
-            try? FileManager.default.removeItem(at: pending.directory ?? pending.temp)
-            return try await running.value
+        let previous = queueTail
+        queued += 1
+        isRunning = true                       // true from arrival until the last queued run is done (no gap between two runs)
+        let run = Task { @MainActor () -> AutoBackupFile in
+            _ = await previous?.value
+            defer { queued -= 1; isRunning = queued > 0 }
+            return try await self.performPlace(pending, reason: reason, launchCommit: launchCommit)
         }
-        let run = Task { @MainActor in try await self.performPlace(pending, reason: reason, launchCommit: launchCommit) }
-        inFlight = run
-        defer { inFlight = nil }
+        queueTail = Task { @MainActor in _ = await run.result }
         return try await run.value
     }
 
-    private var inFlight: Task<AutoBackupFile, Error>?
+    private var queueTail: Task<Void, Never>?
+    private var queued = 0
 
     private func performPlace(_ pending: Pending, reason: Reason, launchCommit: String?) async throws -> AutoBackupFile {
-        isRunning = true
-        defer { isRunning = false; try? FileManager.default.removeItem(at: pending.directory ?? pending.temp) }   // what `export` created: its own directory
+        defer { try? FileManager.default.removeItem(at: pending.directory ?? pending.temp) }   // what `export` created: its own directory
         let resolver = resolveDestination
         let availabilityCheck = checkAvailability
         let stamp = now()
