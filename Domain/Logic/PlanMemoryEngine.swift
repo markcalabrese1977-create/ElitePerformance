@@ -52,7 +52,11 @@ struct PlanMemoryEngine {
     /// (`adoptPerformedLoadAsBaseline`, which WRITES `suggestedLoad` on the source item). True only for the save that completes the
     /// session: the item is still the lifter's live session. A session that was already completed is history and is never written
     /// through adoption: a re-save of it and the "Make every week the same" replay both pass false.
-    func carryForwardPlans(from session: Session, adoptBaseline: Bool = true) {
+    ///
+    /// `regulateVolume`: whether the volume signal may move the target's set count. The signal is a delta on the count the target has now, so it
+    /// is applied once per completion: a re-save of a session that was already completed passes false. (A target with no load, such as a
+    /// bodyweight lift, still reads as unseeded after the first pass, so every re-save reached this step and took another set off.)
+    func carryForwardPlans(from session: Session, adoptBaseline: Bool = true, regulateVolume: Bool = true) {
         guard session.status == .inProgress || session.status == .completed else { return }
 
         let inputs = loadPolicyInputs()
@@ -364,7 +368,7 @@ struct PlanMemoryEngine {
 
             let signal = PlanMemoryEngine.volumeRegulationSignal(from: recentItems)
 
-            if signal.setDelta != 0 {
+            if regulateVolume && signal.setDelta != 0 {
                 let newCount = max(2, targetItem.targetSets + signal.setDelta)
                 // A bodyweight item never carries a load, and a finished one may still hold an old phantom plan load: never the fill.
                 let fill = targetItem.suggestedLoad > 0 ? targetItem.suggestedLoad : (isBodyweight ? 0 : sourceItem.suggestedLoad)
