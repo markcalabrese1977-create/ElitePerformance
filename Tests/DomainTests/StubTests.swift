@@ -1138,6 +1138,44 @@ final class MaintenanceBlockSeedingTests: XCTestCase {
         }
     }
 
+    /// `completedAt` alone is not "performed": a session with every planned row done and not yet finished carries the stamp while still in progress.
+    func test_extendMaintenanceBlock_rosterIgnoresAnUnfinishedSessionThatCarriesTheWorkEndedStamp() throws {
+        let context = try makeContext()
+        let block = try makeActiveMaintenanceBlock(in: context, totalWeeks: 2)
+        let sorted = block.sessions.sorted { $0.date < $1.date }
+        let finished = try XCTUnwrap(sorted.first), unfinished = try XCTUnwrap(sorted.last)
+        XCTAssertFalse(finished === unfinished)
+        finished.status = .completed; finished.completedAt = Date()
+        for item in finished.items { item.exerciseId = "incline_dumbbell_press" }
+        unfinished.status = .inProgress; unfinished.completedAt = Date()      // every row done, Finish not tapped
+        for item in unfinished.items { item.exerciseId = "dips" }
+        try context.save()
+
+        try MaintenanceProgramSeeder.extend(block: block, additionalWeeks: 1, context: context)
+
+        let extended = block.sessions.filter { ($0.weekInMeso ?? 0) > 2 }
+        XCTAssertFalse(extended.isEmpty)
+        for session in extended {
+            XCTAssertEqual(session.items.map(\.exerciseId), ["incline_dumbbell_press"], "the roster of the latest COMPLETED session, not the in-progress one")
+        }
+    }
+
+    /// A completed session is performed whether or not it carries `completedAt` (older data does not).
+    func test_extendMaintenanceBlock_rosterCountsACompletedSessionWithNoCompletedAt() throws {
+        let context = try makeContext()
+        let block = try makeActiveMaintenanceBlock(in: context, totalWeeks: 2)
+        let completed = try XCTUnwrap(block.sessions.sorted { $0.date < $1.date }.first)
+        completed.status = .completed; completed.completedAt = nil
+        for item in completed.items { item.exerciseId = "incline_dumbbell_press" }
+        try context.save()
+
+        try MaintenanceProgramSeeder.extend(block: block, additionalWeeks: 1, context: context)
+
+        let extended = block.sessions.filter { ($0.weekInMeso ?? 0) > 2 }
+        XCTAssertFalse(extended.isEmpty)
+        for session in extended { XCTAssertEqual(session.items.map(\.exerciseId), ["incline_dumbbell_press"]) }
+    }
+
     func test_extendMaintenanceBlock_multiDayBlockPreservesAllDays() throws {
         let context = try makeContext()
 
