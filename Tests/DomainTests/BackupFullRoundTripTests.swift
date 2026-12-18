@@ -4172,6 +4172,21 @@ final class PlaceholderRefreshTests: XCTestCase {
         XCTAssertEqual(r.target.coachNote, "Held at 100 from Nov 3: your last A-week session.")
     }
 
+    /// h: a seeded, never-written target whose only sources are from an earlier block: the pass leaves the load AND writes no note (the completion-style
+    /// pass, `run` with its default of writing notes), and an existing coach note stays as it was.
+    func test_h_noInBlockSource_aNonEmptyLoadIsLeftAlone_withNoNoteWritten_andAnExistingNoteUntouched() throws {
+        for existing in [nil, "Held at 100 from Nov 3: earlier note."] as [String?] {
+            let r = try seededPullB(skip: true)
+            r.target.loadEverWritten = false                  // never written since the block was created: the case the one-time placeholder note is for
+            r.target.coachNote = existing
+            let changes = PlaceholderRefresh.run(in: r.ctx, now: now)       // the completion-style pass: notes are written
+            XCTAssertEqual(r.target.suggestedLoad, 100)
+            XCTAssertEqual(r.target.plannedLoadsBySet, [100, 100, 100])
+            XCTAssertEqual(r.target.coachNote, existing, "no note written, an existing one untouched")
+            XCTAssertTrue(changes.filter { $0.item === r.target }.isEmpty, "no change of any kind for the target")
+        }
+    }
+
     /// f: week-1 A skipped, week-2 B PERFORMED in this block, week-3 A seeded at 100. The earlier block's A-week set (it would lower to 70) is not evidence for a
     /// load that is there. The week-2 B work may raise (120 x 10 at RIR 2 -> floored to 120) and never lowers (60 x 10 leaves 100).
     func test_f_weekOneSkipped_weekTwoBPerformedInBlock_weekThreeIsNeverLowered_andAnyRaiseComesFromTheBWork() throws {

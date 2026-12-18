@@ -492,11 +492,18 @@ enum PlaceholderRefresh {
     private static func derive(for item: SessionItem, from candidates: [Session], crossDay: Bool, why: String, ctx: Context, block: PersistentIdentifier?) -> Outcome? {
         // A source from before this block may fill an empty load only: for a target that has a load it is not evidence at all (skipped over).
         let hasLoad = currentLoad(item) > 0
-        func beforeThisBlock(_ s: Session) -> Bool { requiresInBlockSource && hasLoad && s.meso?.persistentModelID != block }
         let canonical = ExerciseCatalog.canonicalExerciseId(for: item.exerciseId)
         let repMin = item.repMin ?? item.targetReps
         func source(in s: Session) -> SessionItem? {
             s.items.first { ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) == canonical && letterKey($0) != "deload" }
+        }
+        // When a usable pre-block source was skipped for that reason and nothing in this block decided, the load is left alone and no note is written
+        // (the caller must not fall through to the one-time "No recent data" note: the lifter does have data, it is just not from this block).
+        var skippedPreBlock = false
+        func beforeThisBlock(_ s: Session) -> Bool {
+            guard requiresInBlockSource && hasLoad && s.meso?.persistentModelID != block else { return false }
+            if let src = source(in: s), !WorkingSetFilter.workingRows(of: src).isEmpty { skippedPreBlock = true }
+            return true
         }
 
         // Estimate: a source set of 12 reps or fewer, for a target whose repMin is 12 or less.
@@ -576,7 +583,7 @@ enum PlaceholderRefresh {
                 return .write((r.load, reason, note))
             }
         }
-        return nil
+        return skippedPreBlock ? .leave : nil
     }
 
     private static func f(_ x: Double) -> String { x == x.rounded() ? String(Int(x)) : String(format: "%.1f", x) }
