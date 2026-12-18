@@ -3567,7 +3567,7 @@ final class SetRowLayoutTests: XCTestCase {
 // MARK: - App Store sample: coach notes from the REAL completion path (generator, skipped unless the env vars are set)
 
 /// Replays every completed session of the invented App Store sample (scripts/make_appstore_sample.py) through the app's own
-/// set-logging path (`SessionScreenViewModel.handleSetLogged` -> `CoachingEngine`, then `persist` -> `PlanMemoryEngine`), oldest
+/// set-logging path (`SessionScreenViewModel.handleSetLogged` -> `CoachingEngine`, then `finish` -> `PlanMemoryEngine`), oldest
 /// first, so every coach note and every carried-forward plan is what the engine writes. The sample's reps and RIR are the
 /// lifter's inputs; the load logged is the load the engine suggested for that set.
 ///   TEST_RUNNER_EP_SAMPLE_IN=<sample.json> TEST_RUNNER_EP_SAMPLE_OUT=<out.json> scripts/run_bounded.sh -- -only-testing:ElitePerformanceTests/AppStoreSampleReplayTests
@@ -3600,6 +3600,11 @@ final class AppStoreSampleReplayTests: XCTestCase {
             }
             session.status = .inProgress
             session.completedAt = originalCompleted     // persist() only stamps "now" when this is nil; the sample's dates stay
+            // The sample's own history row goes: with none, finish() treats this as the session's FIRST finish (a baseline may be adopted,
+            // volume may be regulated), as the real completion of a new session does, and writes the row again from what was replayed.
+            let sessionID = session.id
+            for row in try ctx.fetch(FetchDescriptor<SessionHistory>()) where row.sessionId == sessionID
+                || (row.sessionId == nil && row.date == originalDate && row.weekIndex == session.weekIndex) { ctx.delete(row) }
             try ctx.save()
 
             let vm = SessionScreenViewModel(session: session)
@@ -3617,7 +3622,10 @@ final class AppStoreSampleReplayTests: XCTestCase {
                     vm.setPumpRating(exerciseID: ex.id, setIndex: set.index, rating: .good, context: ctx)
                 }
             }
-            XCTAssertEqual(session.status, .completed, "\(session.dayLabel ?? "?") W\(session.weekIndex): every planned set was replayed")
+            XCTAssertTrue(vm.isSessionComplete, "\(session.dayLabel ?? "?") W\(session.weekIndex): every planned set was replayed")
+            XCTAssertEqual(session.status, .inProgress, "the last set does not complete a session")
+            try vm.finish(using: ctx)                   // Finish: carry-forward and the history row
+            XCTAssertEqual(session.status, .completed, "\(session.dayLabel ?? "?") W\(session.weekIndex)")
             session.date = originalDate; session.completedAt = originalCompleted
             exerciseCount += session.items.count
             noteCount += session.items.filter { ($0.coachNote ?? "").isEmpty == false }.count
@@ -3636,6 +3644,9 @@ final class AppStoreSampleReplayTests: XCTestCase {
         try lines.joined(separator: "\n").write(toFile: output + ".notes.txt", atomically: true, encoding: .utf8)
         print("APPSTORE_SAMPLE: replayed \(completed.count) sessions, \(noteCount)/\(exerciseCount) exercises have an engine-written coach note")
         XCTAssertGreaterThan(noteCount, exerciseCount / 2, "most exercises carry an engine-written note")
+        let rows = try ctx.fetch(FetchDescriptor<SessionHistory>())
+        XCTAssertEqual(Set(rows.compactMap(\.sessionId)).count, completed.count, "every replayed session has its one history row again")
+        XCTAssertEqual(rows.count, completed.count)
     }
 }
 
