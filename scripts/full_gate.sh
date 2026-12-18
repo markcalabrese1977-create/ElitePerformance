@@ -81,6 +81,9 @@ for pair in "EP_MARK_1208:${GATE_MARK_1208:-$HOME/Downloads/ElitePerformance_Bac
             "EP_MARK_1529:${GATE_MARK_1529:-$HOME/Downloads/ElitePerformance_Backup_v1_2026-12-08_15-29-45.json}"; do
   [ -f "${pair#*:}" ] && export "TEST_RUNNER_${pair%%:*}=${pair#*:}"
 done
+# PlaceholderRefreshSkippedPredecessorBackupTests: Mark's Dec 16 17:21 backup with the Dec 17 Pull B skipped; the launch pass at Dec 18 06:36 leaves the Dec 30 Pull B loads
+# at 97.5 / 85 / 35 (the earlier rule lowered them to 90 / 77 / 30). The test skips when the file is absent.
+M1216="${GATE_MARK_1216:-$HOME/Downloads/ElitePerformance_Backup_v1_2026-12-16_17-21-10.json}"; [ -f "$M1216" ] && export TEST_RUNNER_EP_MARK_1216="$M1216"
 export TEST_CAP="${TEST_CAP:-900}"  # a full test run takes 550-590s, past run_bounded.sh's 480s default; a caller's TEST_CAP still wins
 scripts/run_bounded.sh > "$OUT_DIR/full.out" 2>&1 &
 wait $!

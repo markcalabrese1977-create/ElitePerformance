@@ -80,6 +80,10 @@ enum PlaceholderRefresh {
     /// raise a planned load but never lowers one. The switch exists so a test can compare with the earlier rule.
     nonisolated(unsafe) static var crossLetterNeverLowers = true
 
+    /// A skipped, missed or empty predecessor is not performed work: with no performed session of the lift and letter earlier in the block, the
+    /// target counts as having no earlier same-letter session (fill-in only). The switch exists so a test can compare with the earlier rule.
+    nonisolated(unsafe) static var requiresPerformedPredecessor = true
+
     /// Why the fill-in ran for a target with no earlier session of its letter in the block (the estimate then comes from another letter,
     /// or from an earlier block that used the same letter).
     static let noEarlierSameLetterWhy = "no earlier session of this letter"
@@ -218,13 +222,25 @@ enum PlaceholderRefresh {
                 }
                 let predItem = predecessor?.items.first(where: sameSlot)
 
+                // A predecessor that was skipped, missed or logged nothing is not performed work. When no earlier session of this lift and
+                // letter in the block was performed at all, the target is treated as having no earlier same-letter session: the fill-in only
+                // fills an empty load (no raise, no lower).
+                func missedWhy(_ text: String) -> String {
+                    guard requiresPerformedPredecessor else { return text }
+                    let performedInBlock = all.contains { s in
+                        s.date < target.date && s.meso?.persistentModelID == meso.persistentModelID && s.skippedAt == nil && s.countsAsPerformance
+                            && s.items.contains { sameSlot($0) && !WorkingSetFilter.workingRows(of: $0).isEmpty }
+                    }
+                    return performedInBlock ? text : noEarlierSameLetterWhy
+                }
+
                 var outcome: Outcome = .leave
                 if let predecessor, let predItem {
                     if hasPain(predItem) { continue }                       // pain holds
                     if predecessor.status == .completed && predecessor.countsAsPerformance {
                         let performed = CoachingEngine.workingSetIndices(for: predItem)
                         if performed.isEmpty {
-                            outcome = rule2(for: item, target: target, meso: meso, why: "the \(dayText(predecessor.date)) session had no performed sets",
+                            outcome = rule2(for: item, target: target, meso: meso, why: missedWhy("the \(dayText(predecessor.date)) session had no performed sets"),
                                             completed: completed, now: now, ctx: ctx)
                         } else if CoachingEngine.hasSufficientPrimaryEvidence(predItem) {
                             // Carry-forward owns a target that has a load. One still at 0 was never written (the plan the coach judged
@@ -241,7 +257,7 @@ enum PlaceholderRefresh {
                                               "Held at \(compact(held, ctx)) from \(dayText(predecessor.date)): \(count) of \(planned) planned sets were performed."))
                         } else { continue }
                     } else if predecessor.date < today && predecessor.status != .inProgress {
-                        outcome = rule2(for: item, target: target, meso: meso, why: "the \(dayText(predecessor.date)) session was missed",
+                        outcome = rule2(for: item, target: target, meso: meso, why: missedWhy("the \(dayText(predecessor.date)) session was missed"),
                                         completed: completed, now: now, ctx: ctx)
                     } else { continue }                                     // upcoming or in progress: not yet decided
                 } else {
