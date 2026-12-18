@@ -4670,7 +4670,7 @@ final class ReducedSessionTests: XCTestCase {
             }
         }
         let recap = vm.buildRecap(using: ctx)
-        try vm.persistCompletion(using: ctx, recap: recap)
+        try vm.finish(using: ctx, recap: recap)
         vm.persist(using: ctx)
         return (before, (planDump(all, except: s), verdictDump(meso, others: others)), s, all, vm, ctx)
     }

@@ -6641,7 +6641,10 @@ final class PlannedPaddingPastTargetSetsTests: XCTestCase {
             vm.handleSetLogged(exerciseID: id, setIndex: n, context: ctx)
         }
         vm.persist(using: ctx)
+        XCTAssertEqual(s.status, .inProgress, "the last row does not complete the session; Finish does")
+        try vm.finish(using: ctx)
         XCTAssertEqual(s.status, .completed)
+        vm.persist(using: ctx)          // and the save of a finished session
         XCTAssertEqual(item.plannedRepsBySet.prefix(3).map { $0 }, [10, 10, 10])
         XCTAssertEqual(item.plannedRIRsBySet.prefix(3).map { $0 }, [2, 2, 2])
         XCTAssertEqual(Array(item.plannedRepsBySet.dropFirst(3)), Array(repeating: 0, count: item.plannedRepsBySet.count - 3), "reps past targetSets stay 0")
