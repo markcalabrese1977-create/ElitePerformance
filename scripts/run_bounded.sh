@@ -10,6 +10,7 @@
 # Test phase: log silent 2 min -> sample; silent 4 min -> sample + kill; 8 min total cap (TEST_CAP seconds, default 480; raise it on a loaded machine) -> sample + kill.
 # Crash = a new ElitePerformance-*.ips in DiagnosticReports, or a "Restarting after" message in the log.
 # Always samples before killing. Last line is "VERDICT: <PASS|FAIL|CRASH|HANG|TIMEOUT|BUILD_FAILED|BUILD_TIMEOUT>".
+# A run in which no test executed is a FAIL.
 # Exit: 0 PASS, 1 FAIL, 2 CRASH/HANG/TIMEOUT, 3 build problem.
 
 cd "$(dirname "$0")/.." || exit 3
@@ -108,7 +109,14 @@ if [ ${#EXTRA[@]} -eq 0 ] && { [ "$verdict" = PASS ] || [ "$verdict" = FAIL ]; }
   NORN="$(echo "$CMP" | sed -n 's/^== KNOWN WITHOUT RESULT (\([0-9]*\)).*/\1/p')"
   if [ "${NEWN:-1}" = "0" ] && [ "${NORN:-1}" = "0" ]; then verdict=PASS; else verdict=FAIL; fi
 fi
-echo "[phase] debug build ${BUILD_SECS}s · test run ${TEST_SECS}s"
+# A run that executed no test proves nothing (a filter that matches no test, a test file that is not in the target): never a PASS.
+# xcodebuild prints "Executed N tests" for every suite level; the largest N is the run's total.
+EXECUTED="$(sed -n 's/^[[:space:]]*Executed \([0-9][0-9]*\) tests\{0,1\},.*/\1/p' "$TLOG" | sort -n | tail -1)"
+if [ "$verdict" = PASS ] && [ "${EXECUTED:-0}" -eq 0 ]; then
+  echo "no test was executed (xcodebuild reported ${EXECUTED:-no} tests): check the test selection"
+  verdict=FAIL
+fi
+echo "[phase] debug build ${BUILD_SECS}s · test run ${TEST_SECS}s · ${EXECUTED:-0} tests executed"
 echo "logs: $BLOG $TLOG   elapsed ${SECONDS}s"
 echo "VERDICT: $verdict"
 case $verdict in PASS) exit 0;; FAIL) exit 1;; *) exit 2;; esac
