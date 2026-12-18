@@ -69,9 +69,9 @@ struct ProgramPlanPropagationService {
         return out.sorted { ($0.date, $0.programIndex ?? 0) < ($1.date, $1.programIndex ?? 0) }
     }
 
-    static func preview(from source: Session, in context: ModelContext) -> Preview {
+    static func preview(from source: Session, in context: ModelContext, now: Date = Date()) -> Preview {
         var skipped = 0, sessionsSkipping = 0
-        let targets = targets(from: source, in: context)
+        let targets = targets(from: source, in: context, now: now)
         for t in targets {
             let n = t.items.filter { $0.planEdited }.count
             skipped += n
@@ -95,7 +95,8 @@ struct ProgramPlanPropagationService {
     @discardableResult
     static func applyPlanEditsForward(
         from programSession: Session,
-        in context: ModelContext
+        in context: ModelContext,
+        now: Date = Date()
     ) -> Preview {
         // Wave-based blocks are never valid targets: the copy below rewrites
         // `waveRaw` and the whole rep/RIR/set prescription, which flattens a DUP
@@ -105,8 +106,8 @@ struct ProgramPlanPropagationService {
             return Preview(sessionsToChange: 0, editedItemsSkipped: 0, sessionsWithSkippedItems: 0)
         }
 
-        let result = preview(from: programSession, in: context)
-        let futurePlannedSameDay = targets(from: programSession, in: context)
+        let result = preview(from: programSession, in: context, now: now)
+        let futurePlannedSameDay = targets(from: programSession, in: context, now: now)
         print("ℹ️ Propagation: \(futurePlannedSameDay.count) sessions, \(result.editedItemsSkipped) edited items skipped")
 
         let sourceItems = programSession.items.sorted { $0.order < $1.order }

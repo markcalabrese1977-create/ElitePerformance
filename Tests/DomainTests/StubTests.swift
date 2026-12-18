@@ -4426,7 +4426,9 @@ final class WaveGuardConvertedBlockTests: XCTestCase {
         let added = SessionItem(order: 9, exerciseId: lift, targetReps: 8, targetSets: 3, targetRIR: 2, suggestedLoad: 15, repMin: 8, repMax: 12,
                                 plannedRepsBySet: [8, 8, 8], plannedLoadsBySet: [15, 15, 15], plannedRIRsBySet: [2, 2, 2])
         dec10.items.append(added)
-        let preview = ProgramPlanPropagationService.applyPlanEditsForward(from: dec10, in: ctx)
+        // today = the fixture's export time (Angela's 2026-12-03 18:30:54 backup), not the real clock
+        let exported = Calendar.current.date(from: DateComponents(year: 2026, month: 12, day: 3, hour: 18, minute: 30, second: 54))!
+        let preview = ProgramPlanPropagationService.applyPlanEditsForward(from: dec10, in: ctx, now: exported)
         XCTAssertEqual(preview.sessionsToChange, 7, "Dec 17 .. Jan 28")
         for s in lowerC.dropFirst() {
             let it = try XCTUnwrap(s.items.first { $0.exerciseId == lift }, "\(s.date)")

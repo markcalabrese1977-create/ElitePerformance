@@ -3712,6 +3712,47 @@ final class PlaceholderRefreshSkippedPredecessorBackupTests: XCTestCase {
         XCTAssertEqual(after, before, "every Dec 30 Pull B load is as it was")
         XCTAssertFalse(dec30.items.contains { $0.coachNote == "Estimated from your recent A-week sets — set 1 calibrates." })
     }
+
+    /// g: the same backup, the clock pinned to Dec 24 06:00 local, the Dec 23 Pull B (week 2, wave b) completed at its planned loads, then carry-forward and the
+    /// refresh as session completion runs them. That B work is performed IN this block: it may raise the Dec 30 Pull B (wave a) loads and never lowers them.
+    func test_g_dec23PullBCompletedAtPlan_dec30PullBIsNotLoweredBelow975_85_35() throws {
+        guard let path = ProcessInfo.processInfo.environment["EP_MARK_1216"], !path.isEmpty else { throw XCTSkip("set TEST_RUNNER_EP_MARK_1216") }
+        let c = try ModelContainer(for: AppSchema.makeSchema(), configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none))
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: c)
+        let ctx = ModelContext(c)
+        let cal = Calendar.current
+        let pinned = try XCTUnwrap(cal.date(from: DateComponents(year: 2026, month: 12, day: 24, hour: 6)))
+        PlaceholderRefresh.clock = { pinned }
+        addTeardownBlock { PlaceholderRefresh.clock = { Date() } }
+        let all = try ctx.fetch(FetchDescriptor<Session>())
+        func pullB(_ m: Int, _ d: Int) throws -> Session {
+            try XCTUnwrap(all.first { $0.dayLabel == "Pull B" && $0.status == .planned && cal.isDate($0.date, inSameDayAs: cal.date(from: DateComponents(year: 2026, month: m, day: d, hour: 12))!) })
+        }
+        let dec23 = try pullB(12, 23), dec30 = try pullB(12, 30)
+        for i in dec23.items {
+            let n = max(1, i.targetSets)
+            let load = i.plannedLoadsBySet.count == n ? i.plannedLoadsBySet : Array(repeating: i.suggestedLoad, count: n)
+            i.actualLoads = load
+            i.actualReps = Array(repeating: i.repMin ?? i.targetReps, count: n)
+            i.actualRIRs = Array(repeating: i.targetRIR, count: n)
+            i.setFeedbackBySet = Array(repeating: "", count: n)
+            i.restPausePatternsBySet = Array(repeating: "", count: n)
+        }
+        dec23.status = .completed; dec23.completedAt = cal.date(byAdding: .hour, value: -12, to: pinned)
+        try ctx.save()
+        let floors: [String: Double] = ["custom_fdd7dfeb-24ba-4795-b00b-0d89e1a52005": 97.5, "chest_supported_incline_dumbbell_row": 85, "dumbbell_lateral_raise": 35]
+        let before = Dictionary(uniqueKeysWithValues: dec30.items.map { ($0.exerciseId, $0.suggestedLoad) })
+        for (id, v) in floors { XCTAssertEqual(before[id], v, "the backup's own Dec 30 load") }
+
+        PlanMemoryEngine(context: ctx).carryForwardPlans(from: dec23)
+        PlaceholderRefresh.afterCompletion(in: ctx)
+        PlaceholderRefreshBackfill.runIfNeeded(in: ctx)
+
+        for (id, floor) in floors {
+            let now = try XCTUnwrap(dec30.items.first { $0.exerciseId == id }).suggestedLoad
+            XCTAssertGreaterThanOrEqual(now, floor, "\(id) is not lowered below \(floor)")
+        }
+    }
 }
 
 // MARK: - PlaceholderRefresh: what the performed-predecessor rule changes on real backups
@@ -3720,7 +3761,7 @@ final class PlaceholderRefreshRuleImpactTests: XCTestCase {
 
     /// LOCAL REPORT, no assertions on the diff: each backup in TEST_RUNNER_EP_IMPACT_BACKUPS (comma list) is imported fresh per rule setting, the refresh clock pinned
     /// to the backup's export time (and +4 / +8 days), `PlaceholderRefresh.run` applied, and every planned item whose loads differ between
-    /// `requiresPerformedPredecessor` = false (earlier rule) and true is listed. The report goes to TEST_RUNNER_EP_IMPACT_OUT.
+    /// `requiresInBlockSource` = false (earlier rule) and true is listed. The report goes to TEST_RUNNER_EP_IMPACT_OUT.
     func test_report_plannedLoadsThatDifferBetweenTheEarlierRuleAndTheCurrentOne() throws {
         guard let list = ProcessInfo.processInfo.environment["EP_IMPACT_BACKUPS"], !list.isEmpty else { throw XCTSkip("set TEST_RUNNER_EP_IMPACT_BACKUPS") }
         var lines: [String] = []
@@ -3731,8 +3772,8 @@ final class PlaceholderRefreshRuleImpactTests: XCTestCase {
             let c = try ModelContainer(for: AppSchema.makeSchema(), configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none))
             _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: c)
             let ctx = ModelContext(c); ctx.autosaveEnabled = false
-            PlaceholderRefresh.requiresPerformedPredecessor = rule
-            defer { PlaceholderRefresh.requiresPerformedPredecessor = true }
+            PlaceholderRefresh.requiresInBlockSource = rule
+            defer { PlaceholderRefresh.requiresInBlockSource = true }
             let changes = PlaceholderRefresh.run(in: ctx, now: clock)
             func key(_ s: Session, _ i: SessionItem) -> String { "\(fmt.string(from: s.date)) wk\(s.weekIndex) \(s.dayLabel ?? "-") · \(ExerciseCatalog.displayName(for: i.exerciseId)) (\(i.waveRaw ?? "-")) #\(i.order)" }
             for c in changes { why[key(c.session, c.item)] = (c.noteOnly ? "note only: " : "") + c.reason.text }
@@ -3884,9 +3925,6 @@ final class PlaceholderRefreshTests: XCTestCase {
     }
 
     func test_LegsB_Dec1_isEstimatedFromTheNov17Sets_withTheRuleTheSpecStates() throws {
-        // Pinned to the earlier rule: this test is about the estimate math, and its target's same-letter predecessor was missed while a session of
-        // another letter was performed. The current rule fills only an empty load there (see test_a ... test_d).
-        PlaceholderRefresh.requiresPerformedPredecessor = false; defer { PlaceholderRefresh.requiresPerformedPredecessor = true }
         let (ctx, meso) = try context()
         let target = legsB(ctx, meso)
         // 325 x 10 at RIR 2 -> e1RM = 325 * (1 + 12/30) = 455. Target: 8 reps + RIR 2 -> 455 / (1 + 10/30) = 341.25; x 0.95 = 324.2;
@@ -3907,9 +3945,6 @@ final class PlaceholderRefreshTests: XCTestCase {
     /// e1RM = 90 * (1 + 12/30) = 126; 126 / (1 + 10/30) = 94.5; x 0.95 = 89.8 -> rounds down to 85. The target's repMax (8)
     /// is no more than the 10 reps done at 90, so the written load is max(85, 90) = 90.
     func test_floor_aTargetNoHarderThanTheSourceSet_neverWritesBelowThatSetsLoad() throws {
-        // Pinned to the earlier rule: this test is about the estimate math, and its target's same-letter predecessor was missed while a session of
-        // another letter was performed. The current rule fills only an empty load there (see test_a ... test_d).
-        PlaceholderRefresh.requiresPerformedPredecessor = false; defer { PlaceholderRefresh.requiresPerformedPredecessor = true }
         let (ctx, meso) = try context()
         let missed = item("cs_incline_db_row", wave: "a", repMin: 6, repMax: 8, suggested: 85)
         let done = item("cs_incline_db_row", wave: "b", repMin: 8, repMax: 10, suggested: 90, actual: [90, 90, 90], reps: [10, 10, 10], rirs: [2, 2, 1])
@@ -3935,9 +3970,6 @@ final class PlaceholderRefreshTests: XCTestCase {
     }
 
     func test_theStepIsTheExercisesEffectiveStep_androundsDown() throws {
-        // Pinned to the earlier rule: this test is about the estimate math, and its target's same-letter predecessor was missed while a session of
-        // another letter was performed. The current rule fills only an empty load there (see test_a ... test_d).
-        PlaceholderRefresh.requiresPerformedPredecessor = false; defer { PlaceholderRefresh.requiresPerformedPredecessor = true }
         let profile = UserProfile(); profile.minLoadIncrement = 5
         let (ctx, meso) = try context(profile: profile)
         let target = legsB(ctx, meso)
@@ -3949,9 +3981,6 @@ final class PlaceholderRefreshTests: XCTestCase {
     }
 
     func test_theMaxLoadClampsTheEstimate() throws {
-        // Pinned to the earlier rule: this test is about the estimate math, and its target's same-letter predecessor was missed while a session of
-        // another letter was performed. The current rule fills only an empty load there (see test_a ... test_d).
-        PlaceholderRefresh.requiresPerformedPredecessor = false; defer { PlaceholderRefresh.requiresPerformedPredecessor = true }
         let profile = UserProfile(); profile.minLoadIncrement = 5
         profile.maxLoadByExerciseStored = ["romanian_deadlift": 300]
         let (ctx, meso) = try context(profile: profile)
@@ -3961,9 +3990,6 @@ final class PlaceholderRefreshTests: XCTestCase {
     }
 
     func test_aMissingRIR_countsAsTheItemsTargetRIR() throws {
-        // Pinned to the earlier rule: this test is about the estimate math, and its target's same-letter predecessor was missed while a session of
-        // another letter was performed. The current rule fills only an empty load there (see test_a ... test_d).
-        PlaceholderRefresh.requiresPerformedPredecessor = false; defer { PlaceholderRefresh.requiresPerformedPredecessor = true }
         let (ctx, meso) = try context()
         let target = legsB(ctx, meso)
         // Unset the logged RIRs: the source item's target RIR (2) stands in, so the numbers are the same as with 2.
@@ -3974,9 +4000,6 @@ final class PlaceholderRefreshTests: XCTestCase {
     }
 
     func test_onlySetsOfTwelveRepsOrFewerQualify() throws {
-        // Pinned to the earlier rule: this test is about the estimate math, and its target's same-letter predecessor was missed while a session of
-        // another letter was performed. The current rule fills only an empty load there (see test_a ... test_d).
-        PlaceholderRefresh.requiresPerformedPredecessor = false; defer { PlaceholderRefresh.requiresPerformedPredecessor = true }
         let (ctx, meso) = try context()
         let target = legsB(ctx, meso)
         // A newer same-day session of 15-rep sets is passed over for the 10-rep session before it.
@@ -4141,18 +4164,52 @@ final class PlaceholderRefreshTests: XCTestCase {
     }
 
     func test_d_weekOnePerformed_weekThreeMissed_weekFiveBehavesAsBefore() throws {
-        // Pinned current behaviour: the last performed same-letter session (week 1, 100 x 8) is held; a seeded 120 is lowered to it.
-        func weekFive(_ on: Bool) throws -> (Double, String?) {
-            PlaceholderRefresh.requiresPerformedPredecessor = on
-            defer { PlaceholderRefresh.requiresPerformedPredecessor = true }
-            let r = try seededPullB(skip: false, week1Performed: true, week3Missed: true, seed: 120)
-            PlaceholderRefresh.run(in: r.ctx, now: now)
-            return (r.target.suggestedLoad, r.target.coachNote)
+        // Pinned current behaviour (the same numbers the earlier rule gave): the last performed same-letter session in the block (week 1, 100 x 8)
+        // is held; a seeded 120 is lowered to it.
+        let r = try seededPullB(skip: false, week1Performed: true, week3Missed: true, seed: 120)
+        PlaceholderRefresh.run(in: r.ctx, now: now)
+        XCTAssertEqual(r.target.suggestedLoad, 100)
+        XCTAssertEqual(r.target.coachNote, "Held at 100 from Nov 3: your last A-week session.")
+    }
+
+    /// f: week-1 A skipped, week-2 B PERFORMED in this block, week-3 A seeded at 100. The earlier block's A-week set (it would lower to 70) is not evidence for a
+    /// load that is there. The week-2 B work may raise (120 x 10 at RIR 2 -> floored to 120) and never lowers (60 x 10 leaves 100).
+    func test_f_weekOneSkipped_weekTwoBPerformedInBlock_weekThreeIsNeverLowered_andAnyRaiseComesFromTheBWork() throws {
+        func run(bLoad: Double) throws -> SessionItem {
+            let (ctx, meso) = try context()
+            let old = MesoBlock(name: "Earlier block", startDate: day(9, 1), status: .archived, totalWeeks: 8); old.createdAt = day(8, 1); ctx.insert(old)
+            let src = item("single_arm_pulldown", wave: "a", repMin: 8, repMax: 10, suggested: 80, actual: [80, 80, 80], reps: [8, 8, 8], rirs: [2, 2, 2], edited: true)
+            session(ctx, old, day(10, 20), .completed, week: 4, label: "Pull B", [src])
+            let w1 = item("single_arm_pulldown", wave: "a", repMin: 8, repMax: 10, suggested: 100)
+            session(ctx, meso, day(11, 3), .planned, week: 1, label: "Pull B", [w1]).skippedAt = day(11, 4)
+            let w2 = item("single_arm_pulldown", wave: "b", repMin: 10, repMax: 12, suggested: bLoad, actual: [bLoad, bLoad, bLoad], reps: [10, 10, 10], rirs: [2, 2, 2], edited: true)
+            session(ctx, meso, day(11, 10), .completed, week: 2, label: "Pull B", [w2])
+            let target = item("single_arm_pulldown", wave: "a", repMin: 8, repMax: 10, suggested: 100)
+            session(ctx, meso, day(11, 24), .planned, week: 3, label: "Pull B", [target])
+            PlaceholderRefresh.run(in: ctx, now: now)
+            return target
         }
-        let before = try weekFive(false), after = try weekFive(true)
-        XCTAssertEqual(before.0, 100)
-        XCTAssertEqual(before.1, "Held at 100 from Nov 3: your last A-week session.")
-        XCTAssertEqual(after.0, before.0); XCTAssertEqual(after.1, before.1, "identical with and without the new rule")
+        let raised = try run(bLoad: 120)
+        XCTAssertEqual(raised.suggestedLoad, 120, "raised from the week-2 B work in this block")
+        XCTAssertEqual(raised.coachNote, "Estimated from your recent B-week sets — set 1 calibrates.", "the source is the B week, not the earlier block's A week")
+        let lower = try run(bLoad: 60)
+        XCTAssertEqual(lower.suggestedLoad, 100, "an other-letter source in the block never lowers, and the earlier block's A set is not evidence")
+        XCTAssertEqual(lower.plannedLoadsBySet, [100, 100, 100])
+    }
+
+    /// The shipped default: the rule is on. Only the impact report turns it off.
+    func test_theShippedDefault_isOn_inTheSource_andAtRuntime() throws {
+        XCTAssertTrue(PlaceholderRefresh.requiresInBlockSource)
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let source = try String(contentsOf: root.appendingPathComponent("Domain/Programs/PlaceholderRefresh.swift"), encoding: .utf8)
+        XCTAssertTrue(source.contains("static var requiresInBlockSource = true"), "the declaration's default is true")
+        // no test turns it off except the impact report
+        let tests = root.appendingPathComponent("Tests/DomainTests")
+        for file in try FileManager.default.contentsOfDirectory(atPath: tests.path) where file.hasSuffix(".swift") {
+            let text = try String(contentsOf: tests.appendingPathComponent(file), encoding: .utf8)
+            let offs = text.components(separatedBy: "requiresInBlockSource = ").dropFirst().filter { !$0.hasPrefix("true") && !$0.hasPrefix("rule") }
+            XCTAssertTrue(offs.isEmpty || file == "BackupFullRoundTripTests.swift", "\(file) turns the rule off")
+        }
     }
 
     // MARK: No recent history
@@ -4323,9 +4380,6 @@ final class PlaceholderRefreshTests: XCTestCase {
     // MARK: Idempotence and the gate
 
     func test_runningItTwiceChangesNothingTheSecondTime() throws {
-        // Pinned to the earlier rule: this test is about the estimate math, and its target's same-letter predecessor was missed while a session of
-        // another letter was performed. The current rule fills only an empty load there (see test_a ... test_d).
-        PlaceholderRefresh.requiresPerformedPredecessor = false; defer { PlaceholderRefresh.requiresPerformedPredecessor = true }
         let (ctx, meso) = try context()
         _ = tBar(ctx, meso)
         _ = legsB(ctx, meso)

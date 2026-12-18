@@ -80,9 +80,12 @@ enum PlaceholderRefresh {
     /// raise a planned load but never lowers one. The switch exists so a test can compare with the earlier rule.
     nonisolated(unsafe) static var crossLetterNeverLowers = true
 
-    /// A skipped, missed or empty predecessor is not performed work: with no performed session of the lift and letter earlier in the block, the
-    /// target counts as having no earlier same-letter session (fill-in only). The switch exists so a test can compare with the earlier rule.
-    nonisolated(unsafe) static var requiresPerformedPredecessor = true
+    /// Where the evidence comes from. A planned load that is there (non-empty) is only rewritten from work performed IN THIS BLOCK: a
+    /// same-letter source in the block keeps the existing rules, an other-letter source in the block may raise it and never lowers it. A source
+    /// from before this block (an earlier block, within the 12-week window) may fill an EMPTY load only: it never rewrites a non-empty one, up
+    /// or down. A skipped or never-started session is not performed work (it is never a source). The switch exists so a test can compare with
+    /// the earlier rule; only the impact report turns it off.
+    nonisolated(unsafe) static var requiresInBlockSource = true
 
     /// Why the fill-in ran for a target with no earlier session of its letter in the block (the estimate then comes from another letter,
     /// or from an earlier block that used the same letter).
@@ -222,25 +225,13 @@ enum PlaceholderRefresh {
                 }
                 let predItem = predecessor?.items.first(where: sameSlot)
 
-                // A predecessor that was skipped, missed or logged nothing is not performed work. When no earlier session of this lift and
-                // letter in the block was performed at all, the target is treated as having no earlier same-letter session: the fill-in only
-                // fills an empty load (no raise, no lower).
-                func missedWhy(_ text: String) -> String {
-                    guard requiresPerformedPredecessor else { return text }
-                    let performedInBlock = all.contains { s in
-                        s.date < target.date && s.meso?.persistentModelID == meso.persistentModelID && s.skippedAt == nil && s.countsAsPerformance
-                            && s.items.contains { sameSlot($0) && !WorkingSetFilter.workingRows(of: $0).isEmpty }
-                    }
-                    return performedInBlock ? text : noEarlierSameLetterWhy
-                }
-
                 var outcome: Outcome = .leave
                 if let predecessor, let predItem {
                     if hasPain(predItem) { continue }                       // pain holds
                     if predecessor.status == .completed && predecessor.countsAsPerformance {
                         let performed = CoachingEngine.workingSetIndices(for: predItem)
                         if performed.isEmpty {
-                            outcome = rule2(for: item, target: target, meso: meso, why: missedWhy("the \(dayText(predecessor.date)) session had no performed sets"),
+                            outcome = rule2(for: item, target: target, meso: meso, why: "the \(dayText(predecessor.date)) session had no performed sets",
                                             completed: completed, now: now, ctx: ctx)
                         } else if CoachingEngine.hasSufficientPrimaryEvidence(predItem) {
                             // Carry-forward owns a target that has a load. One still at 0 was never written (the plan the coach judged
@@ -257,7 +248,7 @@ enum PlaceholderRefresh {
                                               "Held at \(compact(held, ctx)) from \(dayText(predecessor.date)): \(count) of \(planned) planned sets were performed."))
                         } else { continue }
                     } else if predecessor.date < today && predecessor.status != .inProgress {
-                        outcome = rule2(for: item, target: target, meso: meso, why: missedWhy("the \(dayText(predecessor.date)) session was missed"),
+                        outcome = rule2(for: item, target: target, meso: meso, why: "the \(dayText(predecessor.date)) session was missed",
                                         completed: completed, now: now, ctx: ctx)
                     } else { continue }                                     // upcoming or in progress: not yet decided
                 } else {
@@ -466,7 +457,7 @@ enum PlaceholderRefresh {
             $0.date < target.date && SessionDayLabelMatcher.matches($0.dayLabel, target.dayLabel)
                 && ($0.meso?.persistentModelID == target.meso?.persistentModelID || $0.date >= cutoff)
         }.sorted { $0.date > $1.date }
-        if let o = derive(for: item, from: sameDay, crossDay: false, why: why, ctx: ctx) { return o }
+        if let o = derive(for: item, from: sameDay, crossDay: false, why: why, ctx: ctx, block: target.meso?.persistentModelID) { return o }
 
         // Another day's session is evidence only when this day has never done the exercise: with history of its own, the day keeps
         // the load its own sessions wrote (a converted block's Lower B calf raise is not re-estimated from Lower A).
@@ -478,7 +469,7 @@ enum PlaceholderRefresh {
             s.date < target.date && s.meso?.persistentModelID == meso.persistentModelID
                 && (calendar.dateComponents([.day], from: calendar.startOfDay(for: s.date), to: targetDay).day ?? Int.max) <= windowDays
         }.sorted { $0.date > $1.date }
-        if let o = derive(for: item, from: otherDays, crossDay: true, why: why, ctx: ctx) { return o }
+        if let o = derive(for: item, from: otherDays, crossDay: true, why: why, ctx: ctx, block: target.meso?.persistentModelID) { return o }
 
         // (iii)
         if isZeroTarget(item) {
@@ -498,7 +489,10 @@ enum PlaceholderRefresh {
 
     /// The estimate, else the hold, over `candidates` (most recent first). nil when neither found a source (the caller goes on to
     /// the next lookup); `.leave` when a pain flag or a degenerate e1RM stops the rule.
-    private static func derive(for item: SessionItem, from candidates: [Session], crossDay: Bool, why: String, ctx: Context) -> Outcome? {
+    private static func derive(for item: SessionItem, from candidates: [Session], crossDay: Bool, why: String, ctx: Context, block: PersistentIdentifier?) -> Outcome? {
+        // A source from before this block may fill an empty load only: for a target that has a load it is not evidence at all (skipped over).
+        let hasLoad = currentLoad(item) > 0
+        func beforeThisBlock(_ s: Session) -> Bool { requiresInBlockSource && hasLoad && s.meso?.persistentModelID != block }
         let canonical = ExerciseCatalog.canonicalExerciseId(for: item.exerciseId)
         let repMin = item.repMin ?? item.targetReps
         func source(in s: Session) -> SessionItem? {
@@ -508,6 +502,7 @@ enum PlaceholderRefresh {
         // Estimate: a source set of 12 reps or fewer, for a target whose repMin is 12 or less.
         if repMin <= maxEstimatedTargetRepMin {
             for s in candidates {
+                if beforeThisBlock(s) { continue }
                 guard let src = source(in: s) else { continue }
                 let rows = WorkingSetFilter.workingRows(of: src).filter { $0.reps <= maxSourceReps }
                 guard !rows.isEmpty else { continue }
@@ -556,6 +551,7 @@ enum PlaceholderRefresh {
         // lowered by a hold.
         let current = currentLoad(item)
         for s in candidates {
+            if beforeThisBlock(s) { continue }
             guard let src = source(in: s) else { continue }
             let rows = WorkingSetFilter.workingRows(of: src).filter { $0.reps > maxSourceReps }
             guard !rows.isEmpty else { continue }
