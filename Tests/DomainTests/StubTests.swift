@@ -4533,6 +4533,84 @@ final class ZeroPlannedLoadTests: XCTestCase {
     }
 }
 
+// MARK: - In-session swap: the Load field follows the re-seeded load
+
+@MainActor
+final class SwapLoadFieldTests: XCTestCase {
+    private var keep: [ModelContainer] = []
+
+    /// A planned Upper A with `from` (3 sets planned at 100), and one completed session yesterday of another day with `historyLift` at `historyLoad`.
+    private func makeSession(from: String = "bench_press", historyLift: String?, historyLoad: Double = 80) throws -> (ModelContext, Session, SessionItem) {
+        let c = try ModelContainer(for: AppSchema.makeSchema(), configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none))
+        keep.append(c)
+        let ctx = ModelContext(c)
+        let cal = Calendar.current
+        let item = SessionItem(order: 1, exerciseId: from, targetReps: 8, targetSets: 3, targetRIR: 2, suggestedLoad: 100)
+        item.plannedLoadsBySet = [100, 100, 100]
+        let session = Session(date: cal.date(byAdding: .day, value: 1, to: Date())!, status: .planned, weekIndex: 1, dayLabel: "Upper A", items: [item])
+        ctx.insert(session)
+        if let historyLift {
+            let h = SessionItem(order: 1, exerciseId: historyLift, targetReps: 8, targetSets: 3, targetRIR: 2, suggestedLoad: historyLoad)
+            h.plannedLoadsBySet = [historyLoad, historyLoad, historyLoad]
+            h.actualReps = [8, 8, 8]; h.actualLoads = [historyLoad, historyLoad, historyLoad]; h.actualRIRs = [2, 2, 2]
+            let past = Session(date: cal.date(byAdding: .day, value: -1, to: Date())!, status: .completed, weekIndex: 1, dayLabel: "Lower B", items: [h])
+            ctx.insert(past)
+        }
+        try ctx.save()
+        return (ctx, session, item)
+    }
+
+    private func catalog(_ id: String) throws -> CatalogExercise { try XCTUnwrap(ExerciseCatalog.all.first { $0.id == id }) }
+
+    func test_swapToALiftWithHistoryOnAnotherDay_fieldShowsThatLoad_andLogSavesIt() throws {
+        let (ctx, session, item) = try makeSession(historyLift: "close_grip_bench_press", historyLoad: 80)
+        let vm = SessionScreenViewModel(session: session)
+        vm.swapExercise(at: 0, with: try catalog("close_grip_bench_press"), context: ctx)
+        vm.persist(using: ctx)
+        let ex = vm.exercises[0]
+        // exactly what a normal open shows for a planned working set at that load
+        let normalOpen = UISessionSet(index: 1, exerciseId: ex.exerciseId, plannedLoad: 80, plannedReps: 8, plannedRIR: 2, emptyLoadWhenUnplanned: true)
+        XCTAssertEqual(ex.sets.count, 4, "3 planned sets + the extra row")
+        for set in ex.sets.prefix(3) {
+            XCTAssertEqual(set.plannedLoad, 80)
+            XCTAssertEqual(set.actualLoadText, normalOpen.actualLoadText)
+            XCTAssertEqual(set.actualLoadText, "80")
+        }
+        // no entry is needed: Log saves the shown load
+        vm.handleSetLogged(exerciseID: ex.id, setIndex: 1, context: ctx)
+        XCTAssertEqual(vm.exercises[0].sets[0].status, .completed)
+        XCTAssertEqual(item.actualLoads.first, 80)
+    }
+
+    func test_swapToALiftWithNoHistory_fieldIsEmpty_entryRequired_andLogRefusesZero() throws {
+        let (ctx, session, item) = try makeSession(historyLift: nil)
+        let vm = SessionScreenViewModel(session: session)
+        vm.swapExercise(at: 0, with: try catalog("seated_cable_row"), context: ctx)
+        vm.persist(using: ctx)
+        let ex = vm.exercises[0]
+        for set in ex.sets.prefix(3) {
+            XCTAssertEqual(set.actualLoadText, "")
+            XCTAssertTrue(set.requiresLoadEntry)
+            XCTAssertLessThanOrEqual(set.plannedLoad, 0)
+        }
+        vm.handleSetLogged(exerciseID: ex.id, setIndex: 1, context: ctx)
+        XCTAssertEqual(vm.exercises[0].sets[0].status, .notStarted, "Log refuses with no load")
+        XCTAssertNil(item.actualReps.first { $0 > 0 }, "nothing was saved, so no 0 load either")
+        XCTAssertNil(item.actualLoads.first { $0 > 0 })
+    }
+
+    func test_swapToABodyweightLift_isUnchanged() throws {
+        let (ctx, session, _) = try makeSession(historyLift: nil)
+        let vm = SessionScreenViewModel(session: session)
+        vm.swapExercise(at: 0, with: try catalog("push_up"), context: ctx)
+        for set in vm.exercises[0].sets {
+            XCTAssertEqual(set.actualLoadText, "0")
+            XCTAssertFalse(set.requiresLoadEntry)
+            XCTAssertEqual(set.plannedLoad, 0)
+        }
+    }
+}
+
 // MARK: - Reduced session (illness): the plan holds; the day is evidence of nothing
 
 @MainActor

@@ -2273,6 +2273,11 @@ final class SessionScreenViewModel: ObservableObject {
             for i in exercise.sets.indices {
                 exercise.sets[i].plannedLoad = recentLoad
                 exercise.sets[i].plannedLoadText = formatLoad(recentLoad)
+                // A planned working set shows the load in its Load field, as a normal open does (UISessionSet.init); without this
+                // the field stays empty while Log would save the planned load. Extra rows keep their "0".
+                if exercise.sets[i].requiresLoadEntry {
+                    exercise.sets[i].actualLoadText = LoadFormatter(unit: loadUnit).oneDecimal(recentLoad)
+                }
             }
         }
 
