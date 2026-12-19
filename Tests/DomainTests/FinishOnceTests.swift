@@ -289,3 +289,239 @@ final class FinishOnceTests: XCTestCase {
         XCTAssertEqual(try histories(f.container, for: f.today).count, 0)
     }
 }
+
+// MARK: - Finish once on a real backup (Mark's Dec 18 18:16 backup: the Dec 19 Legs A, week 2 of the wave block), clock pinned to Dec 19 2026
+
+/// TEST_RUNNER_EP_FINISH_1218: the backup. Each test restores it (completion flags cleared), launches on Dec 19 at 07:00, logs every planned set of
+/// the Dec 19 Legs A at its planned load and planned reps through the session view model (RIR left as the row leaves it) with the clock at 18:00,
+/// then finishes (or does not) the way the scenario says. "Before" is the store after the last set is logged; every table compares against it.
+@MainActor
+final class FinishOnceRealBackupTests: XCTestCase {
+    private let cal = Calendar.current
+    private var keep: [ModelContainer] = []
+
+    private func at(_ y: Int, _ m: Int, _ d: Int, _ h: Int, _ min: Int = 0) -> Date {
+        cal.date(from: DateComponents(year: y, month: m, day: d, hour: h, minute: min))!
+    }
+    private var morning: Date { at(2026, 12, 19, 7) }
+    private var workEnd: Date { at(2026, 12, 19, 18) }
+    private var finishTap: Date { at(2026, 12, 19, 18, 5) }
+
+    private func pin(_ now: Date) { SessionScreenViewModel.clock = { now }; PlaceholderRefresh.clock = { now } }
+
+    private struct Change: Equatable { let key: String; let row: String }   // key: session/item/field; row: the printed line
+    private struct Run {
+        let container: ModelContainer, ctx: ModelContext, session: Session, vm: SessionScreenViewModel
+        let before: [String: Any], historiesBefore: Int, sessionId: String
+    }
+
+    override func setUpWithError() throws {
+        guard let path = ProcessInfo.processInfo.environment["EP_FINISH_1218"], FileManager.default.fileExists(atPath: path) else {
+            throw XCTSkip("set TEST_RUNNER_EP_FINISH_1218")
+        }
+        let sandbox = DefaultsSandbox()
+        addTeardownBlock { sandbox.restore(); SessionScreenViewModel.clock = { Date() }; PlaceholderRefresh.clock = { Date() } }
+    }
+
+    private var path: String { ProcessInfo.processInfo.environment["EP_FINISH_1218"]! }
+
+    /// Restore, the Dec 19 morning launch, then every planned set logged at 18:00. Returns the store as it stands after the last set.
+    private func start() throws -> Run {
+        for k in UserDefaults.standard.dictionaryRepresentation().keys where k.hasSuffix(".completed") { UserDefaults.standard.removeObject(forKey: k) }
+        let c = try ModelContainer(for: AppSchema.makeSchema(), configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none))
+        keep.append(c)
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: c)
+        pin(morning)
+        StartupBackfills.run(using: c)
+        let afterLaunch = try export(c)
+
+        let ctx = ModelContext(c)
+        let day = at(2026, 12, 19, 0)
+        let session = try XCTUnwrap(ctx.fetch(FetchDescriptor<Session>()).first {
+            $0.dayLabel == "Legs A" && cal.isDate($0.date, inSameDayAs: day) && $0.status == .planned
+        }, "the Dec 19 Legs A is planned")
+        XCTAssertEqual(session.weekIndex, 2)
+        pin(workEnd)
+        let vm = SessionScreenViewModel(session: session)
+        let rows = vm.exercises.flatMap { ex in ex.sets.filter { ex.isPlannedRow($0) }.map { (ex.id, ex.name, $0.index, $0.plannedLoadText, $0.plannedReps) } }
+        for (id, name, index, load, reps) in rows {
+            print("FINISH| log \(name) set \(index): \(load) x \(reps)")
+            vm.updateActualLoad(exerciseID: id, setIndex: index, text: load)
+            vm.updateActualReps(exerciseID: id, setIndex: index, text: "\(reps)")
+            vm.handleSetLogged(exerciseID: id, setIndex: index, context: ctx)
+        }
+        XCTAssertTrue(vm.isSessionComplete, "every planned row is logged")
+        let before = try export(c)
+        let logging = changes(afterLaunch, before, excluding: session.id!.uuidString)
+        print("FINISH| logging the sets changed \(logging.count) field(s) outside the Dec 19 session")
+        for l in logging { print("FINISH|   logging: \(l.row)") }
+        XCTAssertEqual(logging.map(\.row), [], "logging sets carries nothing forward")
+        XCTAssertEqual(try savedStatus(c, session.id!), .inProgress)
+        return Run(container: c, ctx: ctx, session: session, vm: vm, before: before, historiesBefore: try histories(c).count, sessionId: session.id!.uuidString)
+    }
+
+    private func export(_ c: ModelContainer) throws -> [String: Any] { try BackupTestSupport.exportJSON(ModelContext(c)) }
+    private func histories(_ c: ModelContainer) throws -> [SessionHistory] { try ModelContext(c).fetch(FetchDescriptor<SessionHistory>()) }
+    private func savedStatus(_ c: ModelContainer, _ id: UUID) throws -> SessionStatus? { try ModelContext(c).fetch(FetchDescriptor<Session>()).first { $0.id == id }?.status }
+    private func savedSession(_ c: ModelContainer, _ id: String) throws -> Session { try XCTUnwrap(ModelContext(c).fetch(FetchDescriptor<Session>()).first { $0.id?.uuidString == id }) }
+
+    private static let iso: ISO8601DateFormatter = ISO8601DateFormatter()
+    private func localDay(_ s: Any?) -> String {
+        guard let t = s as? String, let d = Self.iso.date(from: t) else { return "\(s ?? "-")" }
+        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd EEE"; return f.string(from: d)
+    }
+    private func flat(_ v: Any, _ path: String, _ out: inout [String: String]) {
+        if let d = v as? [String: Any] { for (k, x) in d { flat(x, path.isEmpty ? k : path + "." + k, &out) } }
+        else if let a = v as? [Any] { out[path] = "[" + a.map { "\($0)" }.joined(separator: ", ") + "]" }
+        else { out[path] = "\(v)" }
+    }
+
+    /// Every field that differs, per session and item, `updatedAt` aside. `excluding`: a session reported on its own.
+    private func changes(_ a: [String: Any], _ z: [String: Any], excluding: String? = nil, only: String? = nil) -> [Change] {
+        func byId(_ r: [String: Any]) -> [String: [String: Any]] {
+            Dictionary(uniqueKeysWithValues: ((r["sessions"] as? [[String: Any]]) ?? []).compactMap { s in (s["id"] as? String).map { ($0, s) } })
+        }
+        let sa = byId(a), sz = byId(z)
+        var out: [Change] = []
+        for id in Set(sa.keys).union(sz.keys).sorted(by: { (sa[$0]?["date"] as? String ?? "") < (sa[$1]?["date"] as? String ?? "") }) {
+            if let excluding, id == excluding { continue }
+            if let only, id != only { continue }
+            guard let x = sa[id], let y = sz[id] else { out.append(Change(key: id, row: "session \(id) \(sa[id] == nil ? "appeared" : "disappeared")")); continue }
+            let head = "\(localDay(x["date"])) W\(x["weekInMeso"] ?? "?") \(x["dayLabel"] ?? "?") [\(x["statusRaw"] ?? "?")]"
+            var fx: [String: String] = [:], fy: [String: String] = [:]
+            var xs = x, ys = y; xs.removeValue(forKey: "items"); ys.removeValue(forKey: "items")
+            flat(xs, "", &fx); flat(ys, "", &fy)
+            for f in Set(fx.keys).union(fy.keys).sorted() where !f.hasSuffix("updatedAt") && fx[f] != fy[f] {
+                out.append(Change(key: "\(id)/\(f)", row: "\(head) | session | \(f) | \(fx[f] ?? "-") -> \(fy[f] ?? "-")"))
+            }
+            let ix = Dictionary(uniqueKeysWithValues: ((x["items"] as? [[String: Any]]) ?? []).compactMap { i in (i["id"] as? String).map { ($0, i) } })
+            let iy = Dictionary(uniqueKeysWithValues: ((y["items"] as? [[String: Any]]) ?? []).compactMap { i in (i["id"] as? String).map { ($0, i) } })
+            for iid in Set(ix.keys).union(iy.keys).sorted(by: { (ix[$0]?["order"] as? Int ?? 99) < (ix[$1]?["order"] as? Int ?? 99) }) {
+                var gx: [String: String] = [:], gy: [String: String] = [:]
+                if let i = ix[iid] { flat(i, "", &gx) }; if let i = iy[iid] { flat(i, "", &gy) }
+                let name = (ix[iid] ?? iy[iid])?["exerciseNameSnapshot"] as? String ?? (ix[iid] ?? iy[iid])?["exerciseId"] as? String ?? iid
+                for f in Set(gx.keys).union(gy.keys).sorted() where !f.hasSuffix("updatedAt") && gx[f] != gy[f] {
+                    out.append(Change(key: "\(id)/\(iid)/\(f)", row: "\(head) | \(name) | \(f) | \(gx[f] ?? "-") -> \(gy[f] ?? "-")"))
+                }
+            }
+        }
+        return out
+    }
+    private func isLoad(_ c: Change) -> Bool {
+        let f = c.key.split(separator: "/").last.map(String.init) ?? ""
+        return f.hasPrefix("suggestedLoad") || f.hasPrefix("plannedLoadsBySet") || f.hasPrefix("nextSuggestedLoad")
+    }
+    private func table(_ title: String, _ cs: [Change], own: [Change], histories: (Int, Int)) {
+        print("FINISH| ==== \(title): \(cs.count) change(s) outside the Dec 19 session; history rows \(histories.0) -> \(histories.1)")
+        print("FINISH|   date W label [status] | item | field | before -> after")
+        for c in cs { print("FINISH|   \(c.row)") }
+        print("FINISH|   -- the Dec 19 session itself (\(own.count)):")
+        for c in own { print("FINISH|   \(c.row)") }
+    }
+
+    /// The sessions a change is in, as "yyyy-MM-dd EEE W? label".
+    private func sessionsTouched(_ cs: [Change]) -> Set<String> { Set(cs.map { String($0.row.split(separator: "|").first ?? "").trimmingCharacters(in: .whitespaces) }) }
+    private func jan2LegsA(_ before: [String: Any]) throws -> [String: Any] {
+        try XCTUnwrap(((before["sessions"] as? [[String: Any]]) ?? []).first { ($0["dayLabel"] as? String) == "Legs A" && localDay($0["date"]).hasPrefix("2027-01-02") })
+    }
+
+    /// Scenario 1, also every other scenario's control: finish with no recap choices.
+    private func normal() throws -> (run: Run, other: [Change]) {
+        let r = try start()
+        pin(finishTap)
+        try FinishOnceSupport.finish(r.vm, r.ctx, recap: r.vm.buildRecap(using: r.ctx))
+        let after = try export(r.container)
+        return (r, changes(r.before, after, excluding: r.sessionId))
+    }
+
+    func test_1_normalFinish_changesOnlyTheJan2LegsA_andAddsOneHistoryRow() throws {
+        let (r, other) = try normal()
+        let after = try export(r.container)
+        let h = try histories(r.container)
+        table("1 Normal finish", other, own: changes(r.before, after, only: r.sessionId), histories: (r.historiesBefore, h.count))
+        XCTAssertEqual(try savedStatus(r.container, r.session.id!), .completed)
+        XCTAssertEqual(h.count, r.historiesBefore + 1)
+        XCTAssertEqual(h.filter { $0.sessionId == r.session.id }.count, 1)
+        let jan2 = try jan2LegsA(r.before)
+        XCTAssertFalse(other.isEmpty, "the finish carries forward")
+        XCTAssertEqual(Set(other.map { String($0.key.split(separator: "/")[0]) }), [jan2["id"] as! String], "only the Jan 2 Legs A changes: \(sessionsTouched(other))")
+    }
+
+    func test_2_reducedOnTheFinishSheet_changesNoPlannedLoadAnywhere() throws {
+        let r = try start()
+        pin(finishTap)
+        r.vm.setReduced(true, using: r.ctx)               // the Finish sheet's offer
+        try FinishOnceSupport.finish(r.vm, r.ctx, recap: r.vm.buildRecap(using: r.ctx))
+        let after = try export(r.container)
+        let other = changes(r.before, after, excluding: r.sessionId), own = changes(r.before, after, only: r.sessionId)
+        table("2 Reduced on the finish sheet", other, own: own, histories: (r.historiesBefore, try histories(r.container).count))
+        XCTAssertEqual(try savedStatus(r.container, r.session.id!), .completed)
+        XCTAssertEqual(try histories(r.container).count, r.historiesBefore + 1)
+        XCTAssertEqual((other + own).filter(isLoad).map(\.row), [], "reduced: no planned load changes anywhere")
+    }
+
+    func test_3_walkAway_sameDayLaunchLeavesItInProgress_nextDayLaunchFinishesItAsScenario1() throws {
+        let control = try normal().other
+
+        let r = try start()
+        pin(at(2026, 12, 19, 21))                          // walked away; the app opens again that evening
+        StartupBackfills.run(using: r.container)
+        let evening = try export(r.container)
+        let sameDay = changes(r.before, evening)
+        table("3a Walk away, launch Dec 19 21:00", sameDay.filter { !$0.key.hasPrefix(r.sessionId) }, own: sameDay.filter { $0.key.hasPrefix(r.sessionId) }, histories: (r.historiesBefore, try histories(r.container).count))
+        XCTAssertEqual(try savedStatus(r.container, r.session.id!), .inProgress)
+        XCTAssertEqual(try histories(r.container).count, r.historiesBefore)
+        XCTAssertEqual(sameDay.map(\.row), [], "the same-day launch changes nothing")
+
+        pin(at(2026, 12, 20, 7))                           // the next morning
+        StartupBackfills.run(using: r.container)
+        let next = try export(r.container)
+        let other = changes(r.before, next, excluding: r.sessionId)
+        table("3b Walk away, launch Dec 20 07:00", other, own: changes(r.before, next, only: r.sessionId), histories: (r.historiesBefore, try histories(r.container).count))
+        let s = try savedSession(r.container, r.sessionId)
+        XCTAssertEqual(s.status, .completed)
+        XCTAssertTrue(cal.isDate(s.date, inSameDayAs: workEnd), "dated Dec 19, the day of the work: \(s.date)")
+        XCTAssertEqual(s.completedAt, workEnd)
+        let h = try histories(r.container)
+        XCTAssertEqual(h.count, r.historiesBefore + 1)
+        XCTAssertEqual(h.filter { $0.sessionId == s.id }.count, 1)
+        XCTAssertEqual(h.first { $0.sessionId == s.id }.map { cal.isDate($0.date, inSameDayAs: workEnd) }, true)
+        let onlyIn3 = other.filter { c in !control.contains(c) }, onlyIn1 = control.filter { c in !other.contains(c) }
+        print("FINISH|   3b vs 1: \(onlyIn3.count) change(s) only in 3b, \(onlyIn1.count) only in 1")
+        for c in onlyIn3 { print("FINISH|   only in 3b: \(c.row)") }
+        for c in onlyIn1 { print("FINISH|   only in 1:  \(c.row)") }
+        XCTAssertEqual(other.map(\.row), control.map(\.row), "the launch pass finishes it with scenario 1's planned changes")
+    }
+
+    func test_4_overrideReasonInTheRecap_holdsThatLiftsJan2Load_othersMatchScenario1() throws {
+        let control = try normal()
+        let jan2 = try jan2LegsA(control.run.before)
+        let jan2Id = jan2["id"] as! String
+        let jan2Items = (jan2["items"] as? [[String: Any]]) ?? []
+        // The lift: the first (by order) whose Jan 2 load scenario 1 changes.
+        let changedLoad = control.other.filter(isLoad)
+        let lift = try XCTUnwrap(jan2Items.sorted { ($0["order"] as? Int ?? 0) < ($1["order"] as? Int ?? 0) }.first { i in
+            changedLoad.contains { $0.key.hasPrefix("\(jan2Id)/\(i["id"] as! String)/") }
+        }, "scenario 1 changes at least one Jan 2 load")
+        let exerciseId = lift["exerciseId"] as! String, liftItemId = lift["id"] as! String
+
+        let r = try start()
+        pin(finishTap)
+        let recap = r.vm.buildRecap(using: r.ctx)                        // the recap is on screen
+        let source = try XCTUnwrap(r.session.items.first { $0.exerciseId == exerciseId })
+        // The recap's own condition for showing the "went lighter" row (SessionRecapSheet.itemsNeedingPrompt).
+        let offered = recap.exercises.compactMap(\.sessionItem).filter { i in
+            i.suggestedLoad > 0 && i.actualLoads.filter { $0 > 0 && $0 < i.suggestedLoad * 0.85 }.count >= 2
+        }.map(\.exerciseId)
+        print("FINISH| 4: the recap offers a load-override reason for \(offered.isEmpty ? "no lift" : offered.joined(separator: ", ")); chosen: \(lift["exerciseNameSnapshot"] ?? exerciseId) (Joint tenderness)")
+        source.loadOverrideReason = .jointTenderness                       // LoadOverridePromptRow's write
+        try FinishOnceSupport.finish(r.vm, r.ctx, recap: recap)            // Done
+        let after = try export(r.container)
+        let other = changes(r.before, after, excluding: r.sessionId)
+        table("4 Override reason on \(lift["exerciseNameSnapshot"] ?? exerciseId)", other, own: changes(r.before, after, only: r.sessionId), histories: (r.historiesBefore, try histories(r.container).count))
+        let liftPrefix = "\(jan2Id)/\(liftItemId)/"
+        XCTAssertEqual(other.filter { $0.key.hasPrefix(liftPrefix) && isLoad($0) }.map(\.row), [], "the lift's Jan 2 load is held")
+        XCTAssertEqual(other.filter { !$0.key.hasPrefix(liftPrefix) }.map(\.row), control.other.filter { !$0.key.hasPrefix(liftPrefix) }.map(\.row),
+                       "every other change matches scenario 1")
+    }
+}
