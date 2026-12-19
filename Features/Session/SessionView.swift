@@ -1855,8 +1855,8 @@ final class SessionScreenViewModel: ObservableObject {
                 return set.plannedLoad
             }()
 
-            // The session starts when its first working set is logged; stamped once, never overwritten.
-            session.stampStartIfNeeded()
+            // The session starts when its first working set is logged; stamped once, never overwritten. The same clock as `completedAt`.
+            session.stampStartIfNeeded(Self.clock())
 
             // 1) Update UI state
             set.actualReps = reps
@@ -1917,6 +1917,7 @@ final class SessionScreenViewModel: ObservableObject {
                         waveRaw: matchingItem.waveRaw,
                         repMin: matchingItem.repMin ?? matchingItem.targetReps,
                         allSessions: allSessionsForRec,
+                        referenceDate: Self.clock(),
                         ratingsUninformative: recRatingsUninformative
                     )
                     // Project the SAME next session the write-back writes to, so the
@@ -1949,9 +1950,10 @@ final class SessionScreenViewModel: ObservableObject {
                         repMax: recTargetItem.repMax ?? recTargetItem.targetReps,
                         currentWaveRaw: recTargetItem.waveRaw,
                         allSessions: allSessionsForRec,
-                        activeMesoSessionIDs: LoadProjectionService.activeMesoSessionIDs(from: context),
+                        activeMesoSessionIDs: LoadProjectionService.activeMesoSessionIDs(from: context, now: Self.clock()),
                         loadIncrement: recLoadIncrement,
                         unit: recUnit,
+                        referenceDate: Self.clock(),
                         bodyWeight: recProfile?.bodyWeight,
                         customExercises: recCustomExercises,
                         ratingsUninformative: recRatingsUninformative
@@ -2681,7 +2683,7 @@ final class SessionScreenViewModel: ObservableObject {
         // into it or moves a set count for it again.
         if session.status == .completed {
             let planMemory = PlanMemoryEngine(context: context)
-            planMemory.carryForwardPlans(from: session, adoptBaseline: false, regulateVolume: false)
+            planMemory.carryForwardPlans(from: session, adoptBaseline: false, regulateVolume: false, now: Self.clock())
             // Stale placeholder loads (incomplete or missing evidence in a chain): the same rule as the startup backfill.
             PlaceholderRefresh.afterCompletion(in: context)
         }
@@ -2924,7 +2926,7 @@ final class SessionScreenViewModel: ObservableObject {
         // Carry-forward, with the session's final answers. The first finish may adopt a baseline and regulate volume; finishing again
         // never does. A session that was completed already had this pass at its last save (`persist`), as before.
         if !wasCompleted {
-            PlanMemoryEngine(context: context).carryForwardPlans(from: session, adoptBaseline: firstFinish, regulateVolume: firstFinish)
+            PlanMemoryEngine(context: context).carryForwardPlans(from: session, adoptBaseline: firstFinish, regulateVolume: firstFinish, now: Self.clock())
             // Stale placeholder loads (incomplete or missing evidence in a chain): the same rule as the startup backfill.
             PlaceholderRefresh.afterCompletion(in: context)
         }

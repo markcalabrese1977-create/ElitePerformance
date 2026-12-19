@@ -32,7 +32,8 @@ struct PlanMemoryEngine {
         let activeMesoIDs: Set<PersistentIdentifier>
     }
 
-    func loadPolicyInputs() -> LoadPolicyInputs {
+    /// `now`: the moment the 4-week projection window ends (the caller's clock; tests pin it).
+    func loadPolicyInputs(now: Date = Date()) -> LoadPolicyInputs {
         let profile = try? context.fetch(FetchDescriptor<UserProfile>()).first
         return LoadPolicyInputs(
             profile: profile,
@@ -41,7 +42,7 @@ struct PlanMemoryEngine {
             bodyWeight: profile?.bodyWeight,
             customExercises: (try? context.fetch(FetchDescriptor<CustomExercise>())) ?? [],
             progressionEnabled: (try? context.fetch(FetchDescriptor<User>()).first?.progressionEnabled) ?? true,
-            activeMesoIDs: LoadProjectionService.activeMesoSessionIDs(from: context)
+            activeMesoIDs: LoadProjectionService.activeMesoSessionIDs(from: context, now: now)
         )
     }
 
@@ -56,10 +57,10 @@ struct PlanMemoryEngine {
     /// `regulateVolume`: whether the volume signal may move the target's set count. The signal is a delta on the count the target has now, so it
     /// is applied once per completion: a re-save of a session that was already completed passes false. (A target with no load, such as a
     /// bodyweight lift, still reads as unseeded after the first pass, so every re-save reached this step and took another set off.)
-    func carryForwardPlans(from session: Session, adoptBaseline: Bool = true, regulateVolume: Bool = true) {
+    func carryForwardPlans(from session: Session, adoptBaseline: Bool = true, regulateVolume: Bool = true, now: Date = Date()) {
         guard session.status == .inProgress || session.status == .completed else { return }
 
-        let inputs = loadPolicyInputs()
+        let inputs = loadPolicyInputs(now: now)
         let profile = inputs.profile
         let unit = inputs.unit
         let bodyWeight = inputs.bodyWeight
@@ -139,7 +140,8 @@ struct PlanMemoryEngine {
                     bodyWeight: bodyWeight,
                     customExercises: customExercises,
                     progressionEnabled: progressionEnabled,
-                    isProgressionExempt: isProgressionExempt
+                    isProgressionExempt: isProgressionExempt,
+                    now: now
                 )
                 continue
             }
@@ -217,6 +219,7 @@ struct PlanMemoryEngine {
                 activeMesoSessionIDs: activeMesoIDs,
                 loadIncrement: loadIncrement,
                 unit: unit,
+                referenceDate: now,
                 bodyWeight: bodyWeight,
                 customExercises: customExercises,
                 ratingsUninformative: CoachingEngine.lifterRatingsUninformative(asOf: session, allSessions: allSessions, policy: policy)
@@ -569,21 +572,22 @@ struct PlanMemoryEngine {
         bodyWeight: Double?,
         customExercises: [CustomExercise],
         progressionEnabled: Bool,
-        isProgressionExempt: Bool
+        isProgressionExempt: Bool,
+        now: Date = Date()
     ) {
         var backOff: Double?
         if case .write(let load) = propagationDecision(
             sourceItem: sourceItem, targetItem: targetItem, session: session,
             allSessions: allSessions, activeMesoIDs: activeMesoIDs, loadIncrement: loadIncrement,
             bodyWeight: bodyWeight, customExercises: customExercises,
-            progressionEnabled: progressionEnabled, isProgressionExempt: isProgressionExempt
+            progressionEnabled: progressionEnabled, isProgressionExempt: isProgressionExempt, now: now
         ) { backOff = load }
         var top: Double?
         if case .write(let load) = topPropagationDecision(
             sourceItem: sourceItem, targetItem: targetItem, session: session,
             allSessions: allSessions, activeMesoIDs: activeMesoIDs, loadIncrement: loadIncrement,
             bodyWeight: bodyWeight, customExercises: customExercises,
-            progressionEnabled: progressionEnabled, isProgressionExempt: isProgressionExempt
+            progressionEnabled: progressionEnabled, isProgressionExempt: isProgressionExempt, now: now
         ) { top = load }
         guard backOff != nil || top != nil else { return }
         Self.applyPropagatedLoad(backOff, top: top, to: targetItem)
@@ -605,7 +609,8 @@ struct PlanMemoryEngine {
         bodyWeight: Double?,
         customExercises: [CustomExercise],
         progressionEnabled: Bool,
-        isProgressionExempt: Bool
+        isProgressionExempt: Bool,
+        now: Date = Date()
     ) -> PropagationDecision {
         guard progressionEnabled else { return .skip("progression disabled") }
         guard !isProgressionExempt else { return .skip("exempt (fixed-load) exercise") }
@@ -630,6 +635,7 @@ struct PlanMemoryEngine {
             activeMesoSessionIDs: activeMesoIDs,
             loadIncrement: loadIncrement,
             unit: currentProfile()?.loadUnit ?? .lb,
+            referenceDate: now,
             bodyWeight: bodyWeight,
             customExercises: customExercises,
             ratingsUninformative: CoachingEngine.lifterRatingsUninformative(asOf: session, allSessions: allSessions, policy: policy)
@@ -685,7 +691,8 @@ struct PlanMemoryEngine {
         bodyWeight: Double?,
         customExercises: [CustomExercise],
         progressionEnabled: Bool,
-        isProgressionExempt: Bool
+        isProgressionExempt: Bool,
+        now: Date = Date()
     ) -> PropagationDecision {
         guard progressionEnabled else { return .skip("progression disabled") }
         // Fixed-load exercise: an exempt source never writes an increase anywhere.
@@ -718,6 +725,7 @@ struct PlanMemoryEngine {
             activeMesoSessionIDs: activeMesoIDs,
             loadIncrement: loadIncrement,
             unit: currentProfile()?.loadUnit ?? .lb,
+            referenceDate: now,
             bodyWeight: bodyWeight,
             customExercises: customExercises,
             ratingsUninformative: CoachingEngine.lifterRatingsUninformative(asOf: session, allSessions: allSessions, policy: policy)

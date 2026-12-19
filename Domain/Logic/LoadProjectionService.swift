@@ -419,7 +419,7 @@ enum LoadProjectionService {
 
     // MARK: - Active Meso Helper
 
-    static func activeMesoSessionIDs(from context: ModelContext) -> Set<PersistentIdentifier> {
+    static func activeMesoSessionIDs(from context: ModelContext, now: Date = Date()) -> Set<PersistentIdentifier> {
         let descriptor = FetchDescriptor<MesoBlock>()
         let blocks = (try? context.fetch(descriptor)) ?? []
         let active = blocks.first { $0.status == .active }
@@ -429,7 +429,7 @@ enum LoadProjectionService {
         // A single meso can span 10+ weeks — treating all of them as "current"
         // means the peak e1RM is taken from the wrong wave or an early week,
         // producing load suggestions that don't reflect current capacity.
-        let cutoff = Date().addingTimeInterval(-28 * 86400)
+        let cutoff = now.addingTimeInterval(-28 * 86400)
         let recent = activeSessions.filter { $0.date >= cutoff }
 
         // If nothing in the last 4 weeks (e.g. fresh restore, gap in training),

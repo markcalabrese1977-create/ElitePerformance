@@ -84,8 +84,12 @@ enum FinishOnceSupport {
 final class FinishOnceTests: XCTestCase {
     private var keep: [ModelContainer] = []
     private let cal = Calendar.current
-    /// The moment the last set is logged: today at 18:00.
-    private var workEnd: Date { cal.date(bySettingHour: 18, minute: 0, second: 0, of: Date())! }
+    /// The day every test is built on, read from the real clock ONCE per test (never again: every later time derives from it and is pinned).
+    /// TEST_RUNNER_EP_FINISH_DAY_OFFSET shifts it by whole days, to run the same tests pinned before (-1) or after (+1) the real time.
+    private let anchor: Date = Calendar.current.date(byAdding: .day,
+        value: Int(ProcessInfo.processInfo.environment["EP_FINISH_DAY_OFFSET"] ?? "") ?? 0, to: Date())!
+    /// The moment the last set is logged: the anchor day at 18:00.
+    private var workEnd: Date { cal.date(bySettingHour: 18, minute: 0, second: 0, of: anchor)! }
 
     private func pin(_ now: Date) {
         SessionScreenViewModel.clock = { now }; PlaceholderRefresh.clock = { now }
@@ -105,7 +109,7 @@ final class FinishOnceTests: XCTestCase {
         let c = try ModelContainer(for: AppSchema.makeSchema(), configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none))
         keep.append(c)
         let ctx = ModelContext(c)
-        let morning = cal.date(bySettingHour: 5, minute: 0, second: 0, of: Date())!
+        let morning = cal.date(bySettingHour: 5, minute: 0, second: 0, of: anchor)!
         let source = item(load: load), target = item(load: targetLoad)
         let today = Session(date: morning, status: .planned, weekIndex: 1, dayLabel: "Upper A", items: [source])
         ctx.insert(today)
@@ -115,16 +119,18 @@ final class FinishOnceTests: XCTestCase {
         return (ctx, today, source, target, c)
     }
 
-    /// Logs every planned set at `load` x 8, RIR 2.
+    /// Logs every planned set at `load` x 8, RIR 2, one set every 3 minutes on the pinned clock, the last at `workEnd` (so the session
+    /// starts before it ends, as a real one does), and leaves the clock pinned at `workEnd`.
     private func logAll(_ vm: SessionScreenViewModel, _ ctx: ModelContext, load: Double) {
-        for ex in vm.exercises {
-            for set in ex.sets where ex.isPlannedRow(set) {
-                vm.updateActualLoad(exerciseID: ex.id, setIndex: set.index, text: "\(Int(load))")
-                vm.updateActualReps(exerciseID: ex.id, setIndex: set.index, text: "8")
-                vm.updateActualRIR(exerciseID: ex.id, setIndex: set.index, text: "2")
-                vm.handleSetLogged(exerciseID: ex.id, setIndex: set.index, context: ctx)
-            }
+        let rows = vm.exercises.flatMap { ex in ex.sets.filter { ex.isPlannedRow($0) }.map { (ex.id, $0.index) } }
+        for (n, (id, index)) in rows.enumerated() {
+            pin(workEnd.addingTimeInterval(Double(n - (rows.count - 1)) * 180))
+            vm.updateActualLoad(exerciseID: id, setIndex: index, text: "\(Int(load))")
+            vm.updateActualReps(exerciseID: id, setIndex: index, text: "8")
+            vm.updateActualRIR(exerciseID: id, setIndex: index, text: "2")
+            vm.handleSetLogged(exerciseID: id, setIndex: index, context: ctx)
         }
+        pin(workEnd)
     }
 
     private func histories(_ container: ModelContainer, for s: Session) throws -> [SessionHistory] {
@@ -257,7 +263,7 @@ final class FinishOnceTests: XCTestCase {
     func test_allSetsLogged_appClosed_launchNextDay_isFinished_withItsHistoryRow_datedTheDayOfTheWork() throws {
         let f = try make()
         logAll(SessionScreenViewModel(session: f.today), f.ctx, load: 100)       // ...and the app is closed without Finish
-        launch(f.container, at: cal.date(byAdding: .day, value: 1, to: cal.date(bySettingHour: 7, minute: 0, second: 0, of: Date())!)!)
+        launch(f.container, at: cal.date(byAdding: .day, value: 1, to: cal.date(bySettingHour: 7, minute: 0, second: 0, of: anchor)!)!)
         let ctx = ModelContext(f.container)
         let id = f.today.id
         let s = try XCTUnwrap(ctx.fetch(FetchDescriptor<Session>()).first { $0.id == id })
