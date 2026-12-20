@@ -6163,3 +6163,38 @@ final class PreparedWaveProgramTests: XCTestCase {
         XCTAssertTrue(ids.isDisjoint(with: left), "every hidden session is gone after activation")
     }
 }
+
+// MARK: - Program tab: the order of a week's rows
+
+@MainActor
+final class ProgramWeekOrderTests: XCTestCase {
+    private let cal = Calendar.current
+    private let monday = Calendar.current.date(from: DateComponents(year: 2030, month: 1, day: 7, hour: 6))!
+    private func day(_ n: Int) -> Date { cal.date(byAdding: .day, value: n, to: monday)! }
+
+    func test_aSessionMovedLaterInItsWeek_listsByDate_andKeepsItsDayLabel() throws {
+        let c = try BackupTestSupport.makeContainer()
+        let ctx = ModelContext(c)
+        let meso = MesoBlock(name: "Order", startDate: monday, status: .active, totalWeeks: 4)
+        ctx.insert(meso)
+        let a = Session(date: day(0), weekIndex: 1, dayLabel: "Upper A", programIndex: 1)
+        let b = Session(date: day(2), weekIndex: 1, dayLabel: "Lower A", programIndex: 2)
+        let d = Session(date: day(4), weekIndex: 1, dayLabel: "Upper B", programIndex: 3)
+        for s in [a, b, d] { ctx.insert(s); s.meso = meso }
+        try ctx.save()
+
+        a.date = day(5)                                   // moved from Monday to Saturday; week and programIndex stay
+        XCTAssertEqual(ProgramWeekOrder.rows([a, b, d]).map(\.dayLabel), ["Lower A", "Upper B", "Upper A"], "rows list by date")
+        XCTAssertEqual(ProgramWeekOrder.rows([d, a, b]).map(\.dayLabel), ["Lower A", "Upper B", "Upper A"], "whatever order they come in")
+        XCTAssertEqual(a.dayNumberInWeek, 1, "the row label stays the program's: still D1")
+        XCTAssertEqual(ProgramWeekOrder.program([a, b, d]).map(\.dayLabel), ["Upper A", "Lower A", "Upper B"], "the header's order is the program's")
+    }
+
+    func test_theSameDate_fallsBackToProgramIndex_andAMissingIndexSortsLast() {
+        let noIndex = Session(date: day(1), weekIndex: 1, dayLabel: "Extra")
+        let second = Session(date: day(1), weekIndex: 1, dayLabel: "Second", programIndex: 5)
+        let first = Session(date: day(1), weekIndex: 1, dayLabel: "First", programIndex: 4)
+        let earlier = Session(date: day(0), weekIndex: 1, dayLabel: "Earlier", programIndex: 9)
+        XCTAssertEqual(ProgramWeekOrder.rows([noIndex, second, first, earlier]).map(\.dayLabel), ["Earlier", "First", "Second", "Extra"])
+    }
+}
