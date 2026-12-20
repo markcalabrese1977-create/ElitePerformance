@@ -294,6 +294,28 @@ final class FinishOnceTests: XCTestCase {
         XCTAssertEqual(try savedStatus(f.container, of: f.today), .inProgress, "one of three sets logged: not auto-finished")
         XCTAssertEqual(try histories(f.container, for: f.today).count, 0)
     }
+
+    // Finishing again rewrites the history row's exercises: the old rows are deleted, never left in the store with no parent.
+
+    func test_finishThenFinishAgainTwice_everyHistoryExerciseRowInTheStoreIsAttached() throws {
+        let f = try make()
+        let vm = SessionScreenViewModel(session: f.today)
+        logAll(vm, f.ctx, load: 100)
+        try FinishOnceSupport.finish(vm, f.ctx)
+        for _ in 0..<2 {
+            // Complete on a session opened already finished: a new screen on the completed session, then Done.
+            let again = SessionScreenViewModel(session: f.today)
+            XCTAssertTrue(again.isSessionComplete)
+            try FinishOnceSupport.finish(again, f.ctx)
+        }
+        let read = ModelContext(f.container)
+        let histories = try read.fetch(FetchDescriptor<SessionHistory>())
+        XCTAssertEqual(histories.count, 1, "finishing again rewrites the one history row")
+        let attached = histories.reduce(0) { $0 + $1.exercises.count }
+        XCTAssertEqual(attached, 1)
+        XCTAssertEqual(try read.fetchCount(FetchDescriptor<SessionHistoryExercise>()), attached,
+                       "every history-exercise row in the store belongs to a history row")
+    }
 }
 
 // MARK: - Finish once on a real backup (Mark's Dec 18 18:16 backup: the Dec 19 Legs A, week 2 of the wave block), clock pinned to Dec 19 2026
