@@ -956,11 +956,12 @@ final class EarnedVolumeCharacterizationTests: XCTestCase {
         XCTAssertEqual(item.actualReps, [8, 8, 8, 0])
         XCTAssertEqual(item.restPausePatternsBySet[3], "SKIP")
         XCTAssertTrue(vm.exercises[0].isComplete, "a skipped set counts as done for completion")
-        XCTAssertEqual(session.status, .completed)
+        XCTAssertTrue(vm.isSessionComplete, "every planned row is done: the session can be finished")
+        XCTAssertEqual(session.status, .inProgress, "the last row does not complete the session; Finish does")
         let r = CoachingEngine.recommend(for: item)
         XCTAssertEqual(r?.nextSuggestedLoad, 100)
         XCTAssertTrue(r?.message.contains("3 of 4 planned sets logged") ?? false, r?.message ?? "nil")
-        // SURPRISING: the item is complete and carry-forward ran, yet the engine treats it as
+        // SURPRISING: the item is complete (and Finish will carry it forward), yet the engine treats it as
         // incomplete (RULE 3) and withholds the bump the three primary sets earned.
     }
 }

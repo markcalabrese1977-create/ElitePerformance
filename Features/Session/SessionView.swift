@@ -277,7 +277,7 @@ struct SessionView: View {
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
 
-                // ✅ Session Complete → Recap → persistCompletion (History + Apple Health)
+                // ✅ Session Complete → Recap → finish (carry-forward + History + Apple Health)
                 Button {
                     requestFinish()
                 } label: {
@@ -422,13 +422,16 @@ struct SessionView: View {
                 readinessLine: viewModel.readinessRecapLine,
                 onDone: {
                     do {
-                        try viewModel.persistCompletion(using: modelContext, recap: recap)
+                        try viewModel.finish(using: modelContext, recap: recap)
                     } catch {
-                        print("Failed to persist completion: \(error)")
+                        print("Failed to finish the session: \(error)")
                     }
                     activeSheet = nil
-                }
+                },
+                onBack: { activeSheet = nil }      // nothing was finished: the session is still in progress
             )
+            // Finish is Done or nothing: a swipe cannot leave the recap.
+            .interactiveDismissDisabled()
 
         case .history(let exerciseId, let exerciseName):
             ExerciseHistorySheet(
@@ -1636,7 +1639,7 @@ final class SessionScreenViewModel: ObservableObject {
     var shortOnTimeSelected: Bool { session.shortOnTime == true }
     var readinessAnswered: Bool { session.readinessReasonsRaw != nil }
 
-    /// True once the lifter has finished the session (`persistCompletion`). Until then the row stays on the screen, whatever has been logged.
+    /// True once the lifter has finished the session (`finish`). Until then the row stays on the screen, whatever has been logged.
     @Published private(set) var readinessFinished = false
     /// A screen opened on a session that was already completed (History) never shows the row. Read at the first use, so a session that
     /// completes while the screen is open keeps its row until Finish.
@@ -1852,8 +1855,8 @@ final class SessionScreenViewModel: ObservableObject {
                 return set.plannedLoad
             }()
 
-            // The session starts when its first working set is logged; stamped once, never overwritten.
-            session.stampStartIfNeeded()
+            // The session starts when its first working set is logged; stamped once, never overwritten. The same clock as `completedAt`.
+            session.stampStartIfNeeded(Self.clock())
 
             // 1) Update UI state
             set.actualReps = reps
@@ -1914,6 +1917,7 @@ final class SessionScreenViewModel: ObservableObject {
                         waveRaw: matchingItem.waveRaw,
                         repMin: matchingItem.repMin ?? matchingItem.targetReps,
                         allSessions: allSessionsForRec,
+                        referenceDate: Self.clock(),
                         ratingsUninformative: recRatingsUninformative
                     )
                     // Project the SAME next session the write-back writes to, so the
@@ -1946,9 +1950,10 @@ final class SessionScreenViewModel: ObservableObject {
                         repMax: recTargetItem.repMax ?? recTargetItem.targetReps,
                         currentWaveRaw: recTargetItem.waveRaw,
                         allSessions: allSessionsForRec,
-                        activeMesoSessionIDs: LoadProjectionService.activeMesoSessionIDs(from: context),
+                        activeMesoSessionIDs: LoadProjectionService.activeMesoSessionIDs(from: context, now: Self.clock()),
                         loadIncrement: recLoadIncrement,
                         unit: recUnit,
+                        referenceDate: Self.clock(),
                         bodyWeight: recProfile?.bodyWeight,
                         customExercises: recCustomExercises,
                         ratingsUninformative: recRatingsUninformative
@@ -2550,8 +2555,6 @@ final class SessionScreenViewModel: ObservableObject {
 
     /// Push current UI state into the underlying `Session` / `SessionItem`s.
     func persist(using context: ModelContext) {
-        // A session that was already completed when this save began is history: carry-forward may read it but never writes a baseline into it.
-        let wasAlreadyCompleted = session.status == .completed
         for uiExercise in exercises {
                     guard let item = Self.sessionItem(for: uiExercise, in: session)
                     ?? session.items.first(where: { $0.exerciseId == uiExercise.exerciseId }) else {
@@ -2657,23 +2660,30 @@ final class SessionScreenViewModel: ObservableObject {
             .flatMap { $0.sets }
             .contains { $0.status == .completed }
 
-        if exercises.allSatisfy({ $0.isComplete }) {
-            session.status = .completed
-            if session.completedAt == nil {
-                let now = Self.clock()
-                session.completedAt = now
-                session.date = now
-            }
-        } else if anyLoggedSet {
+        // A save never completes a session: only `finish` does. A finished session stays completed while every planned row is done
+        // (a new unlogged set or exercise opens it again); an unfinished one is in progress, whatever has been logged.
+        let everyRowDone = exercises.allSatisfy({ $0.isComplete })
+        if everyRowDone && session.status == .completed {
+            // stays completed
+        } else if anyLoggedSet || (everyRowDone && !exercises.isEmpty) {
             session.status = .inProgress
         } else {
             session.status = .planned
         }
 
-        // ✅ Plan Memory v1 – only carry plans forward once the session is completed.
+        // When the work ended: the moment the last planned row was logged or skipped, stamped once. `finish` keeps it, so the session's
+        // date and length are those of the work, whenever Finish is tapped (or the launch pass finishes it).
+        if everyRowDone, !exercises.isEmpty, session.completedAt == nil {
+            let now = Self.clock()
+            session.completedAt = now
+            session.date = now
+        }
+
+        // A finished session saved again (an edited set, a note): it is history. Carry-forward reads it, and never writes a baseline
+        // into it or moves a set count for it again.
         if session.status == .completed {
             let planMemory = PlanMemoryEngine(context: context)
-            planMemory.carryForwardPlans(from: session, adoptBaseline: !wasAlreadyCompleted)
+            planMemory.carryForwardPlans(from: session, adoptBaseline: false, regulateVolume: false, now: Self.clock())
             // Stale placeholder loads (incomplete or missing evidence in a chain): the same rule as the startup backfill.
             PlaceholderRefresh.afterCompletion(in: context)
         }
@@ -2872,12 +2882,39 @@ final class SessionScreenViewModel: ObservableObject {
         CoachingEngine.lifterNoteDue(asOf: session, allSessions: (try? context.fetch(FetchDescriptor<Session>())) ?? [], policy: .shipped)
     }
 
-    func persistCompletion(using context: ModelContext, recap: SessionRecap) throws {
-        print("🔁 persistCompletion called – exercises: \(recap.exerciseCount), sets: \(recap.setCount), volume: \(recap.totalVolume)")
+    /// Finish: the ONE place a session becomes completed. Called by the recap's Done (after the readiness answer, the Reduced toggle and the
+    /// load-override reasons are final) and by the launch pass for a session left with every planned row done (`UnfinishedSessionAutoFinish`).
+    /// Status, the carry-forward writes and the history row go to the store in the same save.
+    /// `recap`: the one on screen; nil builds it here (the launch pass, which has no recap choices).
+    func finish(using context: ModelContext, recap shownRecap: SessionRecap? = nil) throws {
+        // Every planned row logged or skipped: the Complete button's own condition.
+        guard isSessionComplete else { return }
 
-        // Mark the underlying session as completed (first time only we set completedAt)
-        // Also update session.date to today so history and Auto+ reflect when the
-        // session was actually performed, not when it was originally seeded.
+        // 🔑 The history entry for this session, if it has one.
+        // Match on sessionId when available (stable across date changes).
+        // Fall back to date+week for legacy history entries that predate sessionId.
+        let targetSessionId = session.id
+        let dateBeforeFinish = session.date
+        let targetWeek = session.weekIndex
+        let descriptor = FetchDescriptor<SessionHistory>(
+            predicate: #Predicate<SessionHistory> { history in
+                history.sessionId == targetSessionId ||
+                (history.sessionId == nil && history.date == dateBeforeFinish && history.weekIndex == targetWeek)
+            }
+        )
+        let existing: [SessionHistory]
+        do {
+            existing = try context.fetch(descriptor)
+        } catch {
+            print("⚠️ Failed to fetch existing SessionHistory: \(error)")
+            existing = []
+        }
+
+        // Finishing again: Complete on a session opened already finished, or one opened again by Add Set / Add Exercise after its finish.
+        let wasCompleted = session.status == .completed
+        let firstFinish = !wasCompleted && existing.isEmpty
+
+        // `persist` stamped when the work ended (the last planned row). Only a session that reached this point without that stamp takes "now".
         if session.completedAt == nil {
             let now = Self.clock()
             session.completedAt = now
@@ -2885,6 +2922,16 @@ final class SessionScreenViewModel: ObservableObject {
         }
         session.status = .completed
         markReadinessFinished()       // the last answer before this point is the answer
+
+        // Carry-forward, with the session's final answers. The first finish may adopt a baseline and regulate volume; finishing again
+        // never does. A session that was completed already had this pass at its last save (`persist`), as before.
+        if !wasCompleted {
+            PlanMemoryEngine(context: context).carryForwardPlans(from: session, adoptBaseline: firstFinish, regulateVolume: firstFinish, now: Self.clock())
+            // Stale placeholder loads (incomplete or missing evidence in a chain): the same rule as the startup backfill.
+            PlaceholderRefresh.afterCompletion(in: context)
+        }
+
+        let recap = shownRecap ?? buildRecap(using: context)
 
         // Build the exercises payload for history
         let historyExercises = recap.exercises.enumerated().map { index, ex in
@@ -2898,34 +2945,11 @@ final class SessionScreenViewModel: ObservableObject {
             )
         }
 
-        // Capture scalar values for the predicate (SwiftData can't compare two key paths)
-        let targetDate = recap.date
-        let targetWeek = recap.weekIndex
-        
         let dayLabelSnapshot = session.dayLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedDayLabelSnapshot = (dayLabelSnapshot?.isEmpty == false) ? dayLabelSnapshot : nil
 
         let mesoBlockId = session.meso?.id
         let mesoBlockNameSnapshot = session.meso?.name
-
-        // 🔑 Try to find an existing history entry for this session.
-        // Match on sessionId when available (stable across date changes).
-        // Fall back to date+week for legacy history entries that predate sessionId.
-        let targetSessionId = session.id
-        let descriptor = FetchDescriptor<SessionHistory>(
-            predicate: #Predicate<SessionHistory> { history in
-                history.sessionId == targetSessionId ||
-                (history.sessionId == nil && history.date == targetDate && history.weekIndex == targetWeek)
-            }
-        )
-
-        let existing: [SessionHistory]
-        do {
-            existing = try context.fetch(descriptor)
-        } catch {
-            print("⚠️ Failed to fetch existing SessionHistory: \(error)")
-            existing = []
-        }
 
         if let existingHistory = existing.first {
             // Update the existing record instead of creating a duplicate
@@ -3860,6 +3884,8 @@ private struct ChipFlowLayout: Layout {
         /// "You flagged poor sleep — the plan didn't change for it." (nil when nothing was flagged)
         let readinessLine: String?
         let onDone: () -> Void
+        /// Leave the recap without finishing: back to the session, still in progress.
+        let onBack: () -> Void
         /// Accessibility text sizes: the stat grid and the exercise rows become label/value lines instead of columns.
         @Environment(\.dynamicTypeSize) private var typeSize
         private var isAccessibilitySize: Bool { typeSize.isAccessibilitySize }
@@ -3999,6 +4025,12 @@ private struct ChipFlowLayout: Layout {
                 .navigationTitle("Session Recap")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Back") {
+                            onBack()
+                        }
+                        .accessibilityIdentifier("recapBack")
+                    }
                     ToolbarItem(placement: .confirmationAction) {
                         Button("Done") {
                             onDone()

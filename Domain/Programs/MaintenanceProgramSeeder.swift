@@ -326,7 +326,9 @@ enum MaintenanceProgramSeeder {
             // Prefer the latest COMPLETED session so a roster/exercise-swap the
             // user made on a performed session wins over an untouched future
             // planned session (which still carries the original seed roster).
-            let completedSessions = matchingSessions.filter { $0.completedAt != nil }
+            // "Completed" is the status. `completedAt` alone is not it: a session with every planned row done carries that stamp
+            // (when the work ended) while still in progress, until Finish; and older completed sessions carry no stamp at all.
+            let completedSessions = matchingSessions.filter { $0.status == .completed }
             if let latest = (completedSessions.last ?? matchingSessions.last) {
                 let roster = latest.items
                     .sorted { $0.order < $1.order }

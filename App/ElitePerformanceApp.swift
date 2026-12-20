@@ -152,6 +152,8 @@ enum StartupBackfills {
         (String(describing: CustomExerciseMergeBackfill.self), { CustomExerciseMergeBackfill.runIfNeeded(in: $0) }),
         (String(describing: LoadEverWrittenBackfill.self), { LoadEverWrittenBackfill.runIfNeeded(in: $0) }),
         (String(describing: PlannedSetRepairBackfill.self), { PlannedSetRepairBackfill.runIfNeeded(in: $0) }),
+        // Before the placeholder refresh, so its launch run reads a session finished here as performed work.
+        (String(describing: UnfinishedSessionAutoFinish.self), { UnfinishedSessionAutoFinish.runIfNeeded(in: $0) }),
         (String(describing: PlaceholderRefreshBackfill.self), { PlaceholderRefreshBackfill.runIfNeeded(in: $0) }),
         (String(describing: PrescriptionNoteProvenanceBackfill.self), { PrescriptionNoteProvenanceBackfill.runIfNeeded(in: $0) }),
     ]

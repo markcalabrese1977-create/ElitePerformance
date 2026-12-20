@@ -84,6 +84,9 @@ done
 # PlaceholderRefreshSkippedPredecessorBackupTests: Mark's Dec 16 17:21 backup with the Dec 17 Pull B skipped; the launch pass at Dec 18 06:36 leaves the Dec 30 Pull B loads
 # at 97.5 / 85 / 35 (the earlier rule lowered them to 90 / 77 / 30). The test skips when the file is absent.
 M1216="${GATE_MARK_1216:-$HOME/Downloads/ElitePerformance_Backup_v1_2026-12-16_17-21-10.json}"; [ -f "$M1216" ] && export TEST_RUNNER_EP_MARK_1216="$M1216"
+# FinishOnceRealBackupTests: Mark's Dec 18 18:16 backup; the Dec 19 Legs A logged at its plan and finished four ways (normal, Reduced, walked away then
+# launched, a load-override reason) with the clock pinned to Dec 19/20 2026. The tests skip when the file is absent.
+F1218="${GATE_FINISH_1218:-$HOME/Downloads/ElitePerformance_Backup_v1_2026-12-18_18-16-16.json}"; [ -f "$F1218" ] && export TEST_RUNNER_EP_FINISH_1218="$F1218"
 export TEST_CAP="${TEST_CAP:-900}"  # a full test run takes 550-590s, past run_bounded.sh's 480s default; a caller's TEST_CAP still wins
 scripts/run_bounded.sh > "$OUT_DIR/full.out" 2>&1 &
 wait $!
