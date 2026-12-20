@@ -691,8 +691,8 @@ final class OtherUsersStoreStartupTests: XCTestCase {
             "ExerciseNameSnapshotBackfill", "CanonicalExerciseIdMigration", "CustomExerciseDedupMigration", "SessionHistoryBlockBackfill",
             "MechanicalLoadRecoveryMigration", "CustomExerciseStoreMigration", "CustomExerciseUserDefaultsSyncRepair",
             "MesoBlockIsMaintenanceBackfill", "BodyweightPhantomLoadMigration", "PrescribedSetsBackfill", "PlannedDateBackfill",
-            "LegacyExerciseNotesBackfill", "SessionHistoryExerciseOrderBackfill", "CustomExerciseCompoundBackfill", "RIRUnsetBackfill", "MesoStartDateResync", "CustomExerciseMergeBackfill", "LoadEverWrittenBackfill", "PlannedSetRepairBackfill", "UnfinishedSessionAutoFinish", "PlaceholderRefreshBackfill", "PrescriptionNoteProvenanceBackfill"], "the registered list, in order")
-        XCTAssertEqual(registered.count, 22)
+            "LegacyExerciseNotesBackfill", "SessionHistoryExerciseOrderBackfill", "CustomExerciseCompoundBackfill", "RIRUnsetBackfill", "MesoStartDateResync", "CustomExerciseMergeBackfill", "LoadEverWrittenBackfill", "PlannedSetRepairBackfill", "UnfinishedSessionAutoFinish", "PlaceholderRefreshBackfill", "PrescriptionNoteProvenanceBackfill", "SessionHistoryExerciseOrphanCleanup"], "the registered list, in order")
+        XCTAssertEqual(registered.count, 23)
         for launch in [firstLaunch, secondLaunch] {
             XCTAssertEqual(launch.count, registered.count, "exactly one line per backfill")
             for (line, name) in zip(launch, registered) {
@@ -2743,5 +2743,97 @@ final class LaunchCheckTests: XCTestCase {
             print("LAUNCH| \(name): \(isPre14 ? "pre-1.4 backup (LoadEverWrittenBackfill and CustomExerciseDedupMigration allowed once)" : "post-1.4 backup (no completed change allowed)"); completed-session changes outside the allowance: \(disallowedCompletedChanges)")
             XCTAssertEqual(disallowedCompletedChanges, 0, "\(name): \(disallowedCompletedChanges) completed session(s) changed on launch by a backfill that may not")
         }
+    }
+}
+
+// MARK: - Launch pass: history-exercise rows that no history row holds
+
+@MainActor
+final class SessionHistoryExerciseOrphanCleanupTests: XCTestCase {
+    private struct Boom: Error {}
+
+    private func ex(_ name: String, _ order: Int) -> SessionHistoryExercise {
+        SessionHistoryExercise(name: name, primaryMuscle: "chest", sets: 3, reps: 8, volume: 2400, order: order)
+    }
+
+    private func history(_ day: Int, _ exercises: [SessionHistoryExercise]) -> SessionHistory {
+        SessionHistory(date: Date(timeIntervalSince1970: 1_800_000_000 + Double(day) * 86_400), weekIndex: 1, title: "Day \(day)", subtitle: "W1",
+                       totalExercises: exercises.count, totalSets: 3 * exercises.count, totalVolume: 2400 * Double(exercises.count),
+                       sessionId: UUID(), exercises: exercises)
+    }
+
+    /// Two history rows holding 3 rows in all, plus 3 rows with no parent: 2 detached the way finishing again used to (the list
+    /// replaced, the old rows not deleted) and 1 inserted with no parent at all.
+    private func storeWithLeftovers() throws -> (ModelContainer, ModelContext) {
+        let c = try BackupTestSupport.makeContainer()
+        let ctx = ModelContext(c)
+        let rewritten = history(1, [ex("Bench", 0), ex("Row", 1)])
+        ctx.insert(rewritten)
+        ctx.insert(history(2, [ex("Squat", 0)]))
+        try ctx.save()
+        rewritten.exercises = [ex("Bench", 0), ex("Row", 1)]
+        ctx.insert(ex("Loose", 0))
+        try ctx.save()
+        return (c, ctx)
+    }
+
+    private func counts(_ c: ModelContainer) throws -> (rows: Int, attached: Int, histories: Int) {
+        let read = ModelContext(c)
+        let h = try read.fetch(FetchDescriptor<SessionHistory>())
+        return (try read.fetchCount(FetchDescriptor<SessionHistoryExercise>()), h.reduce(0) { $0 + $1.exercises.count }, h.count)
+    }
+
+    private func attachedIDs(_ c: ModelContainer) throws -> Set<PersistentIdentifier> {
+        Set(try ModelContext(c).fetch(FetchDescriptor<SessionHistory>()).flatMap { $0.exercises.map(\.persistentModelID) })
+    }
+
+    func test_rowsWithNoHistoryRow_areDeleted_attachedRowsAreUntouched() throws {
+        let (c, _) = try storeWithLeftovers()
+        let before = try counts(c)
+        XCTAssertEqual(before.rows, 6, "precondition: 3 attached + 3 with no parent")
+        XCTAssertEqual(before.attached, 3)
+        let attachedBefore = try attachedIDs(c)
+
+        XCTAssertEqual(SessionHistoryExerciseOrphanCleanup.run(in: ModelContext(c)), .deleted(3))
+
+        let after = try counts(c)
+        XCTAssertEqual(after.rows, 3, "only the attached rows are left")
+        XCTAssertEqual(after.attached, 3)
+        XCTAssertEqual(after.histories, before.histories)
+        XCTAssertEqual(try attachedIDs(c), attachedBefore, "the attached rows are the same rows")
+        XCTAssertEqual(SessionHistoryExerciseOrphanCleanup.run(in: ModelContext(c)), .notNeeded, "a second launch changes nothing")
+    }
+
+    func test_holds_whenEitherFetchThrows() throws {
+        let (c, _) = try storeWithLeftovers()
+        let throwsHistories = SessionHistoryExerciseOrphanCleanup.run(in: ModelContext(c), fetchHistories: { _ in throw Boom() })
+        guard case .held = throwsHistories else { return XCTFail("history fetch threw: \(throwsHistories)") }
+        let throwsRows = SessionHistoryExerciseOrphanCleanup.run(in: ModelContext(c), fetchRows: { _ in throw Boom() })
+        guard case .held = throwsRows else { return XCTFail("row fetch threw: \(throwsRows)") }
+        XCTAssertEqual(try counts(c).rows, 6, "nothing deleted")
+    }
+
+    func test_holds_whenHistoryRowsExistButHoldNoExerciseRows() throws {
+        let c = try BackupTestSupport.makeContainer()
+        let ctx = ModelContext(c)
+        let h = history(1, [ex("Bench", 0)])
+        ctx.insert(h)
+        try ctx.save()
+        h.exercises = []                       // its one row is left with no parent, and no history row holds any
+        ctx.insert(ex("Loose", 0))
+        try ctx.save()
+        XCTAssertEqual(try counts(c).rows, 2)
+
+        let outcome = SessionHistoryExerciseOrphanCleanup.run(in: ModelContext(c))
+        guard case .held = outcome else { return XCTFail("expected a hold: \(outcome)") }
+        XCTAssertEqual(try counts(c).rows, 2, "nothing deleted")
+    }
+
+    func test_theExport_isIdenticalBeforeAndAfterThePass() throws {
+        let (c, _) = try storeWithLeftovers()
+        let before = try JSONSerialization.data(withJSONObject: BackupTestSupport.exportJSON(ModelContext(c)), options: [.sortedKeys])
+        XCTAssertEqual(SessionHistoryExerciseOrphanCleanup.run(in: ModelContext(c)), .deleted(3))
+        let after = try JSONSerialization.data(withJSONObject: BackupTestSupport.exportJSON(ModelContext(c)), options: [.sortedKeys])
+        XCTAssertEqual(before, after, "rows with no history row were never exported")
     }
 }
