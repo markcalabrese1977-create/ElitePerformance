@@ -1196,6 +1196,45 @@ final class MesoSummaryBodyweightTests: XCTestCase {
         print(line("custom BW, store only (no mirror)", storeOnly))
         XCTAssertFalse(ExerciseCatalog.isBodyweight(exerciseId: "custom_probe_store_only"))
     }
+
+    /// Every session reaches 17 reps once, the other sets climb: the load at 17+ reps is the body weight every time (the engine's trend is
+    /// +0.0%, Holding), while the reps per set rise ~8.5%.
+    private let climbing: [([Int], [Double])] = [([17, 15, 15], [0, 0, 0]), ([17, 16, 16], [0, 0, 0]), ([17, 17, 17], [0, 0, 0])]
+
+    func test_aBodyweightLiftWithNoAddedLoad_readsInReps_andTheEngineVerdictIsUnchanged() throws {
+        let s = try summary("push_up", climbing, in: ModelContext(try BackupTestSupport.makeContainer()), bodyWeight: bodyWeight)
+        // the engine (what the next block reads) is unchanged: the load trend at the body weight
+        XCTAssertEqual(s.verdict, .plateaued)
+        XCTAssertEqual(s.ownTrend.changeLine(basisLabel: "load at 17+ reps"), "+0.0% load at 17+ reps")
+        // the card reads in reps
+        let card = s.cardTrend
+        XCTAssertEqual(card.basis, .reps)
+        XCTAssertEqual(card.verdict, .progressing)
+        XCTAssertEqual(card.changeLine(basisLabel: "reps/set")?.hasSuffix("reps/set"), true, "\(card.changeLine(basisLabel: "reps/set") ?? "nil")")
+        XCTAssertGreaterThan(card.shownChange ?? 0, 0.03)
+        XCTAssertEqual(s.cardBestText(unit: .lb), "best BW × 17", "not the profile body weight as a load")
+        XCTAssertEqual(s.cardTotalsText(unit: .lb), "9 sets · 147 reps")
+        XCTAssertEqual(s.repsCard?.meanRepsBySession.count, 3)
+    }
+
+    func test_aCustomBodyweightLiftWithNoAddedLoad_readsInRepsToo() throws {
+        let ctx = ModelContext(try BackupTestSupport.makeContainer())
+        let custom = ExerciseCatalog.addCustomExercise(name: "Card Ring Dip", primaryMuscle: .chest, isCompound: true, isBodyweight: true, in: ctx)
+        let s = try summary(custom.id, climbing, in: ctx, bodyWeight: bodyWeight)
+        XCTAssertEqual(s.cardTrend.verdict, .progressing)
+        XCTAssertEqual(s.cardBestText(unit: .lb), "best BW × 17")
+        XCTAssertEqual(s.cardTotalsText(unit: .lb), "9 sets · 147 reps")
+    }
+
+    func test_aBodyweightLiftWithAddedLoad_keepsTheLoadDisplay() throws {
+        let weighted: [([Int], [Double])] = [([8, 8, 8], [25, 25, 25]), ([8, 8, 8], [30, 30, 30]), ([8, 8, 8], [35, 35, 35])]
+        let s = try summary("push_up", weighted, in: ModelContext(try BackupTestSupport.makeContainer()), bodyWeight: bodyWeight)
+        XCTAssertNil(s.repsCard)
+        XCTAssertEqual(s.cardTrend.verdict, s.verdict)
+        XCTAssertEqual(s.cardTrend.basis, s.trendBasis)
+        XCTAssertEqual(s.cardBestText(unit: .lb), "best \(LoadFormatter(unit: .lb).compact(35)) × 8")
+        XCTAssertEqual(s.cardTotalsText(unit: .lb), "9 sets · \(LoadFormatter(unit: .lb).volumeGrouped(s.totalVolume))")
+    }
 }
 
 // MARK: - Meso Summary: the card's badge
