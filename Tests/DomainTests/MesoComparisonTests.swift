@@ -1132,3 +1132,68 @@ final class MesoVerdictLikeWithLikeTests: XCTestCase {
         XCTAssertEqual(s.verdict, .declining)
     }
 }
+
+// MARK: - Meso Summary: bodyweight lifts with no added load (built-in and custom)
+
+@MainActor
+final class MesoSummaryBodyweightTests: XCTestCase {
+    private var sandbox: DefaultsSandbox!
+    override func setUp() { super.setUp(); sandbox = DefaultsSandbox() }
+    override func tearDown() { sandbox.restore(); super.tearDown() }
+
+    private func day(_ n: Int) -> Date { Date(timeIntervalSince1970: 1_760_000_000 + Double(n) * 86_400) }
+    private let bodyWeight = 180.0
+
+    private func item(_ id: String, reps: [Int], loads: [Double]) -> SessionItem {
+        let i = SessionItem(order: 1, exerciseId: id, exerciseNameSnapshot: id, targetReps: 15, targetSets: reps.count, targetRIR: 2, suggestedLoad: 0,
+                            plannedRepsBySet: reps, plannedLoadsBySet: loads, plannedRIRsBySet: Array(repeating: 2, count: reps.count))
+        i.actualReps = reps; i.actualLoads = loads; i.actualRIRs = Array(repeating: 2, count: reps.count); i.isCompleted = true
+        return i
+    }
+
+    /// One block of `sessions` (reps per set, load per set) for one lift, analysed as the Meso Summary does (`AnalyticsEngine.mesoAnalysis`).
+    private func summary(_ id: String, _ sessions: [([Int], [Double])], in ctx: ModelContext, bodyWeight: Double?) throws -> ExercisePerformanceSummary {
+        let meso = MesoBlock(id: UUID(), name: "First", startDate: day(0), status: .active, totalWeeks: 4)
+        ctx.insert(meso)
+        for (n, (reps, loads)) in sessions.enumerated() {
+            let s = Session(date: day(7 * n), status: .completed, weekIndex: n + 1, dayLabel: "D", items: [item(id, reps: reps, loads: loads)])
+            s.meso = meso; meso.sessions.append(s); ctx.insert(s)
+        }
+        try ctx.save()
+        let a = try XCTUnwrap(AnalyticsEngine.mesoAnalysis(meso: meso, allPriorSessions: [], bodyWeight: bodyWeight))
+        return try XCTUnwrap(a.exerciseSummaries.first { $0.exerciseId == id })
+    }
+
+    private func line(_ label: String, _ s: ExercisePerformanceSummary) -> String {
+        let best = s.bestSet.map { "\($0.load) x \($0.reps)\($0.isFallback ? " (fallback)" : "")" } ?? "nil"
+        return "PROBE| \(label): isBW(catalog)=\(ExerciseCatalog.isBodyweight(exerciseId: s.exerciseId)) best=\(best) basis=\(s.trendBasis) "
+            + "repsBased=\(s.repsBased) verdict=\(s.verdict) shownChange=\(s.shownChange.map { String(format: "%+.3f", $0) } ?? "nil") "
+            + "line=\(s.changeLine(basisLabel: "?") ?? "nil") sets=\(s.totalSets) reps=\(s.totalReps) volume=\(s.totalVolume) isPR=\(s.isPR) isNew=\(s.isNew)"
+    }
+
+    private let highRep: [([Int], [Double])] = [([15, 15, 15], [0, 0, 0]), ([16, 16, 15], [0, 0, 0]), ([17, 16, 16], [0, 0, 0])]
+
+    /// Step 0 (a probe): a CUSTOM bodyweight lift made the way the app makes one (store + catalog mirror) goes through the Meso Summary
+    /// pipeline as a bodyweight lift, its load read as the profile body weight; the same lift with the mirror gone is not recognised.
+    func test_probe_aCustomBodyweightLift_isRecognised_throughTheCatalogMirror() throws {
+        let ctx = ModelContext(try BackupTestSupport.makeContainer())
+        let custom = ExerciseCatalog.addCustomExercise(name: "Probe Ring Dip", primaryMuscle: .chest, isCompound: true, isBodyweight: true, in: ctx)
+        let viaMirror = try summary(custom.id, highRep, in: ctx, bodyWeight: bodyWeight)
+        print(line("custom BW, mirror present", viaMirror))
+        XCTAssertTrue(ExerciseCatalog.isBodyweight(exerciseId: custom.id), "the mirror carries isBodyweight")
+        XCTAssertEqual(viaMirror.bestSet?.load, bodyWeight, "the card's load is the profile body weight")
+        XCTAssertEqual(viaMirror.totalSets, 9)
+
+        let builtIn = try summary("push_up", highRep, in: ModelContext(try BackupTestSupport.makeContainer()), bodyWeight: bodyWeight)
+        print(line("built-in BW push_up", builtIn))
+        XCTAssertEqual(builtIn.bestSet?.load, bodyWeight)
+
+        // The mirror gone (SwiftData still holds the custom): the analyzer reads the catalog only, so the lift is not bodyweight.
+        UserDefaults.standard.removeObject(forKey: "custom_exercises_v2")
+        let ctx2 = ModelContext(try BackupTestSupport.makeContainer())
+        ctx2.insert(CustomExercise(id: "custom_probe_store_only", name: "Probe Store Only", primaryMuscleRaw: MuscleGroup.chest.rawValue, isCompound: true, isBodyweight: true))
+        let storeOnly = try summary("custom_probe_store_only", highRep, in: ctx2, bodyWeight: bodyWeight)
+        print(line("custom BW, store only (no mirror)", storeOnly))
+        XCTAssertFalse(ExerciseCatalog.isBodyweight(exerciseId: "custom_probe_store_only"))
+    }
+}
