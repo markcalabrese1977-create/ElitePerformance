@@ -2829,6 +2829,26 @@ final class SessionHistoryExerciseOrphanCleanupTests: XCTestCase {
         XCTAssertEqual(try counts(c).rows, 2, "nothing deleted")
     }
 
+    /// A failed save: no crash, no rollback, nothing written; the deletes stay pending on the context (only the parentless rows), and a
+    /// later save on that context writes exactly those.
+    func test_aFailedSave_deletesNothingInTheStore_leavesOnlyTheParentlessRowsPending() throws {
+        let (c, _) = try storeWithLeftovers()
+        let attachedBefore = try attachedIDs(c)
+        let ctx = ModelContext(c)
+        let outcome = SessionHistoryExerciseOrphanCleanup.run(in: ctx, save: { _ in throw Boom() })
+        guard case .saveFailed = outcome else { return XCTFail("expected a failed save: \(outcome)") }
+        XCTAssertEqual(try counts(c).rows, 6, "nothing reached the store")
+        XCTAssertEqual(try attachedIDs(c), attachedBefore, "no attached row deleted")
+
+        XCTAssertEqual(ctx.deletedModelsArray.count, 3, "the deletes are left pending, not rolled back")
+        XCTAssertTrue(ctx.deletedModelsArray.allSatisfy { !attachedBefore.contains($0.persistentModelID) }, "and only parentless rows are pending")
+        try ctx.save()                                      // a later save on the same context (the next backfill, say)
+        let after = try counts(c)
+        XCTAssertEqual(after.rows, 3)
+        XCTAssertEqual(after.attached, 3)
+        XCTAssertEqual(try attachedIDs(c), attachedBefore, "it wrote only the parentless deletes")
+    }
+
     func test_theExport_isIdenticalBeforeAndAfterThePass() throws {
         let (c, _) = try storeWithLeftovers()
         let before = try JSONSerialization.data(withJSONObject: BackupTestSupport.exportJSON(ModelContext(c)), options: [.sortedKeys])

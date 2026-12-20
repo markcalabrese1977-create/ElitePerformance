@@ -17,6 +17,8 @@ enum SessionHistoryExerciseOrphanCleanup {
         case deleted(Int)
         case notNeeded
         case held(String)
+        /// The deletes were made but the save threw; they stay pending on the context.
+        case saveFailed(String)
     }
 
     static func runIfNeeded(in context: ModelContext) {
@@ -24,15 +26,17 @@ enum SessionHistoryExerciseOrphanCleanup {
         case .deleted(let n): BackfillLog.note("✅ history-exercise rows with no history row: deleted \(n).")
         case .notNeeded: BackfillLog.note("ℹ️ history-exercise rows with no history row: none, not needed.")
         case .held(let why): BackfillLog.note("⚠️ history-exercise rows with no history row: held, deleted nothing (\(why)).")
+        case .saveFailed(let why): BackfillLog.note("⚠️ history-exercise rows with no history row: the save failed, left pending (\(why)).")
         }
     }
 
-    /// The two fetches are parameters so the hold on a failed fetch can be tested; the app uses the defaults.
+    /// The two fetches and the save are parameters so a failed fetch and a failed save can be tested; the app uses the defaults.
     @discardableResult
     static func run(
         in context: ModelContext,
         fetchHistories: (ModelContext) throws -> [SessionHistory] = { try $0.fetch(FetchDescriptor<SessionHistory>()) },
-        fetchRows: (ModelContext) throws -> [SessionHistoryExercise] = { try $0.fetch(FetchDescriptor<SessionHistoryExercise>()) }
+        fetchRows: (ModelContext) throws -> [SessionHistoryExercise] = { try $0.fetch(FetchDescriptor<SessionHistoryExercise>()) },
+        save: (ModelContext) throws -> Void = { try $0.save() }
     ) -> Outcome {
         let histories: [SessionHistory]
         do { histories = try fetchHistories(context) } catch { return .held("could not read history: \(error)") }
@@ -49,11 +53,11 @@ enum SessionHistoryExerciseOrphanCleanup {
         guard !unattached.isEmpty else { return .notNeeded }
         for row in unattached { context.delete(row) }
         do {
-            try context.save()
+            try save(context)
         } catch {
-            // Only deletes are pending, so the rollback is exact; the context is shared with the later backfills, which must not save them.
-            context.rollback()
-            return .held("could not save: \(error)")
+            // No rollback: the pending deletes are only rows no history row holds, so a later save on this context writing them is
+            // harmless, and a rollback at launch is the riskier act (see the notes in SessionItemEditService and BackupSnapshotImporter).
+            return .saveFailed("\(error)")
         }
         return .deleted(unattached.count)
     }
