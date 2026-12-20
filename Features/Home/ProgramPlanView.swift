@@ -507,14 +507,7 @@ struct ProgramPlanView: View {
         let grouped = Dictionary(grouping: visibleSessions) { $0.weekIndex }
 
         return grouped.keys.sorted().map { week in
-            let daySessions = (grouped[week] ?? [])
-                .sorted { lhs, rhs in
-                    if let l = lhs.programIndex, let r = rhs.programIndex {
-                        return l < r
-                    }
-                    return lhs.date < rhs.date
-                }
-
+            let daySessions = ProgramWeekOrder.rows(grouped[week] ?? [])
 
             return WeekGroup(
                 weekIndex: week,
@@ -526,10 +519,12 @@ struct ProgramPlanView: View {
 
     /// "Week 8 · Moderate (B)"; a deload week reads "Week 10 · Deload"; a block without waves reads "Week 8".
     private func weekTitle(for group: WeekGroup) -> String {
-        let meso = group.sessions.first?.meso ?? activeMesoBlock
+        // Program order, not the row order: the header reads the same however the rows are sorted.
+        let programOrder = ProgramWeekOrder.program(group.sessions)
+        let meso = programOrder.first?.meso ?? activeMesoBlock
         let labels = WaveLabels.labels(meso: meso)
         var shown: [String] = []
-        for raw in group.sessions.flatMap({ $0.items.compactMap(\.waveRaw) }) {
+        for raw in programOrder.flatMap({ $0.items.compactMap(\.waveRaw) }) {
             if let text = WaveLabels.display(forRaw: raw, labels: labels, mesoName: meso?.name, isMaintenance: meso?.isMaintenance == true), !shown.contains(text) { shown.append(text) }
         }
         return shown.isEmpty ? "Week \(group.weekIndex)" : "Week \(group.weekIndex) · " + shown.joined(separator: ", ")
@@ -700,5 +695,19 @@ enum ProgramListSessions {
             session.meso?.status == .active &&
             !ScheduledBlockService.isReplaced(session, scheduledStart: start, calendar: calendar)
         }
+    }
+}
+
+/// The order of one week's sessions on the Program tab.
+enum ProgramWeekOrder {
+    /// The rows: by date, so a session moved later in its week lists where it now falls; the same date falls back to `programIndex`,
+    /// and a session with no programIndex sorts after those that have one. Display only: the D# labels and every engine order stay on `programIndex`.
+    static func rows(_ sessions: [Session]) -> [Session] {
+        sessions.sorted { ($0.date, $0.programIndex ?? Int.max) < ($1.date, $1.programIndex ?? Int.max) }
+    }
+
+    /// The program's own order (what the rows used before): `programIndex`, missing last, then date. The week header reads its wave labels in this order.
+    static func program(_ sessions: [Session]) -> [Session] {
+        sessions.sorted { ($0.programIndex ?? Int.max, $0.date) < ($1.programIndex ?? Int.max, $1.date) }
     }
 }

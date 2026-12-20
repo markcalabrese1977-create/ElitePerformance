@@ -156,6 +156,7 @@ enum StartupBackfills {
         (String(describing: UnfinishedSessionAutoFinish.self), { UnfinishedSessionAutoFinish.runIfNeeded(in: $0) }),
         (String(describing: PlaceholderRefreshBackfill.self), { PlaceholderRefreshBackfill.runIfNeeded(in: $0) }),
         (String(describing: PrescriptionNoteProvenanceBackfill.self), { PrescriptionNoteProvenanceBackfill.runIfNeeded(in: $0) }),
+        (String(describing: SessionHistoryExerciseOrphanCleanup.self), { SessionHistoryExerciseOrphanCleanup.runIfNeeded(in: $0) }),
     ]
 
     /// Runs every registered backfill and logs exactly one line for each: "<TypeName>: <result>".

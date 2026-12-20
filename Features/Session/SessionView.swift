@@ -2962,6 +2962,9 @@ final class SessionScreenViewModel: ObservableObject {
             existingHistory.sessionId = existingHistory.sessionId ?? session.id
             existingHistory.mechanicalLoad = MechanicalLoadHealthKitService.calculateMechanicalLoad(from: session)
             existingHistory.dayLabelSnapshot = normalizedDayLabelSnapshot
+            // Replacing the list only detaches the old rows (the cascade fires when the history row is deleted, not here): delete them,
+            // or every finish-again leaves them in the store with no parent.
+            for old in existingHistory.exercises { context.delete(old) }
             existingHistory.exercises = historyExercises
             existingHistory.mesoBlockId = mesoBlockId
             existingHistory.mesoBlockNameSnapshot = mesoBlockNameSnapshot
