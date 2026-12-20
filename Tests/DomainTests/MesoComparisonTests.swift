@@ -1197,3 +1197,36 @@ final class MesoSummaryBodyweightTests: XCTestCase {
         XCTAssertFalse(ExerciseCatalog.isBodyweight(exerciseId: "custom_probe_store_only"))
     }
 }
+
+// MARK: - Meso Summary: the card's badge
+
+@MainActor
+final class MesoSummaryBadgeTests: XCTestCase {
+    private func day(_ n: Int) -> Date { Date(timeIntervalSince1970: 1_760_000_000 + Double(n) * 86_400) }
+
+    private func summary(_ current: [(Int, [Int], [Double])]) throws -> ExercisePerformanceSummary {
+        let ctx = ModelContext(try BackupTestSupport.makeContainer())
+        let meso = MesoBlock(id: UUID(), name: "First", startDate: day(0), status: .active, totalWeeks: 4)
+        ctx.insert(meso)
+        for (d, reps, loads) in current {
+            let i = SessionItem(order: 1, exerciseId: "barbell_curl", exerciseNameSnapshot: "Curl", targetReps: 10, targetSets: reps.count, targetRIR: 2,
+                                suggestedLoad: 0, plannedRepsBySet: reps, plannedLoadsBySet: loads, plannedRIRsBySet: Array(repeating: 2, count: reps.count))
+            i.actualReps = reps; i.actualLoads = loads; i.actualRIRs = Array(repeating: 2, count: reps.count); i.isCompleted = true
+            let s = Session(date: day(d), status: .completed, weekIndex: 1 + d / 7, dayLabel: "D", items: [i])
+            s.meso = meso; meso.sessions.append(s); ctx.insert(s)
+        }
+        return try XCTUnwrap(try XCTUnwrap(MesoPerformanceAnalyzer.analyze(meso: meso, allPriorSessions: [])).exerciseSummaries.first)
+    }
+
+    func test_aFirstExposureWithNoRecordAfter_hasNoBadge() throws {
+        let s = try summary([(0, [10, 10], [60, 60]), (7, [10], [55])])
+        XCTAssertTrue(s.isNew, "precondition: the analyzer's rule is unchanged")
+        XCTAssertNil(s.cardBadge, "no New badge on the card")
+    }
+
+    func test_aRecordInTheBlock_stillShowsPR() throws {
+        let s = try summary([(0, [10], [60]), (7, [10], [65])])
+        XCTAssertTrue(s.isPR)
+        XCTAssertEqual(s.cardBadge, "PR")
+    }
+}

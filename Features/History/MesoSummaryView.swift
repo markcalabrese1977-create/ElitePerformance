@@ -584,17 +584,8 @@ struct MesoSummaryView: View {
                                 .fontWeight(.semibold)
                                 .foregroundColor(.primary)
 
-                            if summary.isNew {
-                                Text("New")
-                                    .font(.caption2)
-                                    .fontWeight(.bold)
-                                    .foregroundColor(.white)
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 2)
-                                    .background(Color.teal)
-                                    .clipShape(Capsule())
-                            } else if summary.isPR {
-                                Text("PR")
+                            if let badge = summary.cardBadge {
+                                Text(badge)
                                     .font(.caption2)
                                     .fontWeight(.bold)
                                     .foregroundColor(.white)
@@ -1150,4 +1141,10 @@ struct MesoMuscleSection: View {
         let key = meso.id?.uuidString ?? "\(meso.persistentModelID)"
         summary = MuscleVolume.summary(snapshot: engine.snapshot, customs: customs, profile: profile, asOf: Date(), mesoKey: key, wholeBlock: true)
     }
+}
+
+extension ExercisePerformanceSummary {
+    /// The card's badge: "PR" when the block holds a record for this lift, else none. There is no "New" badge: on a first block every
+    /// lift is new, so it told the lifter nothing.
+    var cardBadge: String? { isPR ? "PR" : nil }
 }
