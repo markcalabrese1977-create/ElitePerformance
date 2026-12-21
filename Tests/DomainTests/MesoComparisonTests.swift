@@ -1260,6 +1260,25 @@ final class MesoSummaryBodyweightTests: XCTestCase {
         XCTAssertEqual(try noLoadBlock(cutSet).cardBestText(unit: .lb), "best BW × 8")
     }
 
+    func test_theRepsTrend_readsTheFirstPlannedSets() throws {
+        // a: the extra short set (6) after the 3 planned is not in the trend: Holding at +0.0%, not Declining at -15%
+        let a = try noLoadBlock(extraShortSet).cardTrend
+        XCTAssertEqual(a.verdict, .plateaued)
+        XCTAssertEqual(a.changeLine(basisLabel: "reps/set"), "+0.0% reps/set")
+        // b: 4 planned, one cut: the 3 logged sets are the first N; unchanged (Holding, -2.2%)
+        let b = try noLoadBlock(cutSet).cardTrend
+        XCTAssertEqual(b.verdict, .plateaued)
+        XCTAssertEqual(b.changeLine(basisLabel: "reps/set"), "-2.2% reps/set")
+        // e: the wave block, same-letter sessions compared; unchanged (Progressing, +4.2%)
+        let e = try noLoadBlock(waves).cardTrend
+        XCTAssertEqual(e.verdict, .progressing)
+        XCTAssertEqual(e.changeLine(basisLabel: "reps/set"), "+4.2% reps/set")
+        // a planned count of 0 uses every logged set: the short set counts again
+        let zero = try noLoadBlock([(0, [15, 15, 15], nil), (0, [15, 15, 15, 6], nil)]).cardTrend
+        XCTAssertEqual(zero.verdict, .declining)
+        XCTAssertEqual(zero.changeLine(basisLabel: "reps/set"), "-15.0% reps/set")
+    }
+
     func test_aBodyweightLiftWithAddedLoad_keepsTheLoadDisplay() throws {
         let weighted: [([Int], [Double])] = [([8, 8, 8], [25, 25, 25]), ([8, 8, 8], [30, 30, 30]), ([8, 8, 8], [35, 35, 35])]
         let s = try summary("push_up", weighted, in: ModelContext(try BackupTestSupport.makeContainer()), bodyWeight: bodyWeight)

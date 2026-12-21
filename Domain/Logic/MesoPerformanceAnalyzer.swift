@@ -97,7 +97,8 @@ struct ExercisePerformanceSummary {
 
 /// The By-exercise card's reps view of a bodyweight lift with no added load.
 struct RepsCard: Equatable {
-    /// Mean reps per working set, one per session (deload weeks and reduced sessions out, as for every trend).
+    /// Per session, the mean reps of the first N logged sets in set order, N = the planned set count (`meanRepsOfPlannedSets`); deload
+    /// weeks and reduced sessions out, as for every trend.
     let meanRepsBySession: [Double]
     /// The trend of `meanRepsBySession` (like with like across wave letters), the same measure the verdict uses for any lift.
     let trendChange: Double?
@@ -274,6 +275,16 @@ enum MesoPerformanceAnalyzer {
     ///   - meso: The meso block to analyze.
     ///   - allPriorSessions: Sessions from previous mesos — used for PR detection.
     /// - Returns: A `MesoAnalysis` if there are enough completed sessions, nil otherwise.
+    /// The reps card's per-session value: the mean reps of the first N logged sets in set order, N = the planned set count
+    /// (`effectivePrescribedSets`), so an extra short set added after the plan does not drag the session down. A planned count of 0
+    /// uses every logged set. Nil when no set was logged.
+    static func meanRepsOfPlannedSets(_ item: SessionItem) -> Double? {
+        let logged = (0..<min(item.actualLoads.count, item.actualReps.count)).map { item.actualReps[$0] }.filter { $0 > 0 }
+        let planned = item.effectivePrescribedSets
+        let used = planned > 0 ? Array(logged.prefix(planned)) : logged
+        return used.isEmpty ? nil : Double(used.reduce(0, +)) / Double(used.count)
+    }
+
     /// The verdict rule: a trend of +3% or more is Progressing, -3% or less Declining (Holding when the latest decision was an
     /// increase), else Holding; no trend is Insufficient.
     static func verdict(for delta: Double?, items: [SessionItem]) -> ExerciseVerdict {
@@ -472,7 +483,9 @@ enum MesoPerformanceAnalyzer {
                 }
             }
             let repsCard: RepsCard? = noAddedLoad ? {
-                let points = sessionsWithExercise.compactMap { pair in meanReps(pair.item).map { (letter: Self.waveLetter(of: pair.item), value: $0) } }
+                let points = sessionsWithExercise.compactMap { pair in
+                    Self.meanRepsOfPlannedSets(pair.item).map { (letter: Self.waveLetter(of: pair.item), value: $0) }
+                }
                 let t = Self.likeWithLikeTrend(points, waveBlock: waveBlock)
                 let allReps = sessionsWithExercise.flatMap { pair in
                     (0..<min(pair.item.actualLoads.count, pair.item.actualReps.count)).map { pair.item.actualReps[$0] }.filter { $0 > 0 }
