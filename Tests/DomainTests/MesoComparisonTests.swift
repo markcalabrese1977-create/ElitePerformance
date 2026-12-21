@@ -1226,6 +1226,40 @@ final class MesoSummaryBodyweightTests: XCTestCase {
         XCTAssertEqual(s.cardTotalsText(unit: .lb), "9 sets · 147 reps")
     }
 
+    /// One block of one bodyweight lift with no added load: per session the planned set count, the reps logged and the wave letter.
+    private func noLoadBlock(_ sessions: [(planned: Int, reps: [Int], wave: String?)]) throws -> ExercisePerformanceSummary {
+        let ctx = ModelContext(try BackupTestSupport.makeContainer())
+        let meso = MesoBlock(id: UUID(), name: "Block", startDate: day(0), status: .active, totalWeeks: 8)
+        ctx.insert(meso)
+        for (n, s) in sessions.enumerated() {
+            let i = SessionItem(order: 1, exerciseId: "push_up", exerciseNameSnapshot: "Push-Up", targetReps: s.reps.first ?? 10, targetSets: s.planned,
+                                targetRIR: 2, suggestedLoad: 0, waveRaw: s.wave, plannedRepsBySet: Array(repeating: s.reps.first ?? 10, count: s.planned),
+                                plannedLoadsBySet: Array(repeating: 0, count: s.planned), plannedRIRsBySet: Array(repeating: 2, count: s.planned))
+            i.prescribedSets = s.planned
+            i.actualReps = s.reps; i.actualLoads = Array(repeating: 0, count: s.reps.count); i.actualRIRs = Array(repeating: 2, count: s.reps.count)
+            i.isCompleted = true
+            let session = Session(date: day(7 * n), status: .completed, weekIndex: n + 1, dayLabel: "D", items: [i])
+            session.meso = meso; meso.sessions.append(session); ctx.insert(session)
+        }
+        try ctx.save()
+        return try XCTUnwrap(try XCTUnwrap(MesoPerformanceAnalyzer.analyze(meso: meso, allPriorSessions: [], bodyWeight: bodyWeight)).exerciseSummaries.first)
+    }
+
+    /// Case a: 15,15,15 then 15,15,15,6 (an extra short set).
+    private var extraShortSet: [(planned: Int, reps: [Int], wave: String?)] { [(3, [15, 15, 15], nil), (3, [15, 15, 15, 6], nil)] }
+    /// Case b: 4 planned, 8,8,7,7 then 8,7,7 (a set cut).
+    private var cutSet: [(planned: Int, reps: [Int], wave: String?)] { [(4, [8, 8, 7, 7], nil), (4, [8, 7, 7], nil)] }
+    /// Case e: a wave block, A 12,12,12 -> 13,13,13 and B 8,8,8 -> 8,8,8 (same-letter sessions compared).
+    private var waves: [(planned: Int, reps: [Int], wave: String?)] {
+        [(3, [12, 12, 12], "a"), (3, [8, 8, 8], "b"), (3, [13, 13, 13], "a"), (3, [8, 8, 8], "b")]
+    }
+
+    func test_theBestLine_isTheMostRepsInAnySet() throws {
+        XCTAssertEqual(try noLoadBlock(extraShortSet).cardBestText(unit: .lb), "best BW × 15", "not the 6-rep extra set")
+        XCTAssertEqual(try noLoadBlock(waves).cardBestText(unit: .lb), "best BW × 13", "not the 12-rep set because it is 12 or fewer")
+        XCTAssertEqual(try noLoadBlock(cutSet).cardBestText(unit: .lb), "best BW × 8")
+    }
+
     func test_aBodyweightLiftWithAddedLoad_keepsTheLoadDisplay() throws {
         let weighted: [([Int], [Double])] = [([8, 8, 8], [25, 25, 25]), ([8, 8, 8], [30, 30, 30]), ([8, 8, 8], [35, 35, 35])]
         let s = try summary("push_up", weighted, in: ModelContext(try BackupTestSupport.makeContainer()), bodyWeight: bodyWeight)

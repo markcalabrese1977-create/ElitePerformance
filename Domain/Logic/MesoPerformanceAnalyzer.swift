@@ -105,7 +105,8 @@ struct RepsCard: Equatable {
     let flatForLast: Int
     /// The chip: the analyzer's verdict rule applied to `trendChange`.
     let verdict: ExerciseVerdict
-    /// The reps of the block's best set (`BestSetRule.best`; every set is at the same load, so it picks by reps).
+    /// The most reps in any set of the block (not `BestSetRule.best`, which prefers a set of 12 reps or fewer and so could name a short
+    /// extra set when the lifter did 15).
     let bestReps: Int?
 }
 
@@ -482,7 +483,7 @@ enum MesoPerformanceAnalyzer {
                     blockChange: Self.blockChange(of: t.shown),
                     flatForLast: Self.flatForLast(t.shown),
                     verdict: Self.verdict(for: t.change, items: sessionsWithExercise.map(\.item)),
-                    bestReps: BestSetRule.best(of: allReps.map { (load: 1.0, reps: $0) })?.reps
+                    bestReps: allReps.max()
                 )
             }() : nil
 
