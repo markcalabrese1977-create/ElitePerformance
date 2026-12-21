@@ -584,17 +584,8 @@ struct MesoSummaryView: View {
                                 .fontWeight(.semibold)
                                 .foregroundColor(.primary)
 
-                            if summary.isNew {
-                                Text("New")
-                                    .font(.caption2)
-                                    .fontWeight(.bold)
-                                    .foregroundColor(.white)
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 2)
-                                    .background(Color.teal)
-                                    .clipShape(Capsule())
-                            } else if summary.isPR {
-                                Text("PR")
+                            if let badge = summary.cardBadge {
+                                Text(badge)
                                     .font(.caption2)
                                     .fontWeight(.bold)
                                     .foregroundColor(.white)
@@ -615,26 +606,23 @@ struct MesoSummaryView: View {
                     Spacer()
 
                     VStack(alignment: .trailing, spacing: 3) {
-                                            verdictBadge(summary.verdict)
+                                            let trend = summary.cardTrend
+                                            verdictBadge(trend.verdict)
 
-                                            if let best = summary.bestSet {
-                                                Text("best \(LoadFormatter(unit: unit).compact(best.load)) × \(best.reps)")
-                                                    .font(.caption2)
-                                                    .foregroundStyle(.secondary)
-                                            } else if summary.repsBased, let c = summary.closingReps {
-                                                Text("\(String(format: "%.1f", c)) reps/set")
+                                            if let best = summary.cardBestText(unit: unit) {
+                                                Text(best)
                                                     .font(.caption2)
                                                     .foregroundStyle(.secondary)
                                             }
 
-                                            if let change = summary.shownChange, let line = summary.changeLine(basisLabel: trendBasisLabel(summary.trendBasis)) {
+                                            if let change = trend.shownChange, let line = trend.changeLine(basisLabel: trendBasisLabel(trend.basis)) {
                                                 Text(line)
                                                     .font(.caption2)
                                                     .foregroundStyle(change > 0.005 ? Color.green : (change < -0.005 ? Color.orange : Color.secondary))
                                             }
 
-                                            if summary.totalSets > 0 {
-                                                Text("\(LoadFormatter.grouped(summary.totalSets)) sets · \(LoadFormatter(unit: unit).volumeGrouped(summary.totalVolume))")
+                                            if let totals = summary.cardTotalsText(unit: unit) {
+                                                Text(totals)
                                                     .font(.caption2)
                                                     .foregroundStyle(.tertiary)
                                             }
@@ -648,7 +636,11 @@ struct MesoSummaryView: View {
             }
             .buttonStyle(.plain)
 
-            if isExpanded && !summary.e1rmBySession.isEmpty {
+            if isExpanded, let reps = summary.repsCard {
+                Divider()
+                    .padding(.horizontal)
+                repsDetail(summary, reps)
+            } else if isExpanded && !summary.e1rmBySession.isEmpty {
                 Divider()
                     .padding(.horizontal)
 
@@ -718,6 +710,44 @@ struct MesoSummaryView: View {
                 .fill(Color(.systemBackground))
                 .shadow(radius: 1, y: 1)
         )
+    }
+
+    /// The expanded card of a bodyweight lift with no added load: sets and reps, and the reps per set of each session (no e1RM, no load).
+    private func repsDetail(_ summary: ExercisePerformanceSummary, _ reps: RepsCard) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Volume")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text("\(LoadFormatter.grouped(summary.totalSets)) sets · \(LoadFormatter.grouped(summary.totalReps)) reps")
+                    .font(.caption)
+                    .fontWeight(.semibold)
+            }
+            if reps.meanRepsBySession.count >= 2 {
+                Chart {
+                    ForEach(Array(reps.meanRepsBySession.enumerated()), id: \.offset) { idx, value in
+                        LineMark(x: .value("Session", idx), y: .value("Reps per set", value))
+                            .foregroundStyle(Color.blue)
+                            .interpolationMethod(.catmullRom)
+                        PointMark(x: .value("Session", idx), y: .value("Reps per set", value))
+                            .foregroundStyle(Color.blue)
+                            .symbolSize(25)
+                    }
+                }
+                .frame(height: 80)
+                .chartXAxis(.hidden)
+                .chartYAxis {
+                    AxisMarks(position: .leading, values: .automatic(desiredCount: 2)) { value in
+                        AxisValueLabel {
+                            if let v = value.as(Double.self) { Text("\(Int(v))").font(.caption2) }
+                        }
+                        AxisGridLine()
+                    }
+                }
+            }
+        }
+        .padding()
     }
 
     // MARK: - Next block section
@@ -898,7 +928,7 @@ struct MesoSummaryView: View {
     ///   a bodyweight lift with no body weight set uses reps per set.
     /// - "best" is the block's best single set of that lift (highest e1RM among sets of 12 reps or fewer).
     /// - sets and volume count the block's working sets (WorkingSetFilter: no warm-ups), load x reps.
-    static let trendCaption = "Chip and % = the trend of this lift's e1RM across the block's sessions (±3% = Holding). A Holding lift that rose more than 3% from its first session (first vs the median of the last three) reads \"+N% this block · flat for the last K sessions\". Best = top set of the block, load × reps. Sets · volume = working sets of the block (no warm-ups)."
+    static let trendCaption = "Chip and % = the trend of this lift's e1RM across the block's sessions (±3% = Holding). A Holding lift that rose more than 3% from its first session (first vs the median of the last three) reads \"+N% this block · flat for the last K sessions\". Best = top set of the block, load × reps. Sets · volume = working sets of the block (no warm-ups). A bodyweight lift with no added load reads in reps: best = BW × reps, the trend = reps per set, and total reps."
 
     /// The chip is one word. What it measures is stated once, in `trendCaption`, under the "By exercise" header.
     private func verdictBadge(_ verdict: ExerciseVerdict) -> some View {
@@ -1150,4 +1180,10 @@ struct MesoMuscleSection: View {
         let key = meso.id?.uuidString ?? "\(meso.persistentModelID)"
         summary = MuscleVolume.summary(snapshot: engine.snapshot, customs: customs, profile: profile, asOf: Date(), mesoKey: key, wholeBlock: true)
     }
+}
+
+extension ExercisePerformanceSummary {
+    /// The card's badge: "PR" when the block holds a record for this lift, else none. There is no "New" badge: on a first block every
+    /// lift is new, so it told the lifter nothing.
+    var cardBadge: String? { isPR ? "PR" : nil }
 }

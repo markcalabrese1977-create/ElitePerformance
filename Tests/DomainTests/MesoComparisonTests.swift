@@ -1132,3 +1132,222 @@ final class MesoVerdictLikeWithLikeTests: XCTestCase {
         XCTAssertEqual(s.verdict, .declining)
     }
 }
+
+// MARK: - Meso Summary: bodyweight lifts with no added load (built-in and custom)
+
+@MainActor
+final class MesoSummaryBodyweightTests: XCTestCase {
+    private var sandbox: DefaultsSandbox!
+    override func setUp() { super.setUp(); sandbox = DefaultsSandbox() }
+    override func tearDown() { sandbox.restore(); super.tearDown() }
+
+    private func day(_ n: Int) -> Date { Date(timeIntervalSince1970: 1_760_000_000 + Double(n) * 86_400) }
+    private let bodyWeight = 180.0
+
+    private func item(_ id: String, reps: [Int], loads: [Double]) -> SessionItem {
+        let i = SessionItem(order: 1, exerciseId: id, exerciseNameSnapshot: id, targetReps: 15, targetSets: reps.count, targetRIR: 2, suggestedLoad: 0,
+                            plannedRepsBySet: reps, plannedLoadsBySet: loads, plannedRIRsBySet: Array(repeating: 2, count: reps.count))
+        i.actualReps = reps; i.actualLoads = loads; i.actualRIRs = Array(repeating: 2, count: reps.count); i.isCompleted = true
+        return i
+    }
+
+    /// One block of `sessions` (reps per set, load per set) for one lift, analysed as the Meso Summary does (`AnalyticsEngine.mesoAnalysis`).
+    private func summary(_ id: String, _ sessions: [([Int], [Double])], in ctx: ModelContext, bodyWeight: Double?) throws -> ExercisePerformanceSummary {
+        let meso = MesoBlock(id: UUID(), name: "First", startDate: day(0), status: .active, totalWeeks: 4)
+        ctx.insert(meso)
+        for (n, (reps, loads)) in sessions.enumerated() {
+            let s = Session(date: day(7 * n), status: .completed, weekIndex: n + 1, dayLabel: "D", items: [item(id, reps: reps, loads: loads)])
+            s.meso = meso; meso.sessions.append(s); ctx.insert(s)
+        }
+        try ctx.save()
+        let a = try XCTUnwrap(AnalyticsEngine.mesoAnalysis(meso: meso, allPriorSessions: [], bodyWeight: bodyWeight))
+        return try XCTUnwrap(a.exerciseSummaries.first { $0.exerciseId == id })
+    }
+
+    private func line(_ label: String, _ s: ExercisePerformanceSummary) -> String {
+        let best = s.bestSet.map { "\($0.load) x \($0.reps)\($0.isFallback ? " (fallback)" : "")" } ?? "nil"
+        return "PROBE| \(label): isBW(catalog)=\(ExerciseCatalog.isBodyweight(exerciseId: s.exerciseId)) best=\(best) basis=\(s.trendBasis) "
+            + "repsBased=\(s.repsBased) verdict=\(s.verdict) shownChange=\(s.shownChange.map { String(format: "%+.3f", $0) } ?? "nil") "
+            + "line=\(s.changeLine(basisLabel: "?") ?? "nil") sets=\(s.totalSets) reps=\(s.totalReps) volume=\(s.totalVolume) isPR=\(s.isPR) isNew=\(s.isNew)"
+    }
+
+    private let highRep: [([Int], [Double])] = [([15, 15, 15], [0, 0, 0]), ([16, 16, 15], [0, 0, 0]), ([17, 16, 16], [0, 0, 0])]
+
+    /// Step 0 (a probe): a CUSTOM bodyweight lift made the way the app makes one (store + catalog mirror) goes through the Meso Summary
+    /// pipeline as a bodyweight lift, its load read as the profile body weight; the same lift with the mirror gone is not recognised.
+    func test_probe_aCustomBodyweightLift_isRecognised_throughTheCatalogMirror() throws {
+        let ctx = ModelContext(try BackupTestSupport.makeContainer())
+        let custom = ExerciseCatalog.addCustomExercise(name: "Probe Ring Dip", primaryMuscle: .chest, isCompound: true, isBodyweight: true, in: ctx)
+        let viaMirror = try summary(custom.id, highRep, in: ctx, bodyWeight: bodyWeight)
+        print(line("custom BW, mirror present", viaMirror))
+        XCTAssertTrue(ExerciseCatalog.isBodyweight(exerciseId: custom.id), "the mirror carries isBodyweight")
+        XCTAssertEqual(viaMirror.bestSet?.load, bodyWeight, "the card's load is the profile body weight")
+        XCTAssertEqual(viaMirror.totalSets, 9)
+
+        let builtIn = try summary("push_up", highRep, in: ModelContext(try BackupTestSupport.makeContainer()), bodyWeight: bodyWeight)
+        print(line("built-in BW push_up", builtIn))
+        XCTAssertEqual(builtIn.bestSet?.load, bodyWeight)
+
+        // The mirror gone (SwiftData still holds the custom): the analyzer reads the catalog only, so the lift is not bodyweight.
+        UserDefaults.standard.removeObject(forKey: "custom_exercises_v2")
+        let ctx2 = ModelContext(try BackupTestSupport.makeContainer())
+        ctx2.insert(CustomExercise(id: "custom_probe_store_only", name: "Probe Store Only", primaryMuscleRaw: MuscleGroup.chest.rawValue, isCompound: true, isBodyweight: true))
+        let storeOnly = try summary("custom_probe_store_only", highRep, in: ctx2, bodyWeight: bodyWeight)
+        print(line("custom BW, store only (no mirror)", storeOnly))
+        XCTAssertFalse(ExerciseCatalog.isBodyweight(exerciseId: "custom_probe_store_only"))
+    }
+
+    /// Every session reaches 17 reps once, the other sets climb: the load at 17+ reps is the body weight every time (the engine's trend is
+    /// +0.0%, Holding), while the reps per set rise ~8.5%.
+    private let climbing: [([Int], [Double])] = [([17, 15, 15], [0, 0, 0]), ([17, 16, 16], [0, 0, 0]), ([17, 17, 17], [0, 0, 0])]
+
+    func test_aBodyweightLiftWithNoAddedLoad_readsInReps_andTheEngineVerdictIsUnchanged() throws {
+        let s = try summary("push_up", climbing, in: ModelContext(try BackupTestSupport.makeContainer()), bodyWeight: bodyWeight)
+        // the engine (what the next block reads) is unchanged: the load trend at the body weight
+        XCTAssertEqual(s.verdict, .plateaued)
+        XCTAssertEqual(s.ownTrend.changeLine(basisLabel: "load at 17+ reps"), "+0.0% load at 17+ reps")
+        // the card reads in reps
+        let card = s.cardTrend
+        XCTAssertEqual(card.basis, .reps)
+        XCTAssertEqual(card.verdict, .progressing)
+        XCTAssertEqual(card.changeLine(basisLabel: "reps/set")?.hasSuffix("reps/set"), true, "\(card.changeLine(basisLabel: "reps/set") ?? "nil")")
+        XCTAssertGreaterThan(card.shownChange ?? 0, 0.03)
+        XCTAssertEqual(s.cardBestText(unit: .lb), "best BW × 17", "not the profile body weight as a load")
+        XCTAssertEqual(s.cardTotalsText(unit: .lb), "9 sets · 147 reps")
+        XCTAssertEqual(s.repsCard?.meanRepsBySession.count, 3)
+    }
+
+    func test_aCustomBodyweightLiftWithNoAddedLoad_readsInRepsToo() throws {
+        let ctx = ModelContext(try BackupTestSupport.makeContainer())
+        let custom = ExerciseCatalog.addCustomExercise(name: "Card Ring Dip", primaryMuscle: .chest, isCompound: true, isBodyweight: true, in: ctx)
+        let s = try summary(custom.id, climbing, in: ctx, bodyWeight: bodyWeight)
+        XCTAssertEqual(s.cardTrend.verdict, .progressing)
+        XCTAssertEqual(s.cardBestText(unit: .lb), "best BW × 17")
+        XCTAssertEqual(s.cardTotalsText(unit: .lb), "9 sets · 147 reps")
+    }
+
+    /// One block of one bodyweight lift with no added load: per session the planned set count, the reps logged and the wave letter.
+    /// `targetReps` / `repMin`: the item's rep target (default: the session's first logged reps, no minimum). `reduced`: the indices of
+    /// the sessions marked reduced.
+    private func noLoadBlock(_ sessions: [(planned: Int, reps: [Int], wave: String?)], targetReps: Int? = nil, repMin: Int? = nil,
+                             reduced: Set<Int> = []) throws -> ExercisePerformanceSummary {
+        let ctx = ModelContext(try BackupTestSupport.makeContainer())
+        let meso = MesoBlock(id: UUID(), name: "Block", startDate: day(0), status: .active, totalWeeks: 8)
+        ctx.insert(meso)
+        for (n, s) in sessions.enumerated() {
+            let i = SessionItem(order: 1, exerciseId: "push_up", exerciseNameSnapshot: "Push-Up", targetReps: targetReps ?? s.reps.first ?? 10, targetSets: s.planned,
+                                targetRIR: 2, suggestedLoad: 0, waveRaw: s.wave, plannedRepsBySet: Array(repeating: s.reps.first ?? 10, count: s.planned),
+                                plannedLoadsBySet: Array(repeating: 0, count: s.planned), plannedRIRsBySet: Array(repeating: 2, count: s.planned))
+            i.prescribedSets = s.planned
+            i.repMin = repMin
+            i.actualReps = s.reps; i.actualLoads = Array(repeating: 0, count: s.reps.count); i.actualRIRs = Array(repeating: 2, count: s.reps.count)
+            i.isCompleted = true
+            let session = Session(date: day(7 * n), status: .completed, weekIndex: n + 1, dayLabel: "D", items: [i])
+            if reduced.contains(n) { session.isReduced = true }
+            session.meso = meso; meso.sessions.append(session); ctx.insert(session)
+        }
+        try ctx.save()
+        return try XCTUnwrap(try XCTUnwrap(MesoPerformanceAnalyzer.analyze(meso: meso, allPriorSessions: [], bodyWeight: bodyWeight)).exerciseSummaries.first)
+    }
+
+    /// Case a: 15,15,15 then 15,15,15,6 (an extra short set).
+    private var extraShortSet: [(planned: Int, reps: [Int], wave: String?)] { [(3, [15, 15, 15], nil), (3, [15, 15, 15, 6], nil)] }
+    /// Case b: 4 planned, 8,8,7,7 then 8,7,7 (a set cut).
+    private var cutSet: [(planned: Int, reps: [Int], wave: String?)] { [(4, [8, 8, 7, 7], nil), (4, [8, 7, 7], nil)] }
+    /// Case e: a wave block, A 12,12,12 -> 13,13,13 and B 8,8,8 -> 8,8,8 (same-letter sessions compared).
+    private var waves: [(planned: Int, reps: [Int], wave: String?)] {
+        [(3, [12, 12, 12], "a"), (3, [8, 8, 8], "b"), (3, [13, 13, 13], "a"), (3, [8, 8, 8], "b")]
+    }
+
+    func test_theBestLine_isTheMostRepsInAnySet() throws {
+        XCTAssertEqual(try noLoadBlock(extraShortSet).cardBestText(unit: .lb), "best BW × 15", "not the 6-rep extra set")
+        XCTAssertEqual(try noLoadBlock(waves).cardBestText(unit: .lb), "best BW × 13", "not the 12-rep set because it is 12 or fewer")
+        XCTAssertEqual(try noLoadBlock(cutSet).cardBestText(unit: .lb), "best BW × 8")
+    }
+
+    func test_theRepsTrend_readsTheFirstPlannedSets() throws {
+        // a: the extra short set (6) after the 3 planned is not in the trend: Holding at +0.0%, not Declining at -15%
+        let a = try noLoadBlock(extraShortSet).cardTrend
+        XCTAssertEqual(a.verdict, .plateaued)
+        XCTAssertEqual(a.changeLine(basisLabel: "reps/set"), "+0.0% reps/set")
+        // b: 4 planned, one cut: the 3 logged sets are the first N; unchanged (Holding, -2.2%)
+        let b = try noLoadBlock(cutSet).cardTrend
+        XCTAssertEqual(b.verdict, .plateaued)
+        XCTAssertEqual(b.changeLine(basisLabel: "reps/set"), "-2.2% reps/set")
+        // e: the wave block, same-letter sessions compared; unchanged (Progressing, +4.2%)
+        let e = try noLoadBlock(waves).cardTrend
+        XCTAssertEqual(e.verdict, .progressing)
+        XCTAssertEqual(e.changeLine(basisLabel: "reps/set"), "+4.2% reps/set")
+        // a planned count of 0 uses every logged set: the short set counts again
+        let zero = try noLoadBlock([(0, [15, 15, 15], nil), (0, [15, 15, 15, 6], nil)]).cardTrend
+        XCTAssertEqual(zero.verdict, .declining)
+        XCTAssertEqual(zero.changeLine(basisLabel: "reps/set"), "-15.0% reps/set")
+    }
+
+    func test_aReducedSession_isNotInTheRepsTrend() throws {
+        let s = try noLoadBlock([(3, [15, 15, 15], nil), (3, [8, 8, 8], nil), (3, [16, 16, 16], nil)], reduced: [1])
+        XCTAssertEqual(s.repsCard?.meanRepsBySession, [15, 16], "the reduced 8,8,8 session is not in the card's series")
+    }
+
+    func test_theRepsChip_readsDeclining_onlyWhenTheLatestSessionMissesTheRepFloor() throws {
+        // (1) planned 10: 12,12,12 then 10,10,10 is still on target: Holding, the % line keeps the trend
+        let onTarget = try noLoadBlock([(3, [12, 12, 12], nil), (3, [10, 10, 10], nil)], targetReps: 10).cardTrend
+        XCTAssertEqual(onTarget.verdict, .plateaued)
+        XCTAssertEqual(onTarget.changeLine(basisLabel: "reps/set"), "-16.7% reps/set")
+        // (2) planned 10: 12,12,12 then 8,8,8 is below the target: Declining
+        let below = try noLoadBlock([(3, [12, 12, 12], nil), (3, [8, 8, 8], nil)], targetReps: 10).cardTrend
+        XCTAssertEqual(below.verdict, .declining)
+        XCTAssertEqual(below.changeLine(basisLabel: "reps/set"), "-33.3% reps/set")
+        // (3) Progressing is unchanged
+        let up = try noLoadBlock([(3, [10, 10, 10], nil), (3, [12, 12, 12], nil)], targetReps: 10).cardTrend
+        XCTAssertEqual(up.verdict, .progressing)
+        XCTAssertEqual(up.changeLine(basisLabel: "reps/set"), "+20.0% reps/set")
+        // repMin is the floor when the item has one: target 12, minimum 9, 12 -> 10 is Holding
+        XCTAssertEqual(try noLoadBlock([(3, [12, 12, 12], nil), (3, [10, 10, 10], nil)], targetReps: 12, repMin: 9).cardTrend.verdict, .plateaued)
+        // no rep target at all: the rule as it was
+        XCTAssertEqual(try noLoadBlock([(3, [12, 12, 12], nil), (3, [10, 10, 10], nil)], targetReps: 0).cardTrend.verdict, .declining)
+    }
+
+    func test_aBodyweightLiftWithAddedLoad_keepsTheLoadDisplay() throws {
+        let weighted: [([Int], [Double])] = [([8, 8, 8], [25, 25, 25]), ([8, 8, 8], [30, 30, 30]), ([8, 8, 8], [35, 35, 35])]
+        let s = try summary("push_up", weighted, in: ModelContext(try BackupTestSupport.makeContainer()), bodyWeight: bodyWeight)
+        XCTAssertNil(s.repsCard)
+        XCTAssertEqual(s.cardTrend.verdict, s.verdict)
+        XCTAssertEqual(s.cardTrend.basis, s.trendBasis)
+        XCTAssertEqual(s.cardBestText(unit: .lb), "best \(LoadFormatter(unit: .lb).compact(35)) × 8")
+        XCTAssertEqual(s.cardTotalsText(unit: .lb), "9 sets · \(LoadFormatter(unit: .lb).volumeGrouped(s.totalVolume))")
+    }
+}
+
+// MARK: - Meso Summary: the card's badge
+
+@MainActor
+final class MesoSummaryBadgeTests: XCTestCase {
+    private func day(_ n: Int) -> Date { Date(timeIntervalSince1970: 1_760_000_000 + Double(n) * 86_400) }
+
+    private func summary(_ current: [(Int, [Int], [Double])]) throws -> ExercisePerformanceSummary {
+        let ctx = ModelContext(try BackupTestSupport.makeContainer())
+        let meso = MesoBlock(id: UUID(), name: "First", startDate: day(0), status: .active, totalWeeks: 4)
+        ctx.insert(meso)
+        for (d, reps, loads) in current {
+            let i = SessionItem(order: 1, exerciseId: "barbell_curl", exerciseNameSnapshot: "Curl", targetReps: 10, targetSets: reps.count, targetRIR: 2,
+                                suggestedLoad: 0, plannedRepsBySet: reps, plannedLoadsBySet: loads, plannedRIRsBySet: Array(repeating: 2, count: reps.count))
+            i.actualReps = reps; i.actualLoads = loads; i.actualRIRs = Array(repeating: 2, count: reps.count); i.isCompleted = true
+            let s = Session(date: day(d), status: .completed, weekIndex: 1 + d / 7, dayLabel: "D", items: [i])
+            s.meso = meso; meso.sessions.append(s); ctx.insert(s)
+        }
+        return try XCTUnwrap(try XCTUnwrap(MesoPerformanceAnalyzer.analyze(meso: meso, allPriorSessions: [])).exerciseSummaries.first)
+    }
+
+    func test_aFirstExposureWithNoRecordAfter_hasNoBadge() throws {
+        let s = try summary([(0, [10, 10], [60, 60]), (7, [10], [55])])
+        XCTAssertTrue(s.isNew, "precondition: the analyzer's rule is unchanged")
+        XCTAssertNil(s.cardBadge, "no New badge on the card")
+    }
+
+    func test_aRecordInTheBlock_stillShowsPR() throws {
+        let s = try summary([(0, [10], [60]), (7, [10], [65])])
+        XCTAssertTrue(s.isPR)
+        XCTAssertEqual(s.cardBadge, "PR")
+    }
+}

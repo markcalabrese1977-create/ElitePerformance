@@ -88,6 +88,27 @@ struct ExercisePerformanceSummary {
 
         /// Total volume (load × reps) for this exercise across the meso.
         let totalVolume: Double
+
+        /// Card only: set for a bodyweight lift with no added load in the block (every working set at load 0). The card shows reps (best
+        /// "BW × reps", total reps, the reps-per-set trend) instead of numbers that are only the profile body weight. Never read by the
+        /// engine: `verdict`, `trendChange` and `flatForLast` above are unchanged and still gate the next block.
+        var repsCard: RepsCard? = nil
+}
+
+/// The By-exercise card's reps view of a bodyweight lift with no added load.
+struct RepsCard: Equatable {
+    /// Per session, the mean reps of the first N logged sets in set order, N = the planned set count (`meanRepsOfPlannedSets`); deload
+    /// weeks and reduced sessions out, as for every trend.
+    let meanRepsBySession: [Double]
+    /// The trend of `meanRepsBySession` (like with like across wave letters), the same measure the verdict uses for any lift.
+    let trendChange: Double?
+    let blockChange: Double?
+    let flatForLast: Int
+    /// The chip: the analyzer's verdict rule applied to `trendChange`.
+    let verdict: ExerciseVerdict
+    /// The most reps in any set of the block (not `BestSetRule.best`, which prefers a set of 12 reps or fewer and so could name a short
+    /// extra set when the lifter did 15).
+    let bestReps: Int?
 }
 
 /// Full end-of-meso analysis result.
@@ -254,6 +275,46 @@ enum MesoPerformanceAnalyzer {
     ///   - meso: The meso block to analyze.
     ///   - allPriorSessions: Sessions from previous mesos — used for PR detection.
     /// - Returns: A `MesoAnalysis` if there are enough completed sessions, nil otherwise.
+    /// The reps card's per-session value: the mean reps of the first N logged sets in set order, N = the planned set count
+    /// (`effectivePrescribedSets`), so an extra short set added after the plan does not drag the session down. A planned count of 0
+    /// uses every logged set. Nil when no set was logged.
+    static func meanRepsOfPlannedSets(_ item: SessionItem) -> Double? {
+        let logged = (0..<min(item.actualLoads.count, item.actualReps.count)).map { item.actualReps[$0] }.filter { $0 > 0 }
+        let planned = item.effectivePrescribedSets
+        let used = planned > 0 ? Array(logged.prefix(planned)) : logged
+        return used.isEmpty ? nil : Double(used.reduce(0, +)) / Double(used.count)
+    }
+
+    /// The reps card's chip: the verdict rule on the reps trend, except that Declining stands only when the most recent session's value
+    /// (`meanRepsOfPlannedSets`) is below that item's rep floor (`repMin`, else `targetReps`). A lifter who drops from 12 to 10 reps on a
+    /// target of 10 is still on target: Holding, the same way a loaded lift whose latest decision was an increase reads Holding (the chip
+    /// changes, the % line keeps the trend). An item with no rep target keeps the rule as it is.
+    static func repsCardVerdict(trend: Double?, items: [SessionItem]) -> ExerciseVerdict {
+        let v = verdict(for: trend, items: items)
+        guard v == .declining,
+              let latest = items.last(where: { meanRepsOfPlannedSets($0) != nil }), let value = meanRepsOfPlannedSets(latest),
+              let floor = repFloor(of: latest) else { return v }
+        return value < Double(floor) ? .declining : .plateaued
+    }
+
+    /// An item's planned minimum reps: `repMin`, else `targetReps`; nil when it has no rep target.
+    static func repFloor(of item: SessionItem) -> Int? {
+        if let m = item.repMin, m > 0 { return m }
+        return item.targetReps > 0 ? item.targetReps : nil
+    }
+
+    /// The verdict rule: a trend of +3% or more is Progressing, -3% or less Declining (Holding when the latest decision was an
+    /// increase), else Holding; no trend is Insufficient.
+    static func verdict(for delta: Double?, items: [SessionItem]) -> ExerciseVerdict {
+        guard let delta else { return .insufficient }
+        if delta >= Self.verdictThreshold { return .progressing }
+        if delta <= -Self.verdictThreshold {
+            // A lift whose latest decision was an increase is never Declining.
+            return Self.lastDecisionWasIncrease(items) ? .plateaued : .declining
+        }
+        return .plateaued
+    }
+
     static func analyze(
         meso: MesoBlock,
         allPriorSessions: [Session],
@@ -431,15 +492,31 @@ enum MesoPerformanceAnalyzer {
             let seriesShown = repsBased ? repsTrend.shown : shownSeries
 
             // Verdict: the trend across every session of the block (`trendChange(of:)`), +-3%.
-            let verdict: ExerciseVerdict = {
-                guard let delta = repsBased ? repsChange : trendChange else { return .insufficient }
-                if delta >= Self.verdictThreshold { return .progressing }
-                if delta <= -Self.verdictThreshold {
-                    // A lift whose latest decision was an increase is never Declining.
-                    return Self.lastDecisionWasIncrease(sessionsWithExercise.map(\.item)) ? .plateaued : .declining
+            let verdict = Self.verdict(for: repsBased ? repsChange : trendChange, items: sessionsWithExercise.map(\.item))
+
+            // Card only: a bodyweight lift with no added load anywhere in the block reads in reps on its card (the verdict above is untouched).
+            let noAddedLoad = sessionsWithExercise.allSatisfy { pair in
+                isBW(pair.item) && !(0..<min(pair.item.actualLoads.count, pair.item.actualReps.count)).contains {
+                    pair.item.actualReps[$0] > 0 && pair.item.actualLoads[$0] > 0
                 }
-                return .plateaued
-            }()
+            }
+            let repsCard: RepsCard? = noAddedLoad ? {
+                let points = sessionsWithExercise.compactMap { pair in
+                    Self.meanRepsOfPlannedSets(pair.item).map { (letter: Self.waveLetter(of: pair.item), value: $0) }
+                }
+                let t = Self.likeWithLikeTrend(points, waveBlock: waveBlock)
+                let allReps = sessionsWithExercise.flatMap { pair in
+                    (0..<min(pair.item.actualLoads.count, pair.item.actualReps.count)).map { pair.item.actualReps[$0] }.filter { $0 > 0 }
+                }
+                return RepsCard(
+                    meanRepsBySession: points.map(\.value),
+                    trendChange: t.change,
+                    blockChange: Self.blockChange(of: t.shown),
+                    flatForLast: Self.flatForLast(t.shown),
+                    verdict: Self.repsCardVerdict(trend: t.change, items: sessionsWithExercise.map(\.item)),
+                    bestReps: allReps.max()
+                )
+            }() : nil
 
 
             // PR detection: the events of this block for this lift. PR = at least one record event in the block. New = the lift's
@@ -488,7 +565,8 @@ enum MesoPerformanceAnalyzer {
                             isNew: isNew,
                             totalSets: exSets,
                             totalReps: exReps,
-                            totalVolume: exVolume
+                            totalVolume: exVolume,
+                            repsCard: repsCard
                         ))
         }
 
@@ -519,7 +597,13 @@ enum MesoPerformanceAnalyzer {
 
 
 
-extension ExercisePerformanceSummary {
+/// What a By-exercise card's chip and % line read: the lift's own trend, or the reps trend of a bodyweight lift with no added load.
+struct CardTrend {
+    let verdict: ExerciseVerdict
+    let basis: ExerciseTrendBasis
+    let trendChange: Double?
+    let blockChange: Double?
+    let flatForLast: Int
 
     /// The row shows the same measure as its chip: the Theil-Sen trend. The one exception is a Holding chip whose level change (the first
     /// exposure against the median of the last three) is above +3%: an early step, then a plateau.
@@ -537,5 +621,37 @@ extension ExercisePerformanceSummary {
         let pct = String(format: "%+.1f%%", change * 100)
         if showsFlatAfterRise { return "\(pct) this block · flat for the last \(flatForLast) sessions" }
         return "\(pct) \(basisLabel)"
+    }
+}
+
+extension ExercisePerformanceSummary {
+    /// The lift's own trend (what the verdict and the next block read).
+    var ownTrend: CardTrend {
+        CardTrend(verdict: verdict, basis: trendBasis, trendChange: trendChange, blockChange: blockChange, flatForLast: flatForLast)
+    }
+
+    /// What the card shows: the reps trend for a bodyweight lift with no added load, else the lift's own trend.
+    var cardTrend: CardTrend {
+        guard let r = repsCard else { return ownTrend }
+        return CardTrend(verdict: r.verdict, basis: .reps, trendChange: r.trendChange, blockChange: r.blockChange, flatForLast: r.flatForLast)
+    }
+
+    var showsFlatAfterRise: Bool { ownTrend.showsFlatAfterRise }
+    var shownChange: Double? { ownTrend.shownChange }
+    func changeLine(basisLabel: String) -> String? { ownTrend.changeLine(basisLabel: basisLabel) }
+
+    /// The card's "best" line: "best BW × 17" for a bodyweight lift with no added load, else "best 225 × 5" (nil when there is none).
+    func cardBestText(unit: LoadUnit) -> String? {
+        if let r = repsCard { return r.bestReps.map { "best BW × \($0)" } }
+        if let best = bestSet { return "best \(LoadFormatter(unit: unit).compact(best.load)) × \(best.reps)" }
+        if repsBased, let c = closingReps { return "\(String(format: "%.1f", c)) reps/set" }
+        return nil
+    }
+
+    /// The card's totals line: "9 sets · 141 reps" for a bodyweight lift with no added load, else "9 sets · 25,380 lb" (nil with no sets).
+    func cardTotalsText(unit: LoadUnit) -> String? {
+        guard totalSets > 0 else { return nil }
+        if repsCard != nil { return "\(LoadFormatter.grouped(totalSets)) sets · \(LoadFormatter.grouped(totalReps)) reps" }
+        return "\(LoadFormatter.grouped(totalSets)) sets · \(LoadFormatter(unit: unit).volumeGrouped(totalVolume))"
     }
 }
