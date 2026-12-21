@@ -285,6 +285,24 @@ enum MesoPerformanceAnalyzer {
         return used.isEmpty ? nil : Double(used.reduce(0, +)) / Double(used.count)
     }
 
+    /// The reps card's chip: the verdict rule on the reps trend, except that Declining stands only when the most recent session's value
+    /// (`meanRepsOfPlannedSets`) is below that item's rep floor (`repMin`, else `targetReps`). A lifter who drops from 12 to 10 reps on a
+    /// target of 10 is still on target: Holding, the same way a loaded lift whose latest decision was an increase reads Holding (the chip
+    /// changes, the % line keeps the trend). An item with no rep target keeps the rule as it is.
+    static func repsCardVerdict(trend: Double?, items: [SessionItem]) -> ExerciseVerdict {
+        let v = verdict(for: trend, items: items)
+        guard v == .declining,
+              let latest = items.last(where: { meanRepsOfPlannedSets($0) != nil }), let value = meanRepsOfPlannedSets(latest),
+              let floor = repFloor(of: latest) else { return v }
+        return value < Double(floor) ? .declining : .plateaued
+    }
+
+    /// An item's planned minimum reps: `repMin`, else `targetReps`; nil when it has no rep target.
+    static func repFloor(of item: SessionItem) -> Int? {
+        if let m = item.repMin, m > 0 { return m }
+        return item.targetReps > 0 ? item.targetReps : nil
+    }
+
     /// The verdict rule: a trend of +3% or more is Progressing, -3% or less Declining (Holding when the latest decision was an
     /// increase), else Holding; no trend is Insufficient.
     static func verdict(for delta: Double?, items: [SessionItem]) -> ExerciseVerdict {
@@ -495,7 +513,7 @@ enum MesoPerformanceAnalyzer {
                     trendChange: t.change,
                     blockChange: Self.blockChange(of: t.shown),
                     flatForLast: Self.flatForLast(t.shown),
-                    verdict: Self.verdict(for: t.change, items: sessionsWithExercise.map(\.item)),
+                    verdict: Self.repsCardVerdict(trend: t.change, items: sessionsWithExercise.map(\.item)),
                     bestReps: allReps.max()
                 )
             }() : nil

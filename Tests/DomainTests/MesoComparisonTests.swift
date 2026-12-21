@@ -1289,6 +1289,25 @@ final class MesoSummaryBodyweightTests: XCTestCase {
         XCTAssertEqual(s.repsCard?.meanRepsBySession, [15, 16], "the reduced 8,8,8 session is not in the card's series")
     }
 
+    func test_theRepsChip_readsDeclining_onlyWhenTheLatestSessionMissesTheRepFloor() throws {
+        // (1) planned 10: 12,12,12 then 10,10,10 is still on target: Holding, the % line keeps the trend
+        let onTarget = try noLoadBlock([(3, [12, 12, 12], nil), (3, [10, 10, 10], nil)], targetReps: 10).cardTrend
+        XCTAssertEqual(onTarget.verdict, .plateaued)
+        XCTAssertEqual(onTarget.changeLine(basisLabel: "reps/set"), "-16.7% reps/set")
+        // (2) planned 10: 12,12,12 then 8,8,8 is below the target: Declining
+        let below = try noLoadBlock([(3, [12, 12, 12], nil), (3, [8, 8, 8], nil)], targetReps: 10).cardTrend
+        XCTAssertEqual(below.verdict, .declining)
+        XCTAssertEqual(below.changeLine(basisLabel: "reps/set"), "-33.3% reps/set")
+        // (3) Progressing is unchanged
+        let up = try noLoadBlock([(3, [10, 10, 10], nil), (3, [12, 12, 12], nil)], targetReps: 10).cardTrend
+        XCTAssertEqual(up.verdict, .progressing)
+        XCTAssertEqual(up.changeLine(basisLabel: "reps/set"), "+20.0% reps/set")
+        // repMin is the floor when the item has one: target 12, minimum 9, 12 -> 10 is Holding
+        XCTAssertEqual(try noLoadBlock([(3, [12, 12, 12], nil), (3, [10, 10, 10], nil)], targetReps: 12, repMin: 9).cardTrend.verdict, .plateaued)
+        // no rep target at all: the rule as it was
+        XCTAssertEqual(try noLoadBlock([(3, [12, 12, 12], nil), (3, [10, 10, 10], nil)], targetReps: 0).cardTrend.verdict, .declining)
+    }
+
     func test_aBodyweightLiftWithAddedLoad_keepsTheLoadDisplay() throws {
         let weighted: [([Int], [Double])] = [([8, 8, 8], [25, 25, 25]), ([8, 8, 8], [30, 30, 30]), ([8, 8, 8], [35, 35, 35])]
         let s = try summary("push_up", weighted, in: ModelContext(try BackupTestSupport.makeContainer()), bodyWeight: bodyWeight)
