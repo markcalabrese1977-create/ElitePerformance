@@ -1227,18 +1227,23 @@ final class MesoSummaryBodyweightTests: XCTestCase {
     }
 
     /// One block of one bodyweight lift with no added load: per session the planned set count, the reps logged and the wave letter.
-    private func noLoadBlock(_ sessions: [(planned: Int, reps: [Int], wave: String?)]) throws -> ExercisePerformanceSummary {
+    /// `targetReps` / `repMin`: the item's rep target (default: the session's first logged reps, no minimum). `reduced`: the indices of
+    /// the sessions marked reduced.
+    private func noLoadBlock(_ sessions: [(planned: Int, reps: [Int], wave: String?)], targetReps: Int? = nil, repMin: Int? = nil,
+                             reduced: Set<Int> = []) throws -> ExercisePerformanceSummary {
         let ctx = ModelContext(try BackupTestSupport.makeContainer())
         let meso = MesoBlock(id: UUID(), name: "Block", startDate: day(0), status: .active, totalWeeks: 8)
         ctx.insert(meso)
         for (n, s) in sessions.enumerated() {
-            let i = SessionItem(order: 1, exerciseId: "push_up", exerciseNameSnapshot: "Push-Up", targetReps: s.reps.first ?? 10, targetSets: s.planned,
+            let i = SessionItem(order: 1, exerciseId: "push_up", exerciseNameSnapshot: "Push-Up", targetReps: targetReps ?? s.reps.first ?? 10, targetSets: s.planned,
                                 targetRIR: 2, suggestedLoad: 0, waveRaw: s.wave, plannedRepsBySet: Array(repeating: s.reps.first ?? 10, count: s.planned),
                                 plannedLoadsBySet: Array(repeating: 0, count: s.planned), plannedRIRsBySet: Array(repeating: 2, count: s.planned))
             i.prescribedSets = s.planned
+            i.repMin = repMin
             i.actualReps = s.reps; i.actualLoads = Array(repeating: 0, count: s.reps.count); i.actualRIRs = Array(repeating: 2, count: s.reps.count)
             i.isCompleted = true
             let session = Session(date: day(7 * n), status: .completed, weekIndex: n + 1, dayLabel: "D", items: [i])
+            if reduced.contains(n) { session.isReduced = true }
             session.meso = meso; meso.sessions.append(session); ctx.insert(session)
         }
         try ctx.save()
@@ -1277,6 +1282,11 @@ final class MesoSummaryBodyweightTests: XCTestCase {
         let zero = try noLoadBlock([(0, [15, 15, 15], nil), (0, [15, 15, 15, 6], nil)]).cardTrend
         XCTAssertEqual(zero.verdict, .declining)
         XCTAssertEqual(zero.changeLine(basisLabel: "reps/set"), "-15.0% reps/set")
+    }
+
+    func test_aReducedSession_isNotInTheRepsTrend() throws {
+        let s = try noLoadBlock([(3, [15, 15, 15], nil), (3, [8, 8, 8], nil), (3, [16, 16, 16], nil)], reduced: [1])
+        XCTAssertEqual(s.repsCard?.meanRepsBySession, [15, 16], "the reduced 8,8,8 session is not in the card's series")
     }
 
     func test_aBodyweightLiftWithAddedLoad_keepsTheLoadDisplay() throws {
