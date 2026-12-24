@@ -295,6 +295,42 @@ final class CoachMessageLandingTests: XCTestCase {
         XCTAssertFalse(waveless.message.contains("Dec 11"), waveless.message)
     }
 
+    func test_differentWeekSentence_usesTheArticleOfTheLettersSound() throws {
+        let dec11 = Calendar.current.date(from: DateComponents(year: 2026, month: 12, day: 11))!
+        for (source, next, text) in [("b", "a", "an A"), ("a", "b", "a B"), ("a", "c", "a C"), ("a", "e", "an E"), ("a", "f", "an F")] {
+            let rec = try XCTUnwrap(CoachingEngine.recommend(for: bumpEarningItem(waveRaw: source), minLoadIncrement: 5, carryForwardTarget: .exists,
+                landing: .init(date: dec11, nextWeekLetter: next)))
+            XCTAssertTrue(rec.message.hasSuffix("Next week is \(text) week with its own target."), rec.message)
+        }
+    }
+
+    func test_indefiniteArticle_everyLetter_andWords() {
+        for l in "ABCDEFGHIJKLMNOPQRSTUVWXYZ".map(String.init) {
+            let article = "AEFHILMNORSX".contains(l) ? "an" : "a"
+            XCTAssertEqual(l.withIndefiniteArticle, "\(article) \(l)")
+            XCTAssertEqual(l.lowercased().withIndefiniteArticle, "\(article) \(l.lowercased())")
+        }
+        XCTAssertEqual("deload".withIndefiniteArticle, "a deload")
+        XCTAssertEqual("".withIndefiniteArticle, "")
+    }
+
+    /// No text writes a fixed "a" before a week letter put in at run time ("in a \\(letter) week").
+    func test_noSourceFileHardCodesTheArticleBeforeAWeekLetter() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let pattern = try NSRegularExpression(pattern: #"\b[Aa]n? \\\([^"]*\)[ -]week"#)
+        var scanned = 0
+        for folder in ["App", "Domain", "Features", "Shared", "Utilities"] {
+            let files = try XCTUnwrap(FileManager.default.enumerator(at: root.appendingPathComponent(folder), includingPropertiesForKeys: nil))
+            for case let url as URL in files where url.pathExtension == "swift" {
+                scanned += 1
+                for line in try String(contentsOf: url, encoding: .utf8).components(separatedBy: "\n") {
+                    XCTAssertNil(pattern.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)), "\(url.lastPathComponent): \(line)")
+                }
+            }
+        }
+        XCTAssertGreaterThan(scanned, 50)
+    }
+
     func test_landingHelper_findsTheTargetDate_andTheDifferentWeekTypeOfTheNextSameDaySession() throws {
         let schema = Schema([Session.self, SessionItem.self, SetLog.self, MesoBlock.self, UserProfile.self, User.self, CustomExercise.self])
         let container = try ModelContainer(for: schema, configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none))

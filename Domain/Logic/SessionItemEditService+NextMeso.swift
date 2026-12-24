@@ -677,7 +677,7 @@ extension SessionItemEditService {
                 if let lo = i.setMin, lo > ip.targetSets { problems.append("\(t): setMin \(lo) above sets \(ip.targetSets)") }
                 if let hi = i.setMax, hi < ip.targetSets { problems.append("\(t): setMax \(hi) below sets \(ip.targetSets)") }
                 if sp.letter.isEmpty == false, WavePrescriptionGuard.isWaveLetter(sp.letter) == false, i.waveRaw?.lowercased() != sp.letter {
-                    problems.append("\(t): wave \(i.waveRaw ?? "nil") in a \(sp.letter) week")
+                    problems.append("\(t): wave \(i.waveRaw ?? "nil") in \(sp.letter.withIndefiniteArticle) week")
                 }
             }
         }

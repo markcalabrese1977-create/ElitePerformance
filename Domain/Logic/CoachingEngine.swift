@@ -143,7 +143,7 @@ struct CoachingEngine {
         var message = rec.message
         message.replaceSubrange(r, with: "\(phrase) (\(CarryForwardLanding.dayText(landing.date)))")
         if let letter = landing.nextWeekLetter, letter.lowercased() != wave {
-            message += " Next week is a \(letter.uppercased()) week with its own target."
+            message += " Next week is \(letter.uppercased().withIndefiniteArticle) week with its own target."
         }
         return CoachingRecommendation(message: message, nextSuggestedLoad: rec.nextSuggestedLoad, nextTopLoad: rec.nextTopLoad)
     }
