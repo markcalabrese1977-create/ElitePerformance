@@ -143,7 +143,7 @@ struct CoachingEngine {
         var message = rec.message
         message.replaceSubrange(r, with: "\(phrase) (\(CarryForwardLanding.dayText(landing.date)))")
         if let letter = landing.nextWeekLetter, letter.lowercased() != wave {
-            message += " Next week is a \(letter.uppercased()) week with its own target."
+            message += " Next week is \(letter.uppercased().withIndefiniteArticle) week with its own target."
         }
         return CoachingRecommendation(message: message, nextSuggestedLoad: rec.nextSuggestedLoad, nextTopLoad: rec.nextTopLoad)
     }
@@ -369,10 +369,10 @@ struct CoachingEngine {
         return parts.joined(separator: "; ")
     }
 
-    /// The note on a COMPLETED item with fewer logged sets than planned: "1 of 3 planned sets logged (2 flagged disruption) — load held next
-    /// time." `skips` are the reasons of the skipped planned sets (`.none` = skipped with no reason). Nil when every planned set was logged.
-    /// It cites no load, so the stale-note hygiene never hides it.
-    static func shortItemNote(planned: Int, logged: Int, skips: [SetFeedback]) -> String? {
+    /// The note on a COMPLETED item with fewer logged sets than planned: "1 of 3 planned sets logged (2 flagged disruption)." `skips` are the
+    /// reasons of the skipped planned sets (`.none` = skipped with no reason). Nil when every planned set was logged. `ending` is what the next
+    /// session got (`shortItemEnding`): known only once Finish has written it, so the note logged with the last set has none.
+    static func shortItemNote(planned: Int, logged: Int, skips: [SetFeedback], ending: String? = nil) -> String? {
         guard planned > 0, logged < planned else { return nil }
         var order: [SetFeedback] = []
         for s in skips where !order.contains(s) { order.append(s) }
@@ -381,7 +381,23 @@ struct CoachingEngine {
             return reason == .none ? "\(n) skipped" : "\(n) flagged \(reason.rawValue)"
         }
         let tail = parts.isEmpty ? "" : " (\(parts.joined(separator: ", ")))"
-        return "ℹ️ \(logged) of \(planned) planned sets logged\(tail) — load held next time."
+        return "ℹ️ \(logged) of \(planned) planned sets logged\(tail)\(ending.map { " — \($0)" } ?? "")."
+    }
+
+    static let shortItemReducedEnding = "reduced session, your plan is unchanged"
+
+    /// How a short item's note ends, read from what the next same-letter session (`target`) plans once the write is done: "load held at 45 next
+    /// time" only when every back-off set plans the load performed on `source`, else the target's own load ("95 next time"; "225–245 next time"
+    /// when its sets differ). Nil when the target plans no load (a bodyweight lift, a lift with no history).
+    static func shortItemEnding(source: SessionItem, target: SessionItem, unit: LoadUnit) -> String? {
+        // The loads its sets show: the slot's own, else the suggested load. A hand-edited plan keeps its loads in the slots only.
+        let slots = target.backOffValues(target.plannedLoadsBySet)
+        let loads = (0..<max(1, target.targetSets)).map { $0 < slots.count && slots[$0] > 0 ? slots[$0] : target.suggestedLoad }.filter { $0 > 0 }
+        guard let low = loads.min(), let high = loads.max() else { return nil }
+        let lowText = compactLoad(low, unit: unit), highText = compactLoad(high, unit: unit)
+        guard lowText == highText else { return "\(lowText)–\(highText) next time" }
+        if let held = heldLoad(for: source), held > 0, compactLoad(held, unit: unit) == lowText { return "load held at \(lowText) next time" }
+        return "\(lowText) next time"
     }
 
     /// Back-off working sets = any back-off set with both load and reps > 0, minus warmups (< 50% of

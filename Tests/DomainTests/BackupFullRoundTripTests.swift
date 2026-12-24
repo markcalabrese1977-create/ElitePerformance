@@ -6458,14 +6458,15 @@ final class RIRAdjustedProgressionTests: XCTestCase {
 
     func test_shortItemNote_loggedOfPlanned_withTheSkipReasons() {
         XCTAssertEqual(CoachingEngine.shortItemNote(planned: 3, logged: 1, skips: [.disruption, .disruption]),
-                       "ℹ️ 1 of 3 planned sets logged (2 flagged disruption) — load held next time.")
+                       "ℹ️ 1 of 3 planned sets logged (2 flagged disruption).")
         XCTAssertEqual(CoachingEngine.shortItemNote(planned: 3, logged: 2, skips: [.none]),
-                       "ℹ️ 2 of 3 planned sets logged (1 skipped) — load held next time.")
+                       "ℹ️ 2 of 3 planned sets logged (1 skipped).")
         XCTAssertEqual(CoachingEngine.shortItemNote(planned: 3, logged: 1, skips: [.pain, .none]),
-                       "ℹ️ 1 of 3 planned sets logged (1 flagged pain, 1 skipped) — load held next time.")
+                       "ℹ️ 1 of 3 planned sets logged (1 flagged pain, 1 skipped).")
         XCTAssertNil(CoachingEngine.shortItemNote(planned: 3, logged: 3, skips: []))
-        // It cites no load, so the stale-note hygiene never hides it.
-        let note = CoachingEngine.shortItemNote(planned: 3, logged: 1, skips: [.disruption, .disruption])!
+        // The load in its ending is the next session's, so the stale-note hygiene never hides it.
+        let note = CoachingEngine.shortItemNote(planned: 3, logged: 1, skips: [.disruption, .disruption], ending: "load held at 45 next time")!
+        XCTAssertEqual(note, "ℹ️ 1 of 3 planned sets logged (2 flagged disruption) — load held at 45 next time.")
         XCTAssertNil(CoachNoteHygiene.citedLoad(in: note))
     }
 

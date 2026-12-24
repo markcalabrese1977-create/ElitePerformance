@@ -507,6 +507,39 @@ final class MesoComparisonTests: XCTestCase {
         XCTAssertTrue(MesoSummaryView.trendCaption.contains("Chip and %"))
     }
 
+    /// The source of the "By exercise" section (`exerciseSection`), up to the next function.
+    private func exerciseSectionSource() throws -> String {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let source = try String(contentsOf: root.appendingPathComponent("Features/History/MesoSummaryView.swift"), encoding: .utf8)
+        let start = try XCTUnwrap(source.range(of: "private func exerciseSection("))
+        let end = try XCTUnwrap(source.range(of: "private func exerciseRow(", range: start.upperBound..<source.endIndex))
+        return String(source[start.lowerBound..<end.lowerBound])
+    }
+
+    func test_dashChip_isExplainedAboveTheCards() throws {
+        XCTAssertEqual(MesoSummaryView.dashNote, "— means there aren't enough sessions to compare yet.")
+        let section = try exerciseSectionSource()
+        XCTAssertTrue(MesoSummaryView.shortCaption.contains(MesoSummaryView.dashNote))
+        let note = try XCTUnwrap(section.range(of: "Text(Self.shortCaption)"), "the caption with the dash line is shown in the By exercise section")
+        let cards = try XCTUnwrap(section.range(of: "ForEach(analysis.exerciseSummaries"))
+        XCTAssertLessThan(note.lowerBound, cards.lowerBound, "above the cards")
+    }
+
+    func test_captionIsTwoLines_andTheFullExplanationIsBehindTheInfoButton() throws {
+        XCTAssertEqual(MesoSummaryView.shortCaption.components(separatedBy: "\n"),
+                       ["Chip and % show each lift's trend across this block.", "— means there aren't enough sessions to compare yet."])
+        XCTAssertEqual(MesoSummaryView.trendInfoTitle, "How this is calculated")
+        // The full explanation, word for word as it stood above the cards.
+        XCTAssertEqual(MesoSummaryView.trendCaption, "Chip and % = the trend of this lift's e1RM across the block's sessions (±3% = Holding). A Holding lift that rose more than 3% from its first session (first vs the median of the last three) reads \"+N% this block · flat for the last K sessions\". Best = top set of the block, load × reps. Sets · volume = working sets of the block (no warm-ups). A bodyweight lift with no added load reads in reps: best = BW × reps, the trend = reps per set, and total reps.")
+        let source = try exerciseSectionSource()
+        let sheet = try XCTUnwrap(source.range(of: "private var trendInfoSheet"), "the explanation has its own sheet")
+        let section = source[..<sheet.lowerBound], info = source[sheet.lowerBound...]
+        XCTAssertFalse(section.contains("Text(Self.trendCaption)"), "the long text is no longer above the cards")
+        XCTAssertTrue(section.contains("Label(Self.trendInfoTitle, systemImage: \"info.circle\")"))
+        XCTAssertTrue(section.contains(".sheet(isPresented: $showTrendInfo) { trendInfoSheet }"))
+        XCTAssertTrue(info.contains("Text(Self.trendCaption)"))
+    }
+
     func test_mesoMuscleSection_emptyState_noCompleteWeek_andUnmappedSets() {
         // one PARTIAL week (the asOf is mid-week) of a custom exercise: no complete week, so no weekly average
         let cs = sets(4, "custom_x", load: 100, reps: [8, 8, 8], meso: "m1", coarse: .back)
