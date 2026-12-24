@@ -635,6 +635,10 @@ final class OpeningLoadTests: XCTestCase {
 /// Flags. A: the new load asks for a higher e1RM than the best the lifter has shown, both read by the rule's own RIR (a: against the best
 /// with no reserve credited). B: above the max load. C: not loadable. B and C must be 0. D: more than 10% above the old load. E: the lifter trained
 /// the lift in week 1 of the block that started then (column week1: same or other target reps | load | reps | RIR of the first working set).
+///
+/// sourceDays / lastDays: days from the (newest) source set, and from the lift's last working set of any kind, to the block start. firstSet: the first
+/// working set of the lift in week 1 (date | load | reps | logged RIR | target RIR). supports / supportsBest: the load that set, or the best set of its
+/// session, supports at the row's reps and RIR by the rule's own conversion.
 @MainActor
 final class OpeningLoadImpactReportTests: XCTestCase {
 
@@ -642,6 +646,8 @@ final class OpeningLoadImpactReportTests: XCTestCase {
         let path: String, id: String, role: WorkingSetFilter.Role, reps: Int, rir: Int, old: Double, oldSource: String
     }
     private struct Lifted { let targetReps: Int, load: Double, reps: Int, rir: Int? }
+    /// The first working set of a lift's first session in week 1, and the best e1RM of that session's working sets (`rirUsed` decides the RIR).
+    private struct FirstSet { let date: Date, load: Double, reps: Int, logged: Int?, target: Int, sessionSets: [WorkingSetFilter.Row] }
 
     func test_report_everyBlockStart_oldVersusNew() throws {
         guard let list = ProcessInfo.processInfo.environment["EP_OPENING_BACKUPS"], !list.isEmpty else {
@@ -650,7 +656,8 @@ final class OpeningLoadImpactReportTests: XCTestCase {
         let sandbox = DefaultsSandbox()
         defer { sandbox.restore() }
         var tsv = [["backup", "start", "path", "lift", "role", "reps", "rir", "old", "oldSource", "new", "pct", "newSource", "verdict", "sets", "bestSame", "bestReps", "implied",
-                    "flags", "cappedSource", "cappedAll", "allSets", "week1"].joined(separator: "\t")]
+                    "flags", "cappedSource", "cappedAll", "allSets", "week1",
+                    "sourceDays", "lastDays", "firstSet", "supports", "supportsBest"].joined(separator: "\t")]
         func out(_ s: String) { print("OPENING| \(s)") }
         defer { if let p = ProcessInfo.processInfo.environment["EP_OPENING_REPORT"], !p.isEmpty { try? tsv.joined(separator: "\n").write(toFile: p, atomically: true, encoding: .utf8) } }
         let cal = Calendar.current, day = DateFormatter(); day.dateFormat = "yyyy-MM-dd"
@@ -675,12 +682,16 @@ final class OpeningLoadImpactReportTests: XCTestCase {
                 let clock = min(start, exported)
 
                 // What the block starting here lifted first, per lift, in its first week.
-                var week1: [String: [Lifted]] = [:]
+                var week1: [String: [Lifted]] = [:], first: [String: FirstSet] = [:]
                 if let own = blocks.first(where: { !$0.isMaintenance && cal.startOfDay(for: $0.startDate) == start }) {
                     for s in own.sessions.filter({ $0.weekIndex == 1 && $0.status == .completed }).sorted(by: { $0.date < $1.date }) {
                         for i in s.items {
                             guard let r = WorkingSetFilter.workingRows(of: i, role: .backOff).first else { continue }
-                            week1[ExerciseCatalog.canonicalExerciseId(for: i.exerciseId), default: []].append(Lifted(targetReps: i.targetReps, load: r.load, reps: r.reps, rir: r.loggedRIR))
+                            let id = ExerciseCatalog.canonicalExerciseId(for: i.exerciseId)
+                            if first[id] == nil {
+                                first[id] = FirstSet(date: s.date, load: r.load, reps: r.reps, logged: r.loggedRIR, target: i.targetRIR, sessionSets: WorkingSetFilter.workingRows(of: i, role: .backOff))
+                            }
+                            week1[id, default: []].append(Lifted(targetReps: i.targetReps, load: r.load, reps: r.reps, rir: r.loggedRIR))
                         }
                     }
                 }
@@ -751,9 +762,11 @@ final class OpeningLoadImpactReportTests: XCTestCase {
                     // Everything the lifter has shown on the lift: every completed working set, deloads, maintenance and top sets included.
                     let compound = custom.first { $0.id == canonical }?.resolvedIsCompound ?? RIREntry.isCompound(canonical)
                     var bestSame = 0.0, bestReps = 0.0, capped = 0, all = 0
+                    var lastDate: Date?
                     for s in history where s.status == .completed {
                         for i in s.items where ExerciseCatalog.canonicalExerciseId(for: i.exerciseId) == canonical {
                             for w in WorkingSetFilter.workingRows(of: i) {
+                                lastDate = max(lastDate ?? s.date, s.date)
                                 let used = OpeningLoad.rirUsed(logged: w.loggedRIR, target: w.isTop ? (i.topRIR ?? i.targetRIR) : i.targetRIR, isCompound: compound, effortOff: settings.effortOff, ratingsAllZero: allZero)
                                 bestSame = max(bestSame, E1RMCalculator.e1RM(load: w.load, reps: w.reps, rir: used.rir))
                                 bestReps = max(bestReps, E1RMCalculator.e1RM(load: w.load, reps: w.reps))
@@ -777,12 +790,24 @@ final class OpeningLoadImpactReportTests: XCTestCase {
                     sources += new.sets.count; cappedSources += new.sets.filter { $0.reason == .capped }.count
                     XCTAssertFalse(flags.contains("B"), "above the cap: \(name) \(r)")
                     XCTAssertFalse(flags.contains("C"), "not loadable: \(name) \(r) \(new.load)")
+                    // Days before the block start, and what the first set lifted in week 1 supports at this row's reps and RIR, as a loadable weight.
+                    func days(_ d: Date?) -> String { d.map { "\(cal.dateComponents([.day], from: cal.startOfDay(for: $0), to: start).day ?? 0)" } ?? "" }
+                    func supports(_ load: Double, _ reps: Int, _ logged: Int?, _ target: Int) -> Double {
+                        let used = OpeningLoad.rirUsed(logged: logged, target: target, isCompound: compound, effortOff: settings.effortOff, ratingsAllZero: allZero).rir
+                        return OpeningLoad.loadable(E1RMCalculator.load(for: E1RMCalculator.e1RM(load: load, reps: reps, rir: used), reps: r.reps, targetRIR: r.rir), step: step, unit: unit, base: base,
+                                                    cap: UserProfile.effectiveMaxLoad(for: r.id, profile: profile, customExercises: custom))
+                    }
+                    let f = first[canonical]
                     let sets = new.sets.sorted { ($0.date, $0.load) < ($1.date, $1.load) }.map { "\(day.string(from: $0.date)) \(n($0.load))x\($0.reps) logged \($0.loggedRIR.map(String.init) ?? "-") target \($0.targetRIR) used \($0.rir) \($0.reason.rawValue)" }
                     tsv.append([name, day.string(from: start), r.path, ExerciseCatalog.displayName(for: r.id), "\(r.role)", "\(r.reps)", "\(r.rir)", "\(r.old)", r.oldSource, "\(new.load)",
                                 r.old > 0 ? String(format: "%.2f", (new.load / r.old - 1) * 100) : "", new.source.label(factor: new.factor), verdict.map { "\($0)" } ?? "none",
                                 sets.joined(separator: "; "), String(format: "%.2f", bestSame), String(format: "%.2f", bestReps), String(format: "%.2f", implied), flags.joined(separator: ","),
                                 "\(new.sets.filter { $0.reason == .capped }.count)", "\(capped)", "\(all)",
-                                lifted.map { "\($0.targetReps == r.reps ? "same" : "other")|\($0.load)|\($0.reps)|\($0.rir.map(String.init) ?? "-")" } ?? ""].joined(separator: "\t"))
+                                lifted.map { "\($0.targetReps == r.reps ? "same" : "other")|\($0.load)|\($0.reps)|\($0.rir.map(String.init) ?? "-")" } ?? "",
+                                days(new.sets.map(\.date).max()), days(lastDate),
+                                f.map { "\(day.string(from: $0.date))|\(n($0.load))|\($0.reps)|\($0.logged.map(String.init) ?? "-")|\($0.target)" } ?? "",
+                                f.map { "\(supports($0.load, $0.reps, $0.logged, $0.target))" } ?? "",
+                                f.map { f in "\(f.sessionSets.map { supports($0.load, $0.reps, $0.loggedRIR, f.target) }.max() ?? 0)" } ?? ""].joined(separator: "\t"))
                 }
             } while index < starts.count
         }
