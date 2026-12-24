@@ -623,3 +623,169 @@ final class OpeningLoadTests: XCTestCase {
         XCTAssertEqual(size([s]).load, 200, "back-offs are sized from back-offs")
     }
 }
+
+// MARK: - Impact report: the app's opening loads against the shared rule (report only)
+
+/// Runs only when TEST_RUNNER_EP_OPENING_BACKUPS (comma-separated paths) is set; optional TEST_RUNNER_EP_OPENING_REPORT is a file for the rows (TSV).
+///
+/// For every block start in each backup, on an in-memory copy cut back to what existed at the start: the loads "Start next meso" and the
+/// prepared wave block open at, from the app's own functions, beside `OpeningLoad.size`. Steps, bars, caps, fixed loads and the
+/// effort setting are the backup's (they carry no dates). Deload items are left out: `DeloadRule` is not part of this change.
+///
+/// Flags. A: the new load asks for a higher e1RM than the best the lifter has shown, both read by the rule's own RIR (a: against the best
+/// with no reserve credited). B: above the max load. C: not loadable. B and C must be 0. D: more than 10% above the old load. E: the lifter trained
+/// the lift in week 1 of the block that started then (column week1: same or other target reps | load | reps | RIR of the first working set).
+@MainActor
+final class OpeningLoadImpactReportTests: XCTestCase {
+
+    private struct Row {
+        let path: String, id: String, role: WorkingSetFilter.Role, reps: Int, rir: Int, old: Double, oldSource: String
+    }
+    private struct Lifted { let targetReps: Int, load: Double, reps: Int, rir: Int? }
+
+    func test_report_everyBlockStart_oldVersusNew() throws {
+        guard let list = ProcessInfo.processInfo.environment["EP_OPENING_BACKUPS"], !list.isEmpty else {
+            throw XCTSkip("set TEST_RUNNER_EP_OPENING_BACKUPS (comma-separated); optional TEST_RUNNER_EP_OPENING_REPORT")
+        }
+        let sandbox = DefaultsSandbox()
+        defer { sandbox.restore() }
+        var tsv = [["backup", "start", "path", "lift", "role", "reps", "rir", "old", "oldSource", "new", "pct", "newSource", "verdict", "sets", "bestSame", "bestReps", "implied",
+                    "flags", "cappedSource", "cappedAll", "allSets", "week1"].joined(separator: "\t")]
+        func out(_ s: String) { print("OPENING| \(s)") }
+        defer { if let p = ProcessInfo.processInfo.environment["EP_OPENING_REPORT"], !p.isEmpty { try? tsv.joined(separator: "\n").write(toFile: p, atomically: true, encoding: .utf8) } }
+        let cal = Calendar.current, day = DateFormatter(); day.dateFormat = "yyyy-MM-dd"
+        func n(_ x: Double) -> String { LoadFormatter.number(x) }
+
+        var counts: [String: Int] = [:], sources = 0, cappedSources = 0
+        for path in list.split(separator: ",").map(String.init) {
+            let url = URL(fileURLWithPath: path), name = url.deletingPathExtension().lastPathComponent
+            let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+            let exported = try XCTUnwrap((object["exportedAt"] as? String).flatMap { ISO8601DateFormatter().date(from: $0) })
+            var starts: [Date] = []
+            var index = 0
+            repeat {
+                let container = try ModelContainer(for: AppSchema.makeSchema(), configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none))
+                _ = try BackupSnapshotImporter.importFullBackupJSON(from: url, modelContainer: container)
+                let ctx = ModelContext(container)
+                EffortTracking.sync(in: ctx)      // the backup's own effort setting, as at launch
+                let blocks = try ctx.fetch(FetchDescriptor<MesoBlock>())
+                if index == 0 { starts = blocks.filter { !$0.isMaintenance }.map(\.startDate).sorted() }
+                guard index < starts.count else { out("\(name): no block"); break }
+                let start = cal.startOfDay(for: starts[index]); index += 1
+                let clock = min(start, exported)
+
+                // What the block starting here lifted first, per lift, in its first week.
+                var week1: [String: [Lifted]] = [:]
+                if let own = blocks.first(where: { !$0.isMaintenance && cal.startOfDay(for: $0.startDate) == start }) {
+                    for s in own.sessions.filter({ $0.weekIndex == 1 && $0.status == .completed }).sorted(by: { $0.date < $1.date }) {
+                        for i in s.items {
+                            guard let r = WorkingSetFilter.workingRows(of: i, role: .backOff).first else { continue }
+                            week1[ExerciseCatalog.canonicalExerciseId(for: i.exerciseId), default: []].append(Lifted(targetReps: i.targetReps, load: r.load, reps: r.reps, rir: r.loggedRIR))
+                        }
+                    }
+                }
+
+                // Cut back to the start: later blocks go, and so does anything done on or after it.
+                let later = blocks.filter { cal.startOfDay(for: $0.startDate) >= start }
+                let laterIDs = Set(later.map(\.persistentModelID))
+                for s in try ctx.fetch(FetchDescriptor<Session>()) where laterIDs.contains(s.meso?.persistentModelID ?? s.persistentModelID) || (s.date >= start && (s.status != .planned || s.meso == nil)) { ctx.delete(s) }
+                for b in later { ctx.delete(b) }
+                try ctx.save()
+                let previous = PreviousBlock.resolve(in: ctx)
+                for b in try ctx.fetch(FetchDescriptor<MesoBlock>()) { b.status = b === previous ? .active : .archived }
+                try ctx.save()
+
+                let history = try ctx.fetch(FetchDescriptor<Session>())
+                let profile = try ctx.fetch(FetchDescriptor<UserProfile>()).first
+                let unit = profile?.loadUnit ?? .lb
+                let lastDone = history.filter { $0.status == .completed && $0.countsAsPerformance }.max { $0.date < $1.date }
+                let allZero = CoachingEngine.lifterRatingsUninformative(asOf: lastDone, allSessions: history, policy: .shipped)
+                let verdicts = Dictionary((previous.flatMap { p in
+                    MesoPerformanceAnalyzer.analyze(meso: p, allPriorSessions: history.filter { $0.meso?.persistentModelID != p.persistentModelID }, bodyWeight: profile?.bodyWeight)
+                }?.exerciseSummaries ?? []).map { ($0.exerciseId, $0.verdict) }, uniquingKeysWith: { a, _ in a })
+                let previousSessions = previous?.sessions ?? []
+
+                // Old loads, from the app. One row per load it computes: lift, role, reps, RIR.
+                var rows: [Row] = []
+                var seen = Set<String>()
+                func add(_ r: Row) {
+                    if seen.insert("\(r.path)|\(ExerciseCatalog.canonicalExerciseId(for: r.id))|\(r.role)|\(r.reps)|\(r.rir)").inserted { rows.append(r) }
+                }
+                if let previous {
+                    let plan = SessionItemEditService.planNextMeso(meso: previous, name: "Next", startDate: start, endOldMesoNow: true, context: ctx, now: clock)
+                    if !plan.refusals.isEmpty { out("\(name) \(day.string(from: start)): Start next meso refusals \(plan.refusals), \(plan.sessions.count) sessions planned") }
+                    for s in plan.sessions where s.letter != "deload" {
+                        for i in s.items where !i.isBodyweight {
+                            add(Row(path: "next", id: i.exerciseId, role: .backOff, reps: i.targetReps, rir: i.targetRIR, old: i.seed, oldSource: i.seedSource.label(factor: i.seedFactor ?? 1)))
+                            if i.topCount > 0 {
+                                add(Row(path: "next", id: i.exerciseId, role: .top, reps: i.topRepMin ?? i.targetReps, rir: i.topRIR ?? i.targetRIR, old: i.topSeed, oldSource: "top"))
+                            }
+                        }
+                    }
+                }
+                // The wave block, sized as the app does when it is loaded (or previewed), and again as it does when a scheduled one starts.
+                // The load is read off the written item.
+                var friday = start
+                while cal.component(.weekday, from: friday) != PreparedWaveProgram.trainingWeekdays[0] { friday = cal.date(byAdding: .day, value: 1, to: friday)! }
+                try PreparedProgramSeeder.schedule(startDate: friday, deloadFirst: false, context: ctx, now: cal.date(byAdding: .day, value: -1, to: clock)!)
+                let wave = try XCTUnwrap(ScheduledBlockService.draft(in: ctx))
+                let custom = try ctx.fetch(FetchDescriptor<CustomExercise>())
+                for (wavePath, rule) in [("wave-loaded", PreparedProgramSeeder.OpeningLoadRule.current), ("wave-scheduled", ScheduledBlockService.activationRule)] {
+                    let sized = PreparedProgramSeeder.sizeOpeningLoads(of: wave, previous: previous, context: ctx, now: clock, rule: rule)
+                    for s in wave.sessions.sorted(by: { $0.date < $1.date }) {
+                        for i in s.items.sorted(by: { $0.order < $1.order }) where i.waveRaw?.lowercased() != "deload" && !ExerciseCatalog.isBodyweight(exerciseId: i.exerciseId, customExercises: custom) {
+                            let src = sized.sources.first { !$0.isDeload && ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) == ExerciseCatalog.canonicalExerciseId(for: i.exerciseId) && $0.reps == i.targetReps && $0.rir == i.targetRIR }
+                            XCTAssertTrue((src?.load ?? 0) == 0 || src?.load == i.suggestedLoad, "the load the app computed is the one it wrote: \(i.exerciseId)")
+                            add(Row(path: wavePath, id: i.exerciseId, role: .backOff, reps: i.targetReps, rir: i.targetRIR, old: i.suggestedLoad, oldSource: src?.source ?? "?"))
+                        }
+                    }
+                }
+
+                let settings = OpeningLoad.Settings(profile: profile, customExercises: custom, effortOff: EffortTracking.mode == .off, ratingsAllZero: allZero, referenceDate: clock)
+                out("\(name) \(day.string(from: start)): previous \(previous?.name ?? "none"), effort \(EffortTracking.mode.rawValue), all-zero ratings \(allZero), \(rows.count) loads")
+
+                for r in rows {
+                    let canonical = ExerciseCatalog.canonicalExerciseId(for: r.id), verdict = verdicts[canonical]
+                    let new = OpeningLoad.size(for: r.id, goalReps: r.reps, targetRIR: r.rir, role: r.role, verdict: verdict, previousBlock: previousSessions, history: history, settings: settings)
+
+                    // Everything the lifter has shown on the lift: every completed working set, deloads, maintenance and top sets included.
+                    let compound = custom.first { $0.id == canonical }?.resolvedIsCompound ?? RIREntry.isCompound(canonical)
+                    var bestSame = 0.0, bestReps = 0.0, capped = 0, all = 0
+                    for s in history where s.status == .completed {
+                        for i in s.items where ExerciseCatalog.canonicalExerciseId(for: i.exerciseId) == canonical {
+                            for w in WorkingSetFilter.workingRows(of: i) {
+                                let used = OpeningLoad.rirUsed(logged: w.loggedRIR, target: w.isTop ? (i.topRIR ?? i.targetRIR) : i.targetRIR, isCompound: compound, effortOff: settings.effortOff, ratingsAllZero: allZero)
+                                bestSame = max(bestSame, E1RMCalculator.e1RM(load: w.load, reps: w.reps, rir: used.rir))
+                                bestReps = max(bestReps, E1RMCalculator.e1RM(load: w.load, reps: w.reps))
+                                all += 1; if used.reason == .capped { capped += 1 }
+                            }
+                        }
+                    }
+                    let implied = E1RMCalculator.e1RM(load: new.load, reps: r.reps, rir: r.rir)
+                    let step = UserProfile.loadStep(for: r.id, profile: profile, unit: unit), base = UserProfile.loadBase(for: r.id, profile: profile)
+                    let steps = (unit.fromStoredLb(new.load) - base) / step
+                    let sizedByRule = new.source == .peak || new.source == .history
+                    var flags: [String] = []
+                    if implied > bestSame * (1 + 1e-9) { flags.append("A") }
+                    if implied > bestReps * (1 + 1e-9) { flags.append("a") }
+                    if let cap = UserProfile.effectiveMaxLoad(for: r.id, profile: profile, customExercises: custom), new.load > cap + 1e-6 { flags.append("B") }
+                    if sizedByRule && (new.load <= 0 || steps < -1e-6 || abs(steps - steps.rounded()) > 1e-6) { flags.append("C") }
+                    if r.old > 0 && new.load > r.old * 1.1 + 1e-9 { flags.append("D") }
+                    let lifted = week1[canonical].flatMap { l in l.first { $0.targetReps == r.reps } ?? l.first }
+                    if lifted != nil { flags.append("E") }
+                    for f in flags { counts[f, default: 0] += 1 }
+                    sources += new.sets.count; cappedSources += new.sets.filter { $0.reason == .capped }.count
+                    XCTAssertFalse(flags.contains("B"), "above the cap: \(name) \(r)")
+                    XCTAssertFalse(flags.contains("C"), "not loadable: \(name) \(r) \(new.load)")
+                    let sets = new.sets.sorted { ($0.date, $0.load) < ($1.date, $1.load) }.map { "\(day.string(from: $0.date)) \(n($0.load))x\($0.reps) logged \($0.loggedRIR.map(String.init) ?? "-") target \($0.targetRIR) used \($0.rir) \($0.reason.rawValue)" }
+                    tsv.append([name, day.string(from: start), r.path, ExerciseCatalog.displayName(for: r.id), "\(r.role)", "\(r.reps)", "\(r.rir)", "\(r.old)", r.oldSource, "\(new.load)",
+                                r.old > 0 ? String(format: "%.2f", (new.load / r.old - 1) * 100) : "", new.source.label(factor: new.factor), verdict.map { "\($0)" } ?? "none",
+                                sets.joined(separator: "; "), String(format: "%.2f", bestSame), String(format: "%.2f", bestReps), String(format: "%.2f", implied), flags.joined(separator: ","),
+                                "\(new.sets.filter { $0.reason == .capped }.count)", "\(capped)", "\(all)",
+                                lifted.map { "\($0.targetReps == r.reps ? "same" : "other")|\($0.load)|\($0.reps)|\($0.rir.map(String.init) ?? "-")" } ?? ""].joined(separator: "\t"))
+                }
+            } while index < starts.count
+        }
+        out("\(tsv.count - 1) rows; A \(counts["A"] ?? 0) (against the best with no reserve credited: \(counts["a"] ?? 0)), B \(counts["B"] ?? 0), C \(counts["C"] ?? 0), D \(counts["D"] ?? 0), E \(counts["E"] ?? 0); source RIRs capped \(cappedSources) of \(sources)")
+    }
+}
