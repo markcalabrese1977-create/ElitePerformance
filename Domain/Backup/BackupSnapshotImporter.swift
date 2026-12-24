@@ -19,14 +19,16 @@ final class ImportProgress {
 /// shows a committed import.
 enum RestoreSideEffects {
     /// The app-state bridge, the App Group mechanical-load totals (rebuilt from SessionHistory, which also clears totals left by the replaced
-    /// data) and the UserDefaults mirror of the custom exercises (always rewritten, an empty list included, so a backup with no customs clears a
-    /// stale mirror). Reads the restored rows from `context`.
+    /// data), the UserDefaults mirror of the custom exercises (always rewritten, an empty list included, so a backup with no customs clears a
+    /// stale mirror) and the effort-mode mirror. Reads the restored rows from `context`.
     static func applyProjections(in context: ModelContext) throws {
         if let restoredAppState = try context.fetch(FetchDescriptor<AppState>()).first {
             AppStateBridge.syncToUserDefaults(from: restoredAppState)
         }
         MechanicalLoadProjector.projectAll(in: context)
         ExerciseCatalog.rebuildCustomMirror(from: context)
+        // Only the mirror, never `EffortTracking.resolveOnce`: that writes the profile, and the launch compares the store with the backup's digest.
+        EffortTracking.sync(in: context)
     }
 
     /// The one-time migration completion flags (`*.completed`, device-local; PersistedKeyRegistry) are cleared so every startup step runs on the

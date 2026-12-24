@@ -303,3 +303,71 @@ final class BackupWarmupPreferenceTests: XCTestCase {
         XCTAssertEqual(AppStateBridge.shared(in: ctx).warmupHidden, true)
     }
 }
+
+// MARK: - Effort mode after a restore
+
+@MainActor
+final class BackupRestoreEffortModeTests: XCTestCase {
+
+    private var sandbox: DefaultsSandbox!
+    private var directory: URL!
+
+    override func setUp() {
+        super.setUp()
+        sandbox = DefaultsSandbox()
+        directory = FileManager.default.temporaryDirectory.appendingPathComponent("effort-\(UUID().uuidString)")
+    }
+
+    override func tearDown() {
+        sandbox.restore()
+        try? FileManager.default.removeItem(at: directory)
+        super.tearDown()
+    }
+
+    /// A backup whose profile holds `mode`, with one completed compound set logged at 1 RIR.
+    private func backup(_ mode: EffortMode) throws -> URL {
+        let ctx = ModelContext(try BackupTestSupport.makeContainer())
+        let profile = UserProfile()
+        profile.effortModeRaw = mode.rawValue
+        ctx.insert(profile)
+        let item = BackupTestSupport.item(1, "bench_press", name: "Bench Press", reps: [8], loads: [200])
+        item.actualRIRs = [1]
+        ctx.insert(Session(date: BackupTestSupport.date(1_780_000_000), status: .completed, weekIndex: 1, items: [item]))
+        try ctx.save()
+        return try BackupTestSupport.exportFile(ctx)
+    }
+
+    /// Restores as Settings does, with no relaunch, and checks every way the app reads the mode.
+    private func assertRestoreShows(_ mode: EffortMode, into phone: ModelContainer, line: UInt = #line) throws {
+        let file = try backup(mode)
+        defer { try? FileManager.default.removeItem(at: file) }
+        try BackupRestoreCoordinator.restore(from: file, container: phone, snapshotDirectory: directory)
+
+        let ctx = ModelContext(phone)
+        let profile = try XCTUnwrap(ctx.fetch(FetchDescriptor<UserProfile>()).first)
+        XCTAssertEqual(profile.effortModeRaw, mode.rawValue, "the profile", line: line)
+        XCTAssertEqual(EffortTracking.resolved(profile: profile, in: ctx), mode, "the Settings picker", line: line)
+        XCTAssertEqual(EffortTracking.mode, mode, "coaching and text", line: line)
+        XCTAssertEqual(UserDefaults.standard.string(forKey: EffortTracking.mirrorKey), mode.rawValue, "the screens' @AppStorage", line: line)
+        let item = try XCTUnwrap(ctx.fetch(FetchDescriptor<SessionItem>()).first)
+        XCTAssertEqual(RIREntry.decisionRIR(item, at: 0), mode == .off ? nil : 1, "the RIR progression reads", line: line)
+    }
+
+    func test_detailedPhone_simpleBackup_readsSimpleWithoutARelaunch() throws {
+        EffortTracking.mode = .detailed
+        try assertRestoreShows(.simple, into: try BackupTestSupport.makeContainer())
+    }
+
+    func test_freshInstall_detailedBackup_readsDetailedWithoutARelaunch() throws {
+        EffortTracking.clearMirror()
+        let phone = try BackupTestSupport.makeContainer()
+        StartupBackfills.run(using: phone)
+        XCTAssertEqual(EffortTracking.mode, .simple, "a first launch with no data is Simple")
+        try assertRestoreShows(.detailed, into: phone)
+    }
+
+    func test_effortOffPhone_detailedBackup_readsDetailedWithoutARelaunch() throws {
+        EffortTracking.mode = .off
+        try assertRestoreShows(.detailed, into: try BackupTestSupport.makeContainer())
+    }
+}
