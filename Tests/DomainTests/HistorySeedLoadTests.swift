@@ -692,7 +692,8 @@ final class OpeningLoadTests: XCTestCase {
 /// Runs only when TEST_RUNNER_EP_OPENING_BACKUPS (comma-separated paths) is set; optional TEST_RUNNER_EP_OPENING_REPORT is a file for the rows (TSV).
 ///
 /// For every block start in each backup, on an in-memory copy cut back to what existed at the start: the loads "Start next meso" and the
-/// prepared wave block open at, from the app's own functions, beside `OpeningLoad.size`. Steps, bars, caps, fixed loads and the
+/// prepared wave block open at, from the app's own functions (column old), beside `OpeningLoad.size` (column new). Both paths use the shared rule, so
+/// the two must be equal on every row, and activating the scheduled block must write what its preview had. Steps, bars, caps, fixed loads and the
 /// effort setting are the backup's (they carry no dates). Deload items are left out: `DeloadRule` is not part of this change.
 ///
 /// Flags. A: the new load asks for a higher e1RM than the best the lifter has shown, both read by the rule's own RIR (a: against the best
@@ -726,7 +727,7 @@ final class OpeningLoadImpactReportTests: XCTestCase {
         let cal = Calendar.current, day = DateFormatter(); day.dateFormat = "yyyy-MM-dd"
         func n(_ x: Double) -> String { LoadFormatter.number(x) }
 
-        var counts: [String: Int] = [:], sources = 0, cappedSources = 0
+        var counts: [String: Int] = [:], sources = 0, cappedSources = 0, compared = 0, activated = 0
         for path in list.split(separator: ",").map(String.init) {
             let url = URL(fileURLWithPath: path), name = url.deletingPathExtension().lastPathComponent
             let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
@@ -804,23 +805,21 @@ final class OpeningLoadImpactReportTests: XCTestCase {
                 try PreparedProgramSeeder.schedule(startDate: friday, deloadFirst: false, context: ctx, now: cal.date(byAdding: .day, value: -1, to: clock)!)
                 let wave = try XCTUnwrap(ScheduledBlockService.draft(in: ctx))
                 let custom = try ctx.fetch(FetchDescriptor<CustomExercise>())
-                for (wavePath, rule) in [("wave-loaded", PreparedProgramSeeder.OpeningLoadRule.current), ("wave-scheduled", ScheduledBlockService.activationRule)] {
-                    let sized = PreparedProgramSeeder.sizeOpeningLoads(of: wave, previous: previous, context: ctx, now: clock, rule: rule)
-                    for s in wave.sessions.sorted(by: { $0.date < $1.date }) {
-                        for i in s.items.sorted(by: { $0.order < $1.order }) where i.waveRaw?.lowercased() != "deload" && !ExerciseCatalog.isBodyweight(exerciseId: i.exerciseId, customExercises: custom) {
-                            let src = sized.sources.first { !$0.isDeload && ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) == ExerciseCatalog.canonicalExerciseId(for: i.exerciseId) && $0.reps == i.targetReps && $0.rir == i.targetRIR }
-                            XCTAssertTrue((src?.load ?? 0) == 0 || src?.load == i.suggestedLoad, "the load the app computed is the one it wrote: \(i.exerciseId)")
-                            add(Row(path: wavePath, id: i.exerciseId, role: .backOff, reps: i.targetReps, rir: i.targetRIR, old: i.suggestedLoad, oldSource: src?.source ?? "?"))
-                        }
-                    }
+                func waveItems() -> [SessionItem] {
+                    wave.sessions.sorted { $0.date < $1.date }.flatMap { $0.items.sorted { $0.order < $1.order } }
+                        .filter { $0.waveRaw?.lowercased() != "deload" && !ExerciseCatalog.isBodyweight(exerciseId: $0.exerciseId, customExercises: custom) }
                 }
+                for i in waveItems() { add(Row(path: "wave", id: i.exerciseId, role: .backOff, reps: i.targetReps, rir: i.targetRIR, old: i.suggestedLoad, oldSource: "app")) }
+                let previewed = waveItems().map(\.suggestedLoad)
 
                 let settings = OpeningLoad.Settings(profile: profile, customExercises: custom, effortOff: EffortTracking.mode == .off, ratingsAllZero: allZero, referenceDate: clock)
                 out("\(name) \(day.string(from: start)): previous \(previous?.name ?? "none"), effort \(EffortTracking.mode.rawValue), all-zero ratings \(allZero), \(rows.count) loads")
 
                 for r in rows {
                     let canonical = ExerciseCatalog.canonicalExerciseId(for: r.id), verdict = verdicts[canonical]
-                    let new = OpeningLoad.size(for: r.id, goalReps: r.reps, targetRIR: r.rir, role: r.role, verdict: verdict, previousBlock: previousSessions, history: history, blockStart: start, settings: settings)
+                    let new = OpeningLoad.size(for: r.id, goalReps: r.reps, targetRIR: r.rir, role: r.role, verdict: verdict, previousBlock: previousSessions, history: history, blockStart: r.path == "wave" ? friday : start, settings: settings)
+                    XCTAssertEqual(r.old, new.load, "the app does not open by the shared rule: \(name) \(day.string(from: start)) \(r)")
+                    compared += 1
 
                     // Everything the lifter has shown on the lift: every completed working set, deloads, maintenance and top sets included.
                     let compound = custom.first { $0.id == canonical }?.resolvedIsCompound ?? RIREntry.isCompound(canonical)
@@ -860,7 +859,7 @@ final class OpeningLoadImpactReportTests: XCTestCase {
                         return OpeningLoad.loadable(E1RMCalculator.load(for: E1RMCalculator.e1RM(load: load, reps: reps, rir: used), reps: r.reps, targetRIR: r.rir), step: step, unit: unit, base: base,
                                                     cap: UserProfile.effectiveMaxLoad(for: r.id, profile: profile, customExercises: custom))
                     }
-                    if sizedByRule { XCTAssertEqual(new.daysSinceLastSet.map(String.init) ?? "", days(lastDate), "\(r)") }
+                    if sizedByRule, r.path != "wave" || friday == start { XCTAssertEqual(new.daysSinceLastSet.map(String.init) ?? "", days(lastDate), "\(r)") }
                     let f = first[canonical]
                     let sets = new.sets.sorted { ($0.date, $0.load) < ($1.date, $1.load) }.map { "\(day.string(from: $0.date)) \(n($0.load))x\($0.reps) logged \($0.loggedRIR.map(String.init) ?? "-") target \($0.targetRIR) used \($0.rir) \($0.reason.rawValue)" }
                     tsv.append([name, day.string(from: start), r.path, ExerciseCatalog.displayName(for: r.id), "\(r.role)", "\(r.reps)", "\(r.rir)", "\(r.old)", r.oldSource, "\(new.load)",
@@ -874,8 +873,14 @@ final class OpeningLoadImpactReportTests: XCTestCase {
                                 f.map { f in "\(f.sessionSets.map { supports($0.load, $0.reps, $0.loggedRIR, f.target) }.max() ?? 0)" } ?? "",
                                 "\(new.timeFactor)"].joined(separator: "\t"))
                 }
+                // The scheduled block's own start day: activation writes the loads the preview had.
+                let r = ScheduledBlockService.activateIfDue(context: ctx, now: cal.date(byAdding: .hour, value: 9, to: friday)!)
+                XCTAssertEqual(r.outcome, .activated, "\(name) \(day.string(from: start)): \(r.notice ?? "")")
+                XCTAssertEqual(waveItems().map(\.suggestedLoad), previewed, "\(name) \(day.string(from: start)): activated against previewed")
+                activated += previewed.count
             } while index < starts.count
         }
+        out("\(compared) app loads compared with the rule, \(activated) activated loads with their preview")
         out("\(tsv.count - 1) rows; A \(counts["A"] ?? 0) (against the best with no reserve credited: \(counts["a"] ?? 0)), B \(counts["B"] ?? 0), C \(counts["C"] ?? 0), D \(counts["D"] ?? 0), E \(counts["E"] ?? 0); source RIRs capped \(cappedSources) of \(sources)")
     }
 }

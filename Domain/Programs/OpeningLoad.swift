@@ -3,8 +3,8 @@ import SwiftData
 
 /// The one opening-load rule: the load a lift starts a new block at, from what the lifter performed.
 ///
-/// Used by "Start next meso" (main sets and top set), through `OpeningLoads`. The other paths that write an opening load still use
-/// `HistorySeedLoad.nextMesoSeed` and the anchors in `ProgramGenerator` / `MaintenanceProgramSeeder`.
+/// Used, through `OpeningLoads`, by "Start next meso" (main sets and top set) and by the prepared wave block (schedule, start today,
+/// activation). The other paths that write an opening load still use the anchors in `ProgramGenerator` / `MaintenanceProgramSeeder`.
 ///
 /// 1. Source: a performed set's e1RM = load x (1 + reps/30) / (1 - 0.025 x RIR), with the RIR `rirUsed` decides.
 /// 2. The best set of the previous block, x the share its verdict sets. With none there, the decay-weighted best sets of all history

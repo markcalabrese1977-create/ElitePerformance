@@ -5159,7 +5159,7 @@ final class PreparedWaveProgramTests: XCTestCase {
         try PreparedProgramSeeder.apply(startDate: start, deloadFirst: false, context: ref, now: fridayMorning)
         let reference = try blockLines(ref)
         XCTAssertTrue(reference.contains { $0.contains("|incline_rear_delt_fly|a|2|12-15|2|47.5|") }, "week 1 Incline Rear Delt Fly opens at 47.5")
-        XCTAssertTrue(reference.contains { $0.contains("|incline_rear_delt_fly|b|2|15-20|2|42.5|") }, "week 2 Incline Rear Delt Fly opens at 42.5")
+        XCTAssertTrue(reference.contains { $0.contains("|incline_rear_delt_fly|b|2|15-20|2|45.0|") }, "week 2 Incline Rear Delt Fly opens at 45")
 
         // Today (Dec 8): refused with the sessions unskipped, accepted once Dec 8-10 are skipped.
         let ctx = try makeContext()
@@ -5731,8 +5731,6 @@ final class PreparedWaveProgramTests: XCTestCase {
         XCTAssertEqual(try ctx.fetch(FetchDescriptor<MesoBlock>()).count, oldBlockCount + 1)
         XCTAssertEqual(try blockLines(ctx, status: .draft).count, reference.count)
 
-        ScheduledBlockService.activationRule = .current   // this test pins the activation to the old immediate seed; the mixed rule has its own test
-        defer { ScheduledBlockService.activationRule = .mixed }
         let oldActive = try XCTUnwrap(try ctx.fetch(FetchDescriptor<MesoBlock>()).first { $0.status == .active })
         let willSkip = Set(oldActive.sessions.filter { $0.status == .planned && $0.skippedAt == nil && cal.startOfDay(for: $0.date) < start }.compactMap(\.id))
         let willDelete = Set(oldActive.sessions.filter { $0.status == .planned && cal.startOfDay(for: $0.date) >= start }.compactMap(\.id))
@@ -5750,38 +5748,81 @@ final class PreparedWaveProgramTests: XCTestCase {
         ScheduledBlockService.dismissNotice()
     }
 
-    /// The mixed opening-load rule at activation: a progressing lift is sized by RIR alone; plateaued and no-verdict lifts are as before.
-    func test_activation_mixedRule_dropsTheFactorForProgressingLiftsOnly() throws {
-        let path = try envPath("EP_MARK_1208")
-        EffortTracking.mode = .detailed
+    /// The same data gives the same loads whichever way the block comes in: scheduled ahead (the preview), started today, activated on its
+    /// start day or two days late; and they are the loads "Start next meso" gives the same lift, reps and RIR.
+    func test_openingLoads_areTheSame_scheduled_startedToday_andActivated() throws {
         let cal = Calendar.current
+        let sandbox = DefaultsSandbox(); defer { sandbox.restore() }
+        EffortTracking.mode = .detailed
         let start = cal.date(from: DateComponents(year: 2026, month: 12, day: 11))!
-        let friMorning = cal.date(from: DateComponents(year: 2026, month: 12, day: 11, hour: 8))!
-        let ref = try makeContext()
-        _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: ref.container)
-        try PreparedProgramSeeder.apply(startDate: start, deloadFirst: false, context: ref, now: friMorning)
-        let reference = try blockLines(ref)
-        let ctx = try makeContext()
-        _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: ctx.container)
-        try PreparedProgramSeeder.schedule(startDate: start, deloadFirst: false, context: ctx, now: cal.date(from: DateComponents(year: 2026, month: 12, day: 8, hour: 12))!)
-        XCTAssertEqual(ScheduledBlockService.activationRule, .mixed)
-        XCTAssertEqual(ScheduledBlockService.activateIfDue(context: ctx, now: friMorning).outcome, .activated)
-        let got = try blockLines(ctx)
-        XCTAssertEqual(got.count, reference.count)
-        var changed: [String: (Double, Double)] = [:]
-        for (g, r) in zip(got, reference) where g != r {
-            let a = g.split(separator: "|").map(String.init), b = r.split(separator: "|").map(String.init)
-            XCTAssertEqual(Array(a[0..<8]), Array(b[0..<8]), "only loads differ")
-            let ga = Double(a[8])!, rb = Double(b[8])!
-            XCTAssertGreaterThan(ga, rb, "the mixed rule opens higher, never lower: \(a[3])")
-            changed["\(a[3]) wk\(a[1]) \(a[2])"] = (rb, ga)
+        func at(_ days: Int) -> Date { cal.date(byAdding: .hour, value: 24 * days + 9, to: start)! }
+        let catalog = ExerciseCatalog.builtIn
+        let lifts = PreparedWaveProgram.allLifts.compactMap { e -> String? in
+            guard case .existing(let id, _) = PreparedWaveProgram.resolve(e.lift, in: catalog), !ExerciseCatalog.isBodyweight(exerciseId: id) else { return nil }
+            return id
+        }.reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
+        XCTAssertGreaterThanOrEqual(lifts.count, 5)
+        let (up, flat, down, barred, historyOnly) = (lifts[0], lifts[1], lifts[2], lifts[3], lifts[4])
+
+        /// Five weekly sessions, the last 18 days before the start: one lift climbing, one flat, one dropping, one flat on a 31 lb bar; a fifth lift only in an older block.
+        func store() throws -> (ModelContext, MesoBlock) {
+            let ctx = try makeContext()
+            let profile = UserProfile(minLoadIncrement: 5); profile.setLoadBase(31, exerciseId: barred); ctx.insert(profile)
+            func item(_ id: String, _ load: Double) -> SessionItem {
+                let i = SessionItem(order: 1, exerciseId: id, targetReps: 8, targetSets: 3, targetRIR: 2, suggestedLoad: load, waveRaw: "a", repMin: 6, repMax: 8,
+                                    plannedRepsBySet: [8, 8, 8], plannedLoadsBySet: [load, load, load], plannedRIRsBySet: [2, 2, 2])
+                i.actualLoads = [load, load, load]; i.actualReps = [8, 8, 8]; i.actualRIRs = [2, 2, 2]; return i
+            }
+            func add(_ meso: MesoBlock, day: Int, week: Int, _ items: [SessionItem]) {
+                for (n, i) in items.enumerated() { i.order = n + 1 }
+                let s = Session(date: cal.date(byAdding: .day, value: day, to: start)!, status: .completed, weekIndex: week, dayLabel: "Day", items: items)
+                s.meso = meso; ctx.insert(s)
+            }
+            let older = MesoBlock(name: "Older", startDate: cal.date(byAdding: .day, value: -90, to: start)!, status: .archived, totalWeeks: 2); ctx.insert(older)
+            add(older, day: -90, week: 1, [item(historyOnly, 140)]); add(older, day: -83, week: 2, [item(historyOnly, 150)])
+            let old = MesoBlock(name: "Old", startDate: cal.date(byAdding: .day, value: -46, to: start)!, status: .active, totalWeeks: 5); ctx.insert(old)
+            for w in 0..<5 {
+                add(old, day: -46 + 7 * w, week: w + 1, [item(up, 200 + Double(w) * 10), item(flat, 200), item(down, 240 - Double(w) * 10), item(barred, 231)])
+            }
+            try ctx.save()
+            return (ctx, old)
         }
-        for name in ["decline_bench_press", "t_bar_row", "cable_tricep_rope_pushdown"] {
-            XCTAssertTrue(changed.keys.contains { key in key.hasPrefix(name) }, "\(name) opens higher")
+        func loads(_ ctx: ModelContext, _ status: MesoStatus) throws -> [String] {
+            let b = try XCTUnwrap(try ctx.fetch(FetchDescriptor<MesoBlock>()).first { $0.name == PreparedWaveProgram.name && $0.status == status })
+            return b.sessions.sorted { $0.date < $1.date }.flatMap { s in
+                s.items.sorted { $0.order < $1.order }.map { "\(s.weekIndex)|\(s.dayLabel ?? "")|\($0.order)|\($0.targetReps)|\($0.targetRIR)|\($0.suggestedLoad)|\($0.plannedLoadsBySet)" }
+            }
         }
-        let plateaued = ["Seated Leg Curl", "seated_leg_curl", "Smith Incline Bench Press", "hammer_curl", "dumbbell_lateral_raise"]
-        XCTAssertTrue(changed.keys.allSatisfy { k in !plateaued.contains { k.hasPrefix($0) } }, "plateaued lifts keep their reduction")
-        print("RPT mixedRule: \(changed.count) item groups open higher: " + changed.sorted { $0.key < $1.key }.prefix(12).map { "\($0.key) \($0.value.0)->\($0.value.1)" }.joined(separator: "; "))
+
+        let (today, _) = try store()
+        try PreparedProgramSeeder.apply(startDate: start, deloadFirst: false, context: today, now: at(0))
+        let reference = try loads(today, .active)
+        XCTAssertEqual(reference.count, PreparedWaveProgram.allLifts.count * PreparedWaveProgram.workingWeeks)
+        for activatedOn in [0, 2] {
+            let (ctx, _) = try store()
+            try PreparedProgramSeeder.schedule(startDate: start, deloadFirst: false, context: ctx, now: at(-15))
+            XCTAssertEqual(try loads(ctx, .draft), reference, "the preview of a scheduled block")
+            XCTAssertEqual(ScheduledBlockService.activateIfDue(context: ctx, now: at(activatedOn)).outcome, .activated)
+            XCTAssertEqual(try loads(ctx, .active), reference, "activated \(activatedOn) days after the start day")
+        }
+
+        // What they are: the shared rule, 18 days after the last session, as Start next meso opens the same lift.
+        let (next, old) = try store()
+        let plan = SessionItemEditService.planNextMeso(meso: old, name: "Next", startDate: start, endOldMesoNow: true, context: next, now: at(-1))
+        let opening = OpeningLoads(previous: old, history: try next.fetch(FetchDescriptor<Session>()), startDate: start, profile: try next.fetch(FetchDescriptor<UserProfile>()).first, customExercises: [])
+        for (id, load) in [(up, 215.0), (flat, 170), (down, 190), (barred, 196)] {
+            XCTAssertEqual(plan.sessions.first?.items.first { $0.exerciseId == id }?.seed, load, "\(id)")
+            XCTAssertEqual(opening.size(for: id, goalReps: 8, targetRIR: 2).load, load, "\(id)")
+        }
+        XCTAssertEqual(opening.size(for: historyOnly, goalReps: 8, targetRIR: 2).timeFactor, 0.90)
+        var checked = Set<String>()
+        for i in try XCTUnwrap(try today.fetch(FetchDescriptor<MesoBlock>()).first { $0.status == .active }).sessions.flatMap(\.items) where [up, flat, down, barred, historyOnly].contains(i.exerciseId) {
+            XCTAssertEqual(i.suggestedLoad, opening.size(for: i.exerciseId, goalReps: i.targetReps, targetRIR: i.targetRIR).load, "\(i.exerciseId) \(i.targetReps)@\(i.targetRIR)")
+            XCTAssertGreaterThan(i.suggestedLoad, 0)
+            if i.exerciseId == barred { XCTAssertEqual((i.suggestedLoad - 31).truncatingRemainder(dividingBy: 5), 0, accuracy: 1e-9, "loadable on its bar") }
+            checked.insert(i.exerciseId)
+        }
+        XCTAssertEqual(checked.count, 5)
     }
 
     // MARK: Base weight (a Smith bar) in rounding
@@ -5815,12 +5856,13 @@ final class PreparedWaveProgramTests: XCTestCase {
         _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: ctx.container)
         let block = try XCTUnwrap(try ctx.fetch(FetchDescriptor<MesoBlock>()).first { $0.name == PreparedWaveProgram.name && $0.status == .active })
         let previous = PreviousBlock.resolve(excluding: block, in: ctx)
+        PreparedProgramSeeder.sizeOpeningLoads(of: block, previous: previous, context: ctx, now: now)      // the block was seeded by an older rule
         let before = try blockLines(ctx)
         PreparedProgramSeeder.sizeOpeningLoads(of: block, previous: previous, context: ctx, now: now)
         let resized = try blockLines(ctx)
         let diffs = zip(resized, before).filter { $0 != $1 }
         for (a, b) in diffs.prefix(6) { print("RPT RESIZEDIFF\n  before \(b)\n  after  \(a)") }
-        XCTAssertEqual(diffs.count, 0, "no base: a re-size reproduces the seeded block")
+        XCTAssertEqual(diffs.count, 0, "no base: a second re-size changes nothing")
 
         let profile = try XCTUnwrap(try ctx.fetch(FetchDescriptor<UserProfile>()).first)
         let customs = try ctx.fetch(FetchDescriptor<CustomExercise>())

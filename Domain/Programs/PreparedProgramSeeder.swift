@@ -54,7 +54,7 @@ enum PreparedProgramSeeder {
         var sources: [LoadSource] = []
     }
 
-    /// One opening load and its origin: "peak95" / "peak90" / "peak85" (the previous block's peak x its verdict share), "history"
+    /// One opening load and its origin: "peak95", "peak86" ... (the previous block's best x the share the rule left), "history"
     /// (decay-weighted history), "fixed", "bodyweight", "none"; or for a deload week the `DeloadRule` basis ("rir", "cap", ...).
     struct LoadSource: Equatable {
         let exerciseId: String
@@ -284,29 +284,19 @@ enum PreparedProgramSeeder {
         return (0..<n).map { i in i < sets || i >= old.count ? load : old[i] }
     }
 
-    /// How the verdict factor combines with the RIR sizing of an opening load. `current` is the rule every start has used (factor on
-    /// top of RIR-2 sizing for every lift); `mixed` drops the factor for a progressing lift only.
-    enum OpeningLoadRule: Equatable { case current, mixed }
-
-    /// Re-sizes every unedited, unlogged item of `fresh`: a working item by `HistorySeedLoad.nextMesoSeed` (the previous block's peak
-    /// x its verdict's share, sized for the item's reps and RIR, so each letter gets the load for its own rep range), a deload item
-    /// by `DeloadRule`. An item with no usable history keeps whatever the seeder's history anchor wrote. `savesWhenDone: false` leaves the
-    /// edits pending for a caller that makes one save of its own (activation).
+    /// Re-sizes every unedited, unlogged item of `fresh`: a working item by the shared rule (`OpeningLoads`, sized for the item's
+    /// reps and RIR, so each letter gets the load for its own rep range), a deload item by `DeloadRule`. Preview, schedule, a start today
+    /// and activation all come through here, and nothing but the data decides the loads. An item with no usable history keeps whatever
+    /// the seeder's history anchor wrote. `savesWhenDone: false` leaves the edits pending for a caller that makes one save of its own (activation).
     @discardableResult
     static func sizeOpeningLoads(of fresh: MesoBlock, previous: MesoBlock?, context: ModelContext, now: Date = Date(),
-                                 rule: OpeningLoadRule = .current, savesWhenDone: Bool = true) -> LoadSummary {
+                                 savesWhenDone: Bool = true) -> LoadSummary {
         let freshIDs = Set(fresh.sessions.map(\.persistentModelID))
         let history = ((try? context.fetch(FetchDescriptor<Session>())) ?? []).filter { !freshIDs.contains($0.persistentModelID) }
         let custom = (try? context.fetch(FetchDescriptor<CustomExercise>())) ?? []
         let profile = try? context.fetch(FetchDescriptor<UserProfile>()).first
         let unit = profile?.loadUnit ?? .lb
-        let previousSessions = previous?.sessions ?? []
-
-        let verdicts: [String: ExercisePerformanceSummary] = previous.flatMap { old in
-            MesoPerformanceAnalyzer.analyze(
-                meso: old, allPriorSessions: history.filter { $0.meso?.persistentModelID != old.persistentModelID },
-                bodyWeight: profile?.bodyWeight)
-        }.map { Dictionary($0.exerciseSummaries.map { ($0.exerciseId, $0) }, uniquingKeysWith: { a, _ in a }) } ?? [:]
+        let opening = OpeningLoads(previous: previous, history: history, startDate: fresh.startDate, profile: profile, customExercises: custom)
 
         var cache: [String: Double] = [:]
         var sources: [LoadSource] = []
@@ -353,21 +343,10 @@ enum PreparedProgramSeeder {
                         sources.append(LoadSource(exerciseId: item.exerciseId, reps: reps, rir: item.targetRIR, isDeload: true, load: load,
                                                   source: z.basis.rawValue, workingLoad: z.workingLoad, capLoad: z.capLoad))
                     } else {
-                        let v = verdicts[canonical]
-                        var gate = SessionItemEditService.nextMesoGate(verdict: v?.verdict, flatForLast: v?.flatForLast ?? 0,
-                                                                       fallback: SessionItemEditService.nextMesoPeakFactor)
-                        // The mixed rule: RIR-2 sizing already leaves the reserve, so a progressing lift is not cut again by the
-                        // verdict factor; a plateaued or declining one (and one with no verdict) keeps its reduction.
-                        if rule == .mixed, v?.verdict == .progressing { gate.factor = 1.0 }
-                        let seed = HistorySeedLoad.nextMesoSeed(
-                            for: item.exerciseId, goalReps: reps, targetRIR: item.targetRIR, previousMeso: previousSessions,
-                            allSessions: history, loadIncrement: step, unit: unit, bodyWeight: profile?.bodyWeight,
-                            isFixedLoad: UserProfile.isProgressionExempt(exerciseId: item.exerciseId, profile: profile),
-                            factor: gate.factor, customExercises: custom, referenceDate: now,
-                            base: UserProfile.loadBase(for: item.exerciseId, profile: profile))
-                        load = UserProfile.clampedLoad(seed.load, exerciseId: item.exerciseId, profile: profile, customExercises: custom)
+                        let z = opening.size(for: item.exerciseId, goalReps: reps, targetRIR: item.targetRIR)
+                        load = z.load
                         sources.append(LoadSource(exerciseId: item.exerciseId, reps: reps, rir: item.targetRIR, isDeload: false, load: load,
-                                                  source: seed.source.label(factor: gate.factor), workingLoad: nil, capLoad: nil))
+                                                  source: z.source.label(factor: z.factor), workingLoad: nil, capLoad: nil))
                     }
                     cache[key] = load
                 }

@@ -122,7 +122,7 @@ enum ScheduledBlockService {
         for b in activeBlocks { b.status = .archived }
         d.status = .active
         if d.name == PreparedWaveProgram.name {
-            PreparedProgramSeeder.sizeOpeningLoads(of: d, previous: previous, context: context, now: now, rule: activationRule, savesWhenDone: false)
+            PreparedProgramSeeder.sizeOpeningLoads(of: d, previous: previous, context: context, now: now, savesWhenDone: false)
         } else {
             ProgramGenerator.anchorLoadsForNewMeso(mesoBlock: d, context: context, savesWhenDone: false)
         }
@@ -148,10 +148,6 @@ enum ScheduledBlockService {
 
     /// The one save activation makes (a seam: tests make it throw). Everything activation changes in the store lands in it.
     nonisolated(unsafe) static var saveContext: (ModelContext) throws -> Void = { try $0.save() }
-
-    /// The opening-load rule the activation re-size uses. The seeding preview always uses the current rule. Not final: it is compared
-    /// with the lifter's first weeks before it is settled.
-    nonisolated(unsafe) static var activationRule: PreparedProgramSeeder.OpeningLoadRule = .mixed
 
     static let noticeKey = "meso.activationNotice"
     static var pendingNotice: String? { UserDefaults.standard.string(forKey: noticeKey) }
