@@ -7,9 +7,10 @@ import Foundation
 ///
 /// 1. Source: a performed set's e1RM = load x (1 + reps/30) / (1 - 0.025 x RIR), with the RIR `rirUsed` decides.
 /// 2. The best set of the previous block, x the share its verdict sets. With none there, the decay-weighted best sets of all history
-///    (no share: a verdict describes the previous block).
-/// 3. Target: the existing inverse, `E1RMCalculator.load(for:reps:targetRIR:)` (2.5% per target RIR).
-/// 4. `loadable`: base weight, the lifter's step, down with near-miss up, max-load cap.
+///    (no verdict share: a verdict describes the previous block).
+/// 3. The time since the lift was last trained sets a second share (`timeFactor`), combined with the verdict's by `combination`.
+/// 4. Target: the existing inverse, `E1RMCalculator.load(for:reps:targetRIR:)` (2.5% per target RIR).
+/// 5. `loadable`: base weight, the lifter's step, down with near-miss up, max-load cap.
 ///
 /// A bodyweight lift is 0; a fixed-load lift keeps the load it was last lifted at. A deload week is not sized here (`DeloadRule`).
 enum OpeningLoad {
@@ -48,6 +49,45 @@ enum OpeningLoad {
         }
     }
 
+    // MARK: - Time since the lift was last trained
+
+    /// The share for the days from the lift's last working set to the block start: 0-14 days 1.0, 15-28 days 0.95, longer 0.90.
+    /// nil (no working set on record) is 1.0: there is nothing to size from either.
+    static func timeFactor(daysSinceLastSet days: Int?) -> Double {
+        guard let days, days > 14 else { return 1.0 }
+        return days <= 28 ? 0.95 : 0.90
+    }
+
+    /// How the verdict's share and the time share make one.
+    enum Combination: String, CaseIterable {
+        /// Both cuts apply.
+        case product
+        /// Only the deeper cut applies.
+        case minimum
+
+        func share(verdict: Double, time: Double) -> Double {
+            switch self {
+            case .product: return verdict * time
+            case .minimum: return min(verdict, time)
+            }
+        }
+    }
+
+    /// The switch between the two. Not settled: the impact report compares them.
+    static let combination: Combination = .product
+
+    /// Whole days from the lift's last working set to `blockStart`. Every completed session counts, deload, maintenance and reduced ones
+    /// included (it is about when the lift was last done, not what it is sized from).
+    static func daysSinceLastSet(of exerciseId: String, in history: [Session], blockStart: Date, calendar: Calendar = .current) -> Int? {
+        let canonical = ExerciseCatalog.canonicalExerciseId(for: exerciseId)
+        let last = history.filter { session in
+            session.status == .completed && session.items.contains {
+                ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) == canonical && !WorkingSetFilter.workingRows(of: $0).isEmpty
+            }
+        }.map(\.date).max()
+        return last.flatMap { calendar.dateComponents([.day], from: calendar.startOfDay(for: $0), to: calendar.startOfDay(for: blockStart)).day }
+    }
+
     // MARK: - Loadable weight
 
     /// `raw` as a weight that can be loaded: base plus whole steps, rounded down (a near miss goes up), never above `cap` rounded down
@@ -80,8 +120,13 @@ enum OpeningLoad {
     struct Sizing: Equatable {
         let load: Double
         let source: HistorySeedLoad.SeedSource
-        /// The verdict share applied (1 unless the source is the previous block's peak).
+        /// The whole share applied: the verdict's and the time's, combined.
         var factor: Double = 1
+        /// The verdict's share (1 unless the source is the previous block's peak).
+        var verdictFactor: Double = 1
+        var timeFactor: Double = 1
+        /// Days from the lift's last working set to the block start.
+        var daysSinceLastSet: Int? = nil
         /// The set(s) behind the load: the best set of the previous block, or the best set of each session of the decay-weighted history.
         var sets: [SourceSet] = []
     }
@@ -94,32 +139,35 @@ enum OpeningLoad {
         /// `CoachingEngine.lifterRatingsUninformative`: every recent compound rating is 0.
         var ratingsAllZero = false
         var referenceDate = Date()
+        var combination = OpeningLoad.combination
         var unit: LoadUnit { profile?.loadUnit ?? .lb }
     }
 
-    /// The opening load of `exerciseId` at `goalReps` and `targetRIR`. `role` picks the rows it is sized from (back-offs, or top sets).
+    /// The opening load of `exerciseId` at `goalReps` and `targetRIR` for a block starting on `blockStart`. `role` picks the rows it is sized from (back-offs, or top sets).
     static func size(for exerciseId: String, goalReps: Int, targetRIR: Int, role: WorkingSetFilter.Role = .backOff,
-                     verdict: ExerciseVerdict?, previousBlock: [Session], history: [Session], settings: Settings) -> Sizing {
+                     verdict: ExerciseVerdict?, previousBlock: [Session], history: [Session], blockStart: Date, settings: Settings) -> Sizing {
         let profile = settings.profile, custom = settings.customExercises
         if ExerciseCatalog.isBodyweight(exerciseId: exerciseId, customExercises: custom) { return Sizing(load: 0, source: .bodyweight) }
         if UserProfile.isProgressionExempt(exerciseId: exerciseId, profile: profile) {
             let last = SessionItemEditService.lastCompletedLoad(for: exerciseId, in: history)
             return Sizing(load: last ?? 0, source: last == nil ? .none : .fixed)
         }
-        func opening(_ e1RM: Double, share: Double) -> Double {
-            loadable(E1RMCalculator.load(for: e1RM, reps: goalReps, targetRIR: targetRIR) * share,
-                     step: UserProfile.loadStep(for: exerciseId, profile: profile, unit: settings.unit), unit: settings.unit,
-                     base: UserProfile.loadBase(for: exerciseId, profile: profile),
-                     cap: UserProfile.effectiveMaxLoad(for: exerciseId, profile: profile, customExercises: custom))
+        let days = daysSinceLastSet(of: exerciseId, in: history, blockStart: blockStart), time = timeFactor(daysSinceLastSet: days)
+        func opening(_ e1RM: Double, verdictShare: Double, source: HistorySeedLoad.SeedSource, sets: [SourceSet]) -> Sizing {
+            let share = settings.combination.share(verdict: verdictShare, time: time)
+            let load = loadable(E1RMCalculator.load(for: e1RM, reps: goalReps, targetRIR: targetRIR) * share,
+                                step: UserProfile.loadStep(for: exerciseId, profile: profile, unit: settings.unit), unit: settings.unit,
+                                base: UserProfile.loadBase(for: exerciseId, profile: profile),
+                                cap: UserProfile.effectiveMaxLoad(for: exerciseId, profile: profile, customExercises: custom))
+            return Sizing(load: load, source: source, factor: share, verdictFactor: verdictShare, timeFactor: time, daysSinceLastSet: days, sets: sets)
         }
         if let best = bestSets(of: exerciseId, in: previousBlock, role: role, settings: settings).max(by: { $0.e1RM < $1.e1RM }) {
-            let share = factor(for: verdict)
-            return Sizing(load: opening(best.e1RM, share: share), source: .peak, factor: share, sets: [best])
+            return opening(best.e1RM, verdictShare: factor(for: verdict), source: .peak, sets: [best])
         }
         let sets = bestSets(of: exerciseId, in: history, role: role, settings: settings)
         guard !sets.isEmpty else { return Sizing(load: 0, source: .none) }
         let e1RM = E1RMCalculator.decayWeightedE1RM(from: sets.map { ($0.e1RM, $0.date) }, referenceDate: settings.referenceDate)
-        return Sizing(load: opening(e1RM, share: 1), source: .history, sets: sets)
+        return opening(e1RM, verdictShare: 1, source: .history, sets: sets)
     }
 
     /// Every working set of `exerciseId` in one session that counts (see `bestSets`), read at the RIR `rirUsed` decides.
