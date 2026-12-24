@@ -27,7 +27,7 @@ struct WeeklyVolumeSummary {
 enum ExerciseTrendBasis: Equatable {
     /// e1RM of sets of 12 reps or fewer.
     case e1RM
-    /// No set of 12 reps or fewer: the best load at matched reps (at least this many).
+    /// Fewer than two comparable e1RM sessions: the best load at matched reps (at least this many).
     case loadAtReps(Int)
     /// Bodyweight lift with no body weight on the profile: reps per set.
     case reps
@@ -445,8 +445,9 @@ enum MesoPerformanceAnalyzer {
             let allRows = rowsBySession.flatMap { $0.rows }
             let bestSet = BestSetRule.best(of: allRows.map { (load: $0.load, reps: $0.reps) })
 
-            // The trend, within this one lift: e1RM first -> last; a lift with no set of 12 reps or fewer is compared at matched
-            // reps (the best load lifted for at least the reps of the closing session's heaviest set).
+            // The trend, within this one lift: e1RM first -> last. When e1RM has no two comparable sessions (no set of 12 reps or fewer, or
+            // only one session with one), the lift is compared at matched reps instead: the best load lifted for at least the reps of the
+            // closing session's heaviest set. Fewer than two comparable sessions there too: no trend.
             var trendBasis: ExerciseTrendBasis = .none
             var trendChange: Double? = nil
             var shownSeries: [Double] = []
@@ -455,14 +456,16 @@ enum MesoPerformanceAnalyzer {
                 let t = Self.likeWithLikeTrend(e1rmPoints, waveBlock: waveBlock)
                 shownSeries = t.shown
                 trendChange = t.change
-            } else if let closing = rowsBySession.last?.rows.max(by: { ($0.load, $0.reps) < ($1.load, $1.reps) }) {
-                trendBasis = .loadAtReps(closing.reps)
+            }
+            if trendChange == nil, let closing = rowsBySession.last?.rows.max(by: { ($0.load, $0.reps) < ($1.load, $1.reps) }) {
                 let points = rowsBySession.map { (letter: $0.letter, value: BestSetRule.bestLoad(atLeast: closing.reps, in: $0.rows.map { (load: $0.load, reps: $0.reps) })) }.filter { $0.value > 0 }
                 let t = Self.likeWithLikeTrend(points, waveBlock: waveBlock)
-                shownSeries = t.shown
-                trendChange = t.change
+                if trendBasis == .none || t.change != nil {
+                    trendBasis = .loadAtReps(closing.reps)
+                    shownSeries = t.shown
+                    trendChange = t.change
+                }
             }
-
 
             // Opening and closing loads
             let openingLoad: Double? = {

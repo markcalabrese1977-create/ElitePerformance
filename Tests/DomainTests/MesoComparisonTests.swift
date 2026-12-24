@@ -1181,6 +1181,65 @@ final class MesoVerdictLikeWithLikeTests: XCTestCase {
     }
 }
 
+// MARK: - With no e1RM trend the verdict falls back to the load at matched reps
+
+/// A lift trained above 12 reps with one session that has a set of 12 or fewer had one e1RM session, so no trend and no verdict.
+@MainActor
+final class MesoVerdictFallbackTests: XCTestCase {
+    private func summary(_ exposures: [(letter: String?, sets: [(Double, Int)])]) throws -> ExercisePerformanceSummary {
+        let ctx = ModelContext(try BackupTestSupport.makeContainer())
+        let start = Date(timeIntervalSince1970: 1_760_000_000)
+        let meso = MesoBlock(id: UUID(), name: "M", startDate: start, status: .active, totalWeeks: 12)
+        ctx.insert(meso)
+        for (n, e) in exposures.enumerated() {
+            let r = e.sets.map(\.1), l = e.sets.map(\.0)
+            let i = SessionItem(order: 1, exerciseId: "seated_calf_raise", targetReps: 12, targetSets: r.count, targetRIR: 1, suggestedLoad: 0, waveRaw: e.letter,
+                                plannedRepsBySet: r, plannedLoadsBySet: l, plannedRIRsBySet: r.map { _ in 1 })
+            i.actualReps = r; i.actualLoads = l; i.actualRIRs = r.map { _ in 1 }; i.isCompleted = true
+            let s = Session(date: start.addingTimeInterval(Double(n) * 7 * 86_400), status: .completed, weekIndex: n + 1, dayLabel: "D", items: [i])
+            s.meso = meso; meso.sessions.append(s); ctx.insert(s)
+        }
+        return try XCTUnwrap(MesoPerformanceAnalyzer.analyze(meso: meso, allPriorSessions: [])?.exerciseSummaries.first)
+    }
+
+    func test_oneSessionWithASetOf12OrFewer_isJudgedAtMatchedReps() throws {
+        let s = try summary([(nil, [(150, 15), (150, 12)]), (nil, [(155, 15)]), (nil, [(160, 15)])])
+        XCTAssertEqual(s.verdict, .progressing)
+        XCTAssertEqual(s.trendBasis, .loadAtReps(15), "the row's % line names what it measured")
+        XCTAssertEqual(try XCTUnwrap(s.trendChange), 10.0 / 150, accuracy: 1e-9)
+        XCTAssertEqual(try summary([(nil, [(160, 12)]), (nil, [(160, 15)]), (nil, [(150, 15)])]).verdict, .declining)
+    }
+
+    /// Two e1RM sessions are a real trend, and it decides: here it falls while the load at 15 reps rises.
+    func test_aRealE1RMTrend_isUnchanged() throws {
+        let s = try summary([(nil, [(200, 10), (150, 15)]), (nil, [(180, 10), (155, 15)]), (nil, [(160, 15)])])
+        XCTAssertEqual(s.trendBasis, .e1RM)
+        XCTAssertEqual(try XCTUnwrap(s.trendChange), -0.10, accuracy: 1e-9)
+        XCTAssertEqual(s.verdict, .declining)
+    }
+
+    func test_fewerThanTwoComparableSessions_isStillInsufficient() throws {
+        for (why, exposures) in [("trained once at 12 or fewer", [(nil, [(150.0, 12)])]), ("trained once above 12", [(nil, [(150, 15)])]),
+                                 ("an A week and a B week", [("a", [(150, 12)]), ("b", [(140, 15)])])] as [(String, [(letter: String?, sets: [(Double, Int)])])] {
+            let s = try summary(exposures)
+            XCTAssertEqual(s.verdict, .insufficient, why); XCTAssertNil(s.trendChange, why)
+        }
+        XCTAssertEqual(try summary([(nil, [(150, 12)])]).trendBasis, .e1RM, "nothing to fall back to: the basis stays e1RM")
+    }
+
+    /// Angela's Dec 15 backup: Nov 20 had two sets of 12, every other session 15s (151 -> 161 lb).
+    func test_angelaDec15_seatedCalfRaise_readsProgressing() throws {
+        guard let path = ProcessInfo.processInfo.environment["EP_ANGELA_1215"], !path.isEmpty else { throw XCTSkip("set TEST_RUNNER_EP_ANGELA_1215") }
+        let c = try BackupTestSupport.makeContainer()
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: c)
+        let ctx = ModelContext(c), meso = try XCTUnwrap(try ctx.fetch(FetchDescriptor<MesoBlock>()).first { $0.status == .active })
+        let lifts = try XCTUnwrap(MesoPerformanceAnalyzer.analyze(meso: meso, allPriorSessions: [])).exerciseSummaries
+        let calf = try XCTUnwrap(lifts.first { $0.exerciseId == "seated_calf_raise" })
+        XCTAssertEqual(calf.verdict, .progressing); XCTAssertEqual(calf.trendBasis, .loadAtReps(15))
+        XCTAssertEqual(lifts.first { $0.exerciseName == "Pallof Press" }?.verdict, .insufficient, "trained once")
+    }
+}
+
 // MARK: - Meso Summary: bodyweight lifts with no added load (built-in and custom)
 
 @MainActor
