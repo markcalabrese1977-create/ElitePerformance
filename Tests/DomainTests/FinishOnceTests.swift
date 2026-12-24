@@ -621,3 +621,164 @@ final class CarryForwardNoteLoadTests: XCTestCase {
         XCTAssertNil(other.coachNote)
     }
 }
+
+// MARK: - A short item's note ends with what the next session got
+
+@MainActor
+final class ShortItemEndingTests: XCTestCase {
+    private var keep: [ModelContainer] = []
+    private let cal = Calendar.current
+    private func at(_ y: Int, _ m: Int, _ d: Int, _ h: Int = 0) -> Date { cal.date(from: DateComponents(year: y, month: m, day: d, hour: h))! }
+    private func pin(_ now: Date) {
+        SessionScreenViewModel.clock = { now }; PlaceholderRefresh.clock = { now }
+        addTeardownBlock { SessionScreenViewModel.clock = { Date() }; PlaceholderRefresh.clock = { Date() } }
+    }
+    private func container() throws -> ModelContainer {
+        let c = try ModelContainer(for: AppSchema.makeSchema(), configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none))
+        keep.append(c)
+        return c
+    }
+
+    /// Dec 18 "Upper A" (3 sets planned at `load`) in a block, and unless `next` is nil the Dec 25 one, planned at `next`.
+    private func make(_ exerciseId: String = "bench_press", load: Double = 100, next: Double? = 90, nextEdited: Bool = false) throws -> (ctx: ModelContext, today: Session, target: SessionItem?) {
+        let ctx = ModelContext(try container())
+        func item(_ load: Double) -> SessionItem {
+            let i = SessionItem(order: 1, exerciseId: exerciseId, targetReps: 8, targetSets: 3, targetRIR: 2, suggestedLoad: load, repMin: 6, repMax: 8)
+            i.plannedRepsBySet = [8, 8, 8]; i.plannedLoadsBySet = [load, load, load]; i.plannedRIRsBySet = [2, 2, 2]
+            return i
+        }
+        let block = MesoBlock(name: "B", startDate: at(2026, 12, 14), status: .active, totalWeeks: 4)
+        ctx.insert(block)
+        let today = Session(date: at(2026, 12, 18, 5), status: .planned, weekIndex: 1, dayLabel: "Upper A", items: [item(load)])
+        today.meso = block; ctx.insert(today)
+        var target: SessionItem?
+        if let next {
+            let t = item(next); t.planEdited = nextEdited; target = t
+            let s = Session(date: at(2026, 12, 25, 5), status: .planned, weekIndex: 2, dayLabel: "Upper A", items: [t])
+            s.meso = block; ctx.insert(s)
+        }
+        try ctx.save()
+        pin(at(2026, 12, 18, 18))
+        return (ctx, today, target)
+    }
+
+    /// Logs the first `sets` sets at `load` x 8 and skips the rest (fatigue).
+    private func log(_ vm: SessionScreenViewModel, _ ctx: ModelContext, sets: Int, load: Double = 100) {
+        let id = vm.exercises[0].id
+        for n in 1...3 {
+            if n > sets { vm.skipSet(exerciseID: id, setIndex: n, reason: .fatigue, context: ctx); continue }
+            vm.updateActualLoad(exerciseID: id, setIndex: n, text: "\(Int(load))")
+            vm.updateActualReps(exerciseID: id, setIndex: n, text: "8")
+            vm.updateActualRIR(exerciseID: id, setIndex: n, text: "2")
+            vm.handleSetLogged(exerciseID: id, setIndex: n, context: ctx)
+        }
+    }
+
+    private func assertNote(_ vm: SessionScreenViewModel, _ s: Session, _ text: String, line: UInt = #line) {
+        XCTAssertEqual(vm.exercises[0].coachMessage, text, "on screen", line: line)
+        XCTAssertEqual(s.items[0].coachNote, text, "saved", line: line)
+    }
+
+    func test_trueHold_promisesNothingAtLogTime_thenNamesTheHeldLoad() throws {
+        let f = try make()
+        let vm = SessionScreenViewModel(session: f.today)
+        log(vm, f.ctx, sets: 2)
+        assertNote(vm, f.today, "ℹ️ 2 of 3 planned sets logged (1 flagged fatigue).")
+        try FinishOnceSupport.finish(vm, f.ctx)
+        XCTAssertEqual(f.target?.plannedLoadsBySet, [100, 100, 100], "the load performed is held")
+        assertNote(vm, f.today, "ℹ️ 2 of 3 planned sets logged (1 flagged fatigue) — load held at 100 next time.")
+    }
+
+    /// Performed lighter than planned: the held load is not this item's plan, and the note still shows when the session is opened again.
+    func test_holdOfALoadOtherThanThePlan_isStillShownWhenReopened() throws {
+        let f = try make()
+        let vm = SessionScreenViewModel(session: f.today)
+        log(vm, f.ctx, sets: 2, load: 80)
+        try FinishOnceSupport.finish(vm, f.ctx)
+        assertNote(vm, f.today, "ℹ️ 2 of 3 planned sets logged (1 flagged fatigue) — load held at 80 next time.")
+        XCTAssertEqual(SessionScreenViewModel(session: f.today).exercises[0].coachMessage, f.today.items[0].coachNote)
+    }
+
+    func test_editedNextSession_statesItsOwnLoad() throws {
+        let f = try make(next: 90, nextEdited: true)
+        f.target?.plannedLoadsBySet = [110, 110, 110]          // a hand edit writes the slots, not the suggested load
+        let vm = SessionScreenViewModel(session: f.today)
+        log(vm, f.ctx, sets: 2)
+        try FinishOnceSupport.finish(vm, f.ctx)
+        assertNote(vm, f.today, "ℹ️ 2 of 3 planned sets logged (1 flagged fatigue) — 110 next time.")
+    }
+
+    func test_noNextSession_andABodyweightLift_haveNoEnding() throws {
+        for f in [try make(next: nil), try make("pull_up", load: 0, next: 0)] {
+            let vm = SessionScreenViewModel(session: f.today)
+            log(vm, f.ctx, sets: 2, load: 0 + (f.target == nil ? 100 : 0))
+            try FinishOnceSupport.finish(vm, f.ctx)
+            assertNote(vm, f.today, "ℹ️ 2 of 3 planned sets logged (1 flagged fatigue).")
+        }
+    }
+
+    func test_reduced_saysThePlanIsUnchanged() throws {
+        let f = try make()
+        let vm = SessionScreenViewModel(session: f.today)
+        log(vm, f.ctx, sets: 2)
+        vm.setReduced(true, using: f.ctx)
+        try FinishOnceSupport.finish(vm, f.ctx)
+        XCTAssertEqual(f.target?.plannedLoadsBySet, [90, 90, 90], "the plan holds")
+        assertNote(vm, f.today, "ℹ️ 2 of 3 planned sets logged (1 flagged fatigue) — reduced session, your plan is unchanged.")
+    }
+
+    /// The finished session saved again: a set corrected to another load rewrites next week, and the ending follows it.
+    func test_reSave_followsTheNewWrite_andLeavesTheNoteAloneOnceTheNextSessionIsDone() throws {
+        let f = try make()
+        let vm = SessionScreenViewModel(session: f.today)
+        log(vm, f.ctx, sets: 2)
+        try FinishOnceSupport.finish(vm, f.ctx)
+        let again = SessionScreenViewModel(session: f.today)
+        let id = again.exercises[0].id
+        for n in 1...2 {
+            again.updateActualLoad(exerciseID: id, setIndex: n, text: "95")
+            again.handleSetLogged(exerciseID: id, setIndex: n, context: f.ctx)
+        }
+        XCTAssertEqual(f.today.status, .completed)
+        XCTAssertEqual(f.target?.plannedLoadsBySet, [95, 95, 95])
+        let text = "ℹ️ 2 of 3 planned sets logged (1 flagged fatigue) — load held at 95 next time."
+        assertNote(again, f.today, text)
+
+        let next = try XCTUnwrap(f.ctx.fetch(FetchDescriptor<Session>()).first { $0.weekIndex == 2 })
+        next.status = .completed; try f.ctx.save()
+        again.setSessionNote(exerciseID: id, text: "x", context: f.ctx)
+        assertNote(again, f.today, text)
+    }
+
+    /// Mark's Dec 15 Push B pushdown: 0 of 3 sets, planned at 100. The next one (Dec 28) as it stands in the backup, at 95, and an empty one, which
+    /// this Finish fills at 97.5. The note says which, and never "held".
+    func test_dec15Pushdown_statesTheNextSessionsActualLoad() throws {
+        guard let path = ProcessInfo.processInfo.environment["EP_FINISH_1218"], FileManager.default.fileExists(atPath: path) else {
+            throw XCTSkip("set TEST_RUNNER_EP_FINISH_1218")
+        }
+        let sandbox = DefaultsSandbox()
+        addTeardownBlock { sandbox.restore() }
+        for (empty, written, next) in [(false, 95.0, "95 next time"), (true, 97.5, "97.5 next time")] {
+            let c = try container()
+            _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: c)
+            let ctx = ModelContext(c)
+            pin(at(2026, 12, 15, 18))
+            let all = try ctx.fetch(FetchDescriptor<Session>())
+            for s in all where s.date > at(2026, 12, 16) && s.status == .completed { s.status = .planned }     // not yet done on Dec 15
+            func pushB(_ day: Date) throws -> Session { try XCTUnwrap(all.first { $0.dayLabel == "Push B" && cal.isDate($0.date, inSameDayAs: day) }) }
+            let dec15 = try pushB(at(2026, 12, 15))
+            let pushdown = "cable_tricep_rope_pushdown"
+            let target = try XCTUnwrap(pushB(at(2026, 12, 28)).items.first { $0.exerciseId == pushdown })
+            if empty { target.suggestedLoad = 0; target.plannedLoadsBySet = [0, 0, 0]; target.coachNote = nil }
+            dec15.status = .inProgress
+            try ctx.save()
+            let vm = SessionScreenViewModel(session: dec15)
+            try FinishOnceSupport.finish(vm, ctx)
+            XCTAssertEqual(dec15.status, .completed)
+            XCTAssertEqual(target.suggestedLoad, written)
+            let note = "ℹ️ 0 of 3 planned sets logged (3 flagged disruption) — \(next)."
+            XCTAssertEqual(dec15.items.first { $0.exerciseId == pushdown }?.coachNote, note)
+            XCTAssertEqual(vm.exercises.first { $0.exerciseId == pushdown }?.coachMessage, note)
+        }
+    }
+}

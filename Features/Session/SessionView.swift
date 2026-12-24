@@ -2686,12 +2686,39 @@ final class SessionScreenViewModel: ObservableObject {
             planMemory.carryForwardPlans(from: session, adoptBaseline: false, regulateVolume: false, now: Self.clock())
             // Stale placeholder loads (incomplete or missing evidence in a chain): the same rule as the startup backfill.
             PlaceholderRefresh.afterCompletion(in: context)
+            writeShortItemEndings(using: context)
         }
 
         do {
             try context.save()
         } catch {
             print("⚠️ Failed to save session: \(error)")
+        }
+    }
+
+    /// Ends the note of every lift that logged fewer sets than planned with what its next same-letter session now plans. Runs right after the
+    /// carry-forward writes (Finish, and every later save of the finished session), on the screen's line and the saved note alike.
+    /// Reduced: the plan is unchanged. No next session, or one with no load: no ending. A next session already started or done is history:
+    /// the note is left as it is.
+    private func writeShortItemEndings(using context: ModelContext) {
+        guard exercises.contains(where: { $0.shortItemNote != nil }) else { return }
+        let all = (try? context.fetch(FetchDescriptor<Session>())) ?? []
+        for i in exercises.indices {
+            guard exercises[i].shortItemNote != nil,
+                  let item = Self.sessionItem(for: exercises[i], in: session) ?? session.items.first(where: { $0.exerciseId == exercises[i].exerciseId }) else { continue }
+            var ending: String?
+            if !session.countsAsPerformance {
+                ending = CoachingEngine.shortItemReducedEnding
+            } else if let target = PlanMemoryEngine.nextTargetItem(for: item, after: session, in: all) {
+                let targetSession = all.first { s in s.items.contains { $0 === target } }
+                guard targetSession?.status == .planned else { continue }
+                ending = CoachingEngine.shortItemEnding(source: item, target: target, unit: loadUnit)
+            }
+            guard let note = exercises[i].shortItemNote(ending: ending) else { continue }
+            exercises[i].coachMessage = note
+            let fingerprint = item.writeFingerprint()
+            item.coachNote = note
+            item.stampIfChanged(since: fingerprint)
         }
     }
 
@@ -2929,6 +2956,7 @@ final class SessionScreenViewModel: ObservableObject {
             PlanMemoryEngine(context: context).carryForwardPlans(from: session, adoptBaseline: firstFinish, regulateVolume: firstFinish, now: Self.clock())
             // Stale placeholder loads (incomplete or missing evidence in a chain): the same rule as the startup backfill.
             PlaceholderRefresh.afterCompletion(in: context)
+            writeShortItemEndings(using: context)
         }
 
         let recap = shownRecap ?? buildRecap(using: context)
@@ -3347,13 +3375,16 @@ struct UISessionExercise: Identifiable {
     var displaySets: [UISessionSet] { sets.filter(\.isTop) + sets.filter { !$0.isTop } }
 
     /// The note for a completed item that logged fewer sets than planned (nil otherwise).
-    var shortItemNote: String? {
+    var shortItemNote: String? { shortItemNote(ending: nil) }
+
+    func shortItemNote(ending: String?) -> String? {
         guard isComplete else { return nil }
         let planned = sets.filter { isPlannedRow($0) }
         return CoachingEngine.shortItemNote(
             planned: planned.count,
             logged: planned.filter { $0.status == .completed }.count,
-            skips: planned.filter { $0.status.isAnySkip }.map { $0.status.feedbackValue })
+            skips: planned.filter { $0.status.isAnySkip }.map { $0.status.feedbackValue },
+            ending: ending)
     }
 
     var isComplete: Bool {

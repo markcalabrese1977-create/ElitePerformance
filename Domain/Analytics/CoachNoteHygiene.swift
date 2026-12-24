@@ -11,6 +11,8 @@ enum CoachNoteHygiene {
     /// (pain / soreness flags, "Load set from your best performance this meso") or a note that is not generated info.
     static func citedLoad(in note: String) -> Double? {
         guard note.hasPrefix("ℹ️") || note.hasPrefix("✅") else { return nil }
+        // "2 of 4 planned sets logged — load held at 45 next time.": the NEXT session's load, never this item's plan.
+        guard !note.contains("planned sets logged") else { return nil }
         guard let r = note.range(of: #"\b(?:at|to) (\d+(?:\.\d+)?)"#, options: .regularExpression) else { return nil }
         let match = String(note[r])
         guard let num = match.split(separator: " ").last, let v = Double(num) else { return nil }
