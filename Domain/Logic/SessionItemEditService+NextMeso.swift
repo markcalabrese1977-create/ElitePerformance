@@ -12,7 +12,7 @@ import SwiftData
 /// changed (those edits only touch remaining sessions), so weeks are not cloned as stored. Instead, for
 /// every day type x wave letter the LATEST session of that letter (completed or planned) supplies the
 /// roster, order, prescription fields, cue and wave; the old meso's week -> letter pattern lays out the
-/// weeks. Inserted deload weeks are not part of the program and are skipped (weeks are renumbered
+/// weeks. Inserted deload weeks and sessions the lifter added are not part of the program and are skipped (weeks are renumbered
 /// contiguously). Set counts are not stored as a ramp, so each new week's set count is read back from
 /// the old meso's same week and slot (earned +1 sets, hand edits and the template ramp all reproduce);
 /// the set band is widened to include it, never narrowed. A block with no wave letters (maintenance,
@@ -272,7 +272,11 @@ extension SessionItemEditService {
             return built
         }
 
-        let sources = all.filter { $0.insertedDeload != true }
+        // Only the program's own sessions are copied: a session the lifter added (Add Session) has no `programIndex`. It stays history, and
+        // its sets still size the new loads (`previous: meso` below). A block where no session has an index (old data) is copied whole.
+        let regular = all.filter { $0.insertedDeload != true }
+        let program = regular.filter { $0.programIndex != nil }
+        let sources = program.isEmpty ? regular : program
         guard !sources.isEmpty else { refusals.append(.nothingToCopy); return plan() }
 
         if all.contains(where: { $0.status == .inProgress }) { refusals.append(.sessionInProgress) }

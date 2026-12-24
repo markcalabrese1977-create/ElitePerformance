@@ -948,3 +948,96 @@ final class NextMesoVerdictGateTests: XCTestCase {
         }
     }
 }
+
+// MARK: - Only the program's sessions are copied
+
+/// "Start next meso" copies the sessions with a `programIndex`; a session the lifter added has none.
+@MainActor
+final class NextMesoProgramSessionsTests: XCTestCase {
+    private typealias Svc = SessionItemEditService
+    private var sandbox: DefaultsSandbox!
+    override func setUp() { super.setUp(); sandbox = DefaultsSandbox() }
+    override func tearDown() { sandbox.restore(); super.tearDown() }
+
+    private let cal = Calendar.current
+    private func date(_ y: Int, _ m: Int, _ d: Int, _ h: Int = 0) -> Date { cal.date(from: DateComponents(year: y, month: m, day: d, hour: h))! }
+
+    private func backup(_ key: String) throws -> (ModelContext, MesoBlock) {
+        guard let path = ProcessInfo.processInfo.environment[key], !path.isEmpty else { throw XCTSkip("set TEST_RUNNER_\(key)") }
+        let c = try BackupTestSupport.makeContainer()
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: c)
+        let ctx = ModelContext(c)
+        return (ctx, try XCTUnwrap(try ctx.fetch(FetchDescriptor<MesoBlock>()).first { $0.status == .active }))
+    }
+
+    /// Two weeks of Mon "Upper" / Thu "Lower" (all completed), plus a session added on the Thursday of week 2 that benched heavier.
+    private func makeBlock(indexed: Bool) throws -> (ModelContext, MesoBlock) {
+        let ctx = ModelContext(try BackupTestSupport.makeContainer())
+        let meso = MesoBlock(id: UUID(), name: "Mine", startDate: date(2026, 9, 7), status: .active, totalWeeks: 2)
+        ctx.insert(meso)
+        func add(_ day: Int, week: Int, label: String?, index: Int?, _ id: String, load: Double) {
+            let i = SessionItem(order: 1, exerciseId: id, targetReps: 8, targetSets: 3, targetRIR: 2, suggestedLoad: load, plannedRepsBySet: [8, 8, 8], plannedLoadsBySet: [load, load, load], plannedRIRsBySet: [2, 2, 2])
+            i.actualLoads = [load, load, load]; i.actualReps = [8, 8, 8]; i.actualRIRs = [2, 2, 2]; i.isCompleted = true
+            let s = Session(date: date(2026, 9, day, 18), status: .completed, weekIndex: week, dayLabel: label, items: [i], programIndex: index)
+            s.meso = meso; ctx.insert(s)
+        }
+        add(7, week: 1, label: "Upper", index: indexed ? 1 : nil, "bench_press", load: 200)
+        add(10, week: 1, label: "Lower", index: indexed ? 2 : nil, "leg_press", load: 300)
+        add(14, week: 2, label: "Upper", index: indexed ? 3 : nil, "bench_press", load: 200)
+        add(17, week: 2, label: "Lower", index: indexed ? 4 : nil, "leg_press", load: 300)
+        add(18, week: 2, label: "Extra Session", index: nil, "bench_press", load: 240)
+        try ctx.save()
+        return (ctx, meso)
+    }
+    private func plan(_ ctx: ModelContext, _ meso: MesoBlock) -> Svc.NextMesoPlan {
+        Svc.planNextMeso(meso: meso, name: "Next", startDate: date(2026, 9, 21), endOldMesoNow: false, context: ctx, now: date(2026, 9, 20, 9))
+    }
+
+    func test_anAddedSession_isNotCopied_butStillSizesTheLoads() throws {
+        let (ctx, meso) = try makeBlock(indexed: true)
+        let p = plan(ctx, meso)
+        XCTAssertEqual(p.refusals, [])
+        XCTAssertEqual(p.sessions.map { $0.dayLabel ?? "-" }, ["Upper", "Lower", "Upper", "Lower"])
+        // The added session's 240 x 8 is the block's best bench set: the opening load comes from it.
+        let bench = try XCTUnwrap(p.sessions.first?.items.first)
+        let sizing = OpeningLoads(previous: meso, history: try ctx.fetch(FetchDescriptor<Session>()), startDate: date(2026, 9, 21), profile: nil, customExercises: [])
+            .size(for: "bench_press", goalReps: 8, targetRIR: 2)
+        XCTAssertEqual(sizing.sets.first?.load, 240)
+        XCTAssertEqual(bench.seed, sizing.load)
+        XCTAssertGreaterThan(bench.seed, 200, "above anything the program's own sessions lifted")
+    }
+
+    func test_aBlockWithNoProgramIndexAnywhere_copiesEverything() throws {
+        let (ctx, meso) = try makeBlock(indexed: false)
+        let p = plan(ctx, meso)
+        XCTAssertEqual(p.refusals, [])
+        XCTAssertEqual(p.sessions.map { $0.dayLabel ?? "-" }, ["Upper", "Lower", "Upper", "Lower", "Extra Session"])
+        XCTAssertEqual(try Svc.startNextMeso(p, in: ctx).sessionsCreated, 5)
+    }
+
+    /// Angela's Dec 15 backup: two added sessions shared their weekday with a program day, so every start date was refused.
+    func test_angelaDec15_startsOnItsDefaultDate_with50Sessions() throws {
+        let (ctx, meso) = try backup("EP_ANGELA_1215")
+        XCTAssertEqual(meso.sessions.count, 52); XCTAssertEqual(meso.sessions.filter { $0.programIndex == nil }.count, 2)
+        let model = StartNextMesoModel(meso: meso, context: ctx, now: date(2026, 12, 15, 20), endOldMesoNow: true)
+        XCTAssertEqual(model.startDate, date(2027, 1, 29), "the day after the block's last session")
+        let p = model.plan()
+        XCTAssertEqual(p.refusals, [])
+        XCTAssertEqual(p.sessions.count, 50); XCTAssertEqual(p.weeks, 10)
+        guard case .success(let result) = model.apply(p) else { return XCTFail("not created") }
+        XCTAssertEqual(result.sessionsCreated, 50)
+        XCTAssertEqual(result.meso.sessions.count, 50); XCTAssertEqual(result.meso.status, .active)
+        XCTAssertEqual(Set(result.meso.sessions.map { $0.dayLabel ?? "-" }), ["Upper A", "Lower A", "Upper B", "Lower B", "Lower C"])
+    }
+
+    /// Mark's Dec 18 backup has no added session: the copy is still every session of the block, one for one.
+    func test_markDec18_everySessionIsCopied_oneForOne() throws {
+        let (ctx, meso) = try backup("EP_FINISH_1218")
+        let p = StartNextMesoModel(meso: meso, context: ctx, now: date(2026, 12, 18, 20), endOldMesoNow: true).plan()
+        XCTAssertEqual(p.refusals, [])
+        XCTAssertEqual(p.sessions.count, 72)
+        func key(_ week: Int, _ label: String?, _ items: Int) -> String { "\(week)|\(label ?? "-")|\(items)" }
+        XCTAssertEqual(p.sessions.map { key($0.weekIndex, $0.dayLabel, $0.items.count) },
+                       meso.sessions.sorted { ($0.programIndex ?? 0) < ($1.programIndex ?? 0) }.map { key($0.weekIndex, $0.dayLabel, $0.items.count) })
+    }
+}
