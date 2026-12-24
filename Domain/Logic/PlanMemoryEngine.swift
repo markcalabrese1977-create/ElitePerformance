@@ -342,6 +342,11 @@ struct PlanMemoryEngine {
                 }
             }
 
+            // The load as it will be stored (the lifter's bar weight and max applied), so the notes below are checked against it. The same two
+            // steps run again when this iteration ends; both leave an adjusted load as it is.
+            Self.alignToBase(on: targetItem, profile: profile, step: loadIncrement, unit: unit)
+            Self.enforceMax(on: targetItem, profile: profile, customExercises: customExercises)
+
             // A note left by an earlier pass that cites a load this plan no longer has is dropped here, so the
             // progression note below can be regenerated for the load just written.
             CoachNoteHygiene.clearIfStale(targetItem, unit: unit)
@@ -390,13 +395,16 @@ struct PlanMemoryEngine {
                             targetItem.coachNote = reason
                         }
 
-                        // Progression coaching note — only if no higher-priority note already set
+                        // Progression coaching note — only if no higher-priority note already set. The projection's load is not always the
+                        // load written (the coach's own verdict overrides it): a note that would cite another load than the target now plans
+                        // is not written. An existing note is left as it is: a stale one was cleared above, so one still here is true.
                         if let projection = projection, targetItem.coachNote == nil, !isProgressionExempt {
                             let loadStr = LoadFormatter(unit: unit).oneDecimal(projection.suggestedLoad)
+                            let citesWrittenLoad = loadStr == LoadFormatter(unit: unit).oneDecimal(targetItem.suggestedLoad)
                             switch projection.basis {
-                            case .consecutiveCleanProgression:
+                            case .consecutiveCleanProgression where citesWrittenLoad:
                                 targetItem.coachNote = "✅ Two clean sessions confirmed. Load stepping up to \(loadStr)."
-                            case .sameWaveProgression where projection.consecutiveCleanCount == 1:
+                            case .sameWaveProgression where projection.consecutiveCleanCount == 1 && citesWrittenLoad:
                                 targetItem.coachNote = "ℹ️ One more clean session at \(loadStr) earns the increase."
                             case .currentMesoPeak, .crossMesoBaseline:
                                 targetItem.coachNote = "ℹ️ Load set from your best performance this meso."

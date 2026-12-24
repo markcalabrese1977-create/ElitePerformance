@@ -553,3 +553,71 @@ final class FinishOnceRealBackupTests: XCTestCase {
                        "every other change matches scenario 1")
     }
 }
+
+// MARK: - A carried-forward note never cites a load that was not written
+
+@MainActor
+final class CarryForwardNoteLoadTests: XCTestCase {
+    private var keep: [ModelContainer] = []
+    private let cal = Calendar.current
+    private func at(_ y: Int, _ m: Int, _ d: Int, _ h: Int = 0) -> Date { cal.date(from: DateComponents(year: y, month: m, day: d, hour: h))! }
+
+    private func container() throws -> ModelContainer {
+        let c = try ModelContainer(for: AppSchema.makeSchema(), configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none))
+        keep.append(c)
+        return c
+    }
+
+    /// Mark's Dec 18 18:16 backup, the Dec 18 Push A finished again onto the empty Jan 1 Push A it found. The projection reads the Dec 12 A week (286,
+    /// rounded to 285); the coach writes the 251 lifted on Dec 18.
+    func test_dec18PushA_jan1SmithBench_is251_withNo285Note() throws {
+        guard let path = ProcessInfo.processInfo.environment["EP_FINISH_1218"], FileManager.default.fileExists(atPath: path) else {
+            throw XCTSkip("set TEST_RUNNER_EP_FINISH_1218")
+        }
+        let sandbox = DefaultsSandbox()
+        addTeardownBlock { sandbox.restore() }
+        let c = try container()
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: c)
+        let ctx = ModelContext(c)
+        let all = try ctx.fetch(FetchDescriptor<Session>())
+        func pushA(_ day: Date) throws -> Session { try XCTUnwrap(all.first { $0.dayLabel == "Push A" && cal.isDate($0.date, inSameDayAs: day) }) }
+        let source = try pushA(at(2026, 12, 18))
+        let bench = "custom_e21e1941-76ac-4750-94fe-22f6518c1e86"
+        let target = try XCTUnwrap(pushA(at(2027, 1, 1)).items.first { $0.exerciseId == bench })
+        // As the finish found it (the Dec 18 13:29 backup): no load, no note.
+        target.suggestedLoad = 0; target.plannedLoadsBySet = [0, 0, 0, 0]; target.coachNote = nil
+        PlanMemoryEngine(context: ctx).carryForwardPlans(from: source, now: at(2026, 12, 18, 18))
+        XCTAssertEqual(target.suggestedLoad, 251)
+        XCTAssertEqual(target.plannedLoadsBySet, [251, 251, 251, 251])
+        XCTAssertNil(target.coachNote, "the projection's 285 was not written, so no note cites it")
+    }
+
+    /// Last week 100 x 6 (clean), today `todayLoad` x 6, next week empty. The projection reads last week: 100, one clean session.
+    private func carry(todayLoad: Double) throws -> SessionItem {
+        let ctx = ModelContext(try container())
+        let now = at(2026, 12, 18, 18)
+        func item(_ load: Double, logged: Bool) -> SessionItem {
+            let i = SessionItem(order: 1, exerciseId: "bench_press", targetReps: 8, targetSets: 3, targetRIR: 2, suggestedLoad: load, repMin: 6, repMax: 8)
+            i.plannedRepsBySet = [8, 8, 8]; i.plannedLoadsBySet = [load, load, load]; i.plannedRIRsBySet = [2, 2, 2]
+            if logged { i.actualReps = [6, 6, 6]; i.actualLoads = [load, load, load]; i.actualRIRs = [2, 2, 2] }
+            return i
+        }
+        let target = item(0, logged: false)
+        ctx.insert(Session(date: at(2026, 12, 11, 12), status: .completed, weekIndex: 1, dayLabel: "Upper A", items: [item(100, logged: true)]))
+        let today = Session(date: at(2026, 12, 18, 12), status: .completed, weekIndex: 2, dayLabel: "Upper A", items: [item(todayLoad, logged: true)])
+        ctx.insert(today)
+        ctx.insert(Session(date: at(2026, 12, 25, 12), status: .planned, weekIndex: 3, dayLabel: "Upper A", items: [target]))
+        try ctx.save()
+        PlanMemoryEngine(context: ctx).carryForwardPlans(from: today, now: now)
+        return target
+    }
+
+    func test_theNoteIsWritten_onlyWhenItsLoadIsTheLoadWritten() throws {
+        let same = try carry(todayLoad: 100)
+        XCTAssertEqual(same.suggestedLoad, 100)
+        XCTAssertEqual(same.coachNote, "ℹ️ One more clean session at 100 earns the increase.", "control: the note's load is the plan's load")
+        let other = try carry(todayLoad: 90)
+        XCTAssertEqual(other.suggestedLoad, 90, "the load written follows today's session")
+        XCTAssertNil(other.coachNote)
+    }
+}
