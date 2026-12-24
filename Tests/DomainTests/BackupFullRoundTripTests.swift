@@ -694,12 +694,31 @@ final class StoreSafetyTests: XCTestCase {
     private func config(_ url: URL) -> ModelConfiguration {
         ModelConfiguration(schema: AppSchema.makeSchema(), url: url, cloudKitDatabase: .none)
     }
-    /// A real populated store on disk (a few sessions), closed again.
+    /// A real populated store on disk (a few sessions), closed again and settled (see `waitUntilSettled`).
     private func makePopulatedStore(at url: URL) throws {
-        let c = try ModelContainer(for: AppSchema.makeSchema(), configurations: config(url))
-        let ctx = ModelContext(c)
-        for i in 0..<5 { ctx.insert(Session(date: Date(timeIntervalSince1970: 1_700_000_000 + Double(i) * 86_400), status: .completed, weekIndex: 1, dayLabel: "D", items: [])) }
-        try ctx.save()
+        func populate() throws {
+            let c = try ModelContainer(for: AppSchema.makeSchema(), configurations: config(url))
+            let ctx = ModelContext(c)
+            for i in 0..<5 { ctx.insert(Session(date: Date(timeIntervalSince1970: 1_700_000_000 + Double(i) * 86_400), status: .completed, weekIndex: 1, dayLabel: "D", items: [])) }
+            try ctx.save()
+        }
+        try populate()
+        try waitUntilSettled(url)
+    }
+    private struct NeverSettled: Error {}
+    /// SQLite closes a released store on its own time: for a few milliseconds it is still folding the write-ahead log into the main file,
+    /// so bytes read then change with nobody touching them. Settled = the log is empty (or gone) and no file changed for 50 ms.
+    private func waitUntilSettled(_ url: URL, timeout: TimeInterval = 10) throws {
+        let dir = url.deletingLastPathComponent(), wal = url.lastPathComponent + "-wal"
+        let deadline = Date().addingTimeInterval(timeout)
+        var last = try fingerprint(dir), since = Date()
+        while Date() < deadline {
+            usleep(5_000)
+            let now = try fingerprint(dir)
+            if now != last { last = now; since = Date() }
+            if (now[wal]?.isEmpty ?? true) && Date().timeIntervalSince(since) >= 0.05 { return }
+        }
+        throw NeverSettled()
     }
     /// Every file in the directory: name -> (bytes, modification date).
     private func fingerprint(_ dir: URL) throws -> [String: Data] {
