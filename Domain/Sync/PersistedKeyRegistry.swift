@@ -93,7 +93,7 @@ enum PersistedKeyRegistry {
 
         // Effort tracking.
         Entry(match: .exact("effortTracking.mode.v1"),
-              disposition: .excluded("mirror of UserProfile.effortModeRaw (resolved): the profile field travels in the backup; the mirror is rebuilt from it at launch and after a restore (StartupBackfills.run)")),
+              disposition: .excluded("mirror of UserProfile.effortModeRaw (resolved): the profile field travels in the backup; the mirror is rebuilt from it at launch (StartupBackfills.run) and by every restore (RestoreSideEffects.applyProjections)")),
 
         // Per-session UI state.
         Entry(match: .prefix("warmup_crankyJoint_"), disposition: .excluded("per-session UI state")),

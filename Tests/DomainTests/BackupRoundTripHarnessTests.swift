@@ -1692,12 +1692,12 @@ final class ProgressionDecisionDryRunTests: XCTestCase {
               let outPrefix = ProcessInfo.processInfo.environment["EP_PROG_OUT"], !outPrefix.isEmpty else {
             throw XCTSkip("set TEST_RUNNER_EP_PROG_BACKUPS (comma-separated) and TEST_RUNNER_EP_PROG_OUT (output path prefix)")
         }
-        EffortTracking.mode = .detailed
         let allHistory = ProcessInfo.processInfo.environment["EP_PROG_ALL"] == "1"
         let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"
         for (n, path) in list.split(separator: ",").map(String.init).enumerated() {
             let container = try ModelContainer(for: AppSchema.makeSchema(), configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none))
             _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: container)
+            EffortTracking.mode = .detailed      // the goldens are recorded in Detailed; the import sets the backup's own mode
             let ctx = ModelContext(container)
             let profile = try ctx.fetch(FetchDescriptor<UserProfile>()).first
             let sessions = try ctx.fetch(FetchDescriptor<Session>(sortBy: [SortDescriptor(\Session.date, order: .forward)]))
@@ -2114,7 +2114,6 @@ final class CoachingPolicyTests: XCTestCase {
         guard let backups = env["EP_POLICY_BACKUPS"], let golden = env["EP_POLICY_GOLDEN"], !backups.isEmpty, !golden.isEmpty else {
             throw XCTSkip("set TEST_RUNNER_EP_POLICY_BACKUPS and TEST_RUNNER_EP_POLICY_GOLDEN (comma-separated)")
         }
-        EffortTracking.mode = .detailed
         let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"
         struct Row: Codable { var key: String, kind: String, message: String; var next: Double?, nextTop: Double?; var isCompound: Bool? = nil }
         let paths = backups.split(separator: ",").map(String.init), goldens = golden.split(separator: ",").map(String.init)
@@ -2122,6 +2121,7 @@ final class CoachingPolicyTests: XCTestCase {
         for (path, goldenPath) in zip(paths, goldens) {
             let container = try ModelContainer(for: AppSchema.makeSchema(), configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none))
             _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: container)
+            EffortTracking.mode = .detailed      // the goldens were recorded in Detailed; the import sets the backup's own mode
             let ctx = ModelContext(container)
             let profile = try ctx.fetch(FetchDescriptor<UserProfile>()).first
             let expected = Dictionary(uniqueKeysWithValues: try JSONDecoder().decode([Row].self, from: Data(contentsOf: URL(fileURLWithPath: goldenPath))).map { ($0.key, $0) })
