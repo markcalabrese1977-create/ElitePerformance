@@ -559,6 +559,12 @@ struct MesoSummaryView: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("trendCaption")
 
+            Text(Self.dashNote)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("trendDashNote")
+
             VStack(spacing: 8) {
                 ForEach(analysis.exerciseSummaries, id: \.exerciseId) { summary in
                     exerciseRow(summary)
@@ -929,6 +935,9 @@ struct MesoSummaryView: View {
     /// - "best" is the block's best single set of that lift (highest e1RM among sets of 12 reps or fewer).
     /// - sets and volume count the block's working sets (WorkingSetFilter: no warm-ups), load x reps.
     static let trendCaption = "Chip and % = the trend of this lift's e1RM across the block's sessions (±3% = Holding). A Holding lift that rose more than 3% from its first session (first vs the median of the last three) reads \"+N% this block · flat for the last K sessions\". Best = top set of the block, load × reps. Sets · volume = working sets of the block (no warm-ups). A bodyweight lift with no added load reads in reps: best = BW × reps, the trend = reps per set, and total reps."
+
+    /// What the "—" chip (`ExerciseVerdict.insufficient`) means.
+    static let dashNote = "— means there aren't enough sessions to compare yet."
 
     /// The chip is one word. What it measures is stated once, in `trendCaption`, under the "By exercise" header.
     private func verdictBadge(_ verdict: ExerciseVerdict) -> some View {

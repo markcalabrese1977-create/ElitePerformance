@@ -507,6 +507,23 @@ final class MesoComparisonTests: XCTestCase {
         XCTAssertTrue(MesoSummaryView.trendCaption.contains("Chip and %"))
     }
 
+    /// The source of the "By exercise" section (`exerciseSection`), up to the next function.
+    private func exerciseSectionSource() throws -> String {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let source = try String(contentsOf: root.appendingPathComponent("Features/History/MesoSummaryView.swift"), encoding: .utf8)
+        let start = try XCTUnwrap(source.range(of: "private func exerciseSection("))
+        let end = try XCTUnwrap(source.range(of: "private func exerciseRow(", range: start.upperBound..<source.endIndex))
+        return String(source[start.lowerBound..<end.lowerBound])
+    }
+
+    func test_dashChip_isExplainedAboveTheCards() throws {
+        XCTAssertEqual(MesoSummaryView.dashNote, "— means there aren't enough sessions to compare yet.")
+        let section = try exerciseSectionSource()
+        let note = try XCTUnwrap(section.range(of: "Text(Self.dashNote)"), "the dash line is shown in the By exercise section")
+        let cards = try XCTUnwrap(section.range(of: "ForEach(analysis.exerciseSummaries"))
+        XCTAssertLessThan(note.lowerBound, cards.lowerBound, "above the cards")
+    }
+
     func test_mesoMuscleSection_emptyState_noCompleteWeek_andUnmappedSets() {
         // one PARTIAL week (the asOf is mid-week) of a custom exercise: no complete week, so no weekly average
         let cs = sets(4, "custom_x", load: 100, reps: [8, 8, 8], meso: "m1", coarse: .back)
