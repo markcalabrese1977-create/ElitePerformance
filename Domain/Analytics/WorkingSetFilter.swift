@@ -31,11 +31,13 @@ enum WorkingSetFilter {
         let index: Int
         let reps: Int
         let load: Double
-        /// Logged RIR, 0 when the array has no entry (the same default the seed has always used).
-        let rir: Int
+        /// Logged RIR; nil when none was logged (an unset or missing entry), which is not the same as a logged 0.
+        let loggedRIR: Int?
         let isTop: Bool
         let usedRestPause: Bool
         let hasDrop: Bool
+        /// Logged RIR, 0 when there is none (the same default the seed has always used).
+        var rir: Int { loggedRIR ?? 0 }
     }
 
     private static func at<T>(_ a: [T], _ i: Int) -> T? { a.indices.contains(i) ? a[i] : nil }
@@ -64,7 +66,7 @@ enum WorkingSetFilter {
             if at(item.usedRestPauseFlags, i) == true { return nil }
             if let p = at(item.restPausePatternsBySet, i), !p.isEmpty { return nil }   // includes "SKIP"
             if let d = at(item.dropSetPatternsBySet, i), !d.isEmpty { return nil }
-            return Row(index: i, reps: reps, load: load, rir: RIREntry.recorded(item, at: i) ?? 0,
+            return Row(index: i, reps: reps, load: load, loggedRIR: RIREntry.recorded(item, at: i),
                        isTop: item.isTopRow(i), usedRestPause: false, hasDrop: false)
         }
     }
@@ -92,7 +94,7 @@ enum WorkingSetFilter {
             if isSkipped(item, row: i) { return nil }
             let rp = at(item.usedRestPauseFlags, i) == true || !(at(item.restPausePatternsBySet, i) ?? "").isEmpty
             let drop = !(at(item.dropSetPatternsBySet, i) ?? "").isEmpty
-            return Row(index: i, reps: reps, load: load, rir: RIREntry.recorded(item, at: i) ?? 0,
+            return Row(index: i, reps: reps, load: load, loggedRIR: RIREntry.recorded(item, at: i),
                        isTop: item.isTopRow(i), usedRestPause: rp, hasDrop: drop)
         }
         return droppingWarmups(logged)

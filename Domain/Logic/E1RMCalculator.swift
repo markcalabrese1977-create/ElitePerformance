@@ -20,6 +20,14 @@ struct E1RMCalculator {
         return (e1rm / (1.0 + Double(reps) / 30.0)) * rirFactor
     }
 
+    /// Estimated 1-rep max of a set that left `rir` reps in reserve: the exact inverse of `load(for:reps:targetRIR:)`, with the same
+    /// 2.5% per RIR, so a set converted and asked for again at the same reps and RIR gives its own load back.
+    static func e1RM(load: Double, reps: Int, rir: Int) -> Double {
+        let share = 1.0 - Double(max(0, rir)) * 0.025
+        guard share > 0 else { return 0 }
+        return e1RM(load: load, reps: reps) / share
+    }
+
     /// Round a stored (lb) load to the nearest increment, where `increment` is in `unit` (e.g. 2.5, 5.0 lb; 1.25, 2.5 kg).
     static func rounded(_ load: Double, increment: Double, unit: LoadUnit = .lb) -> Double {
         UnitAwareRounding.round(load, increment: increment, unit: unit, mode: .nearest)

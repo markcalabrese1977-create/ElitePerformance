@@ -367,3 +367,259 @@ final class HistorySeedLoadTests: XCTestCase {
         XCTAssertEqual(r(42.3, 0), 42.3, "no increment, no rounding")
     }
 }
+
+// MARK: - The shared opening-load rule (nothing calls it yet)
+
+final class OpeningLoadTests: XCTestCase {
+
+    private let now = Date()
+    private let lift = "bench_press"            // a compound lift
+    private let isolation = "dumbbell_lateral_raise"
+
+    private func makeContext() throws -> ModelContext {
+        ModelContext(try ModelContainer(for: AppSchema.makeSchema(), configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none)))
+    }
+
+    /// One completed session holding one lift. `rirs: []` is an item with no RIR entries at all.
+    private func session(_ ctx: ModelContext, _ id: String? = nil, daysAgo: Int = 1, load: [Double] = [100], reps: [Int] = [8], rirs: [Int] = [2],
+                         target: Int = 2, wave: String? = "a", status: SessionStatus = .completed) -> Session {
+        let item = SessionItem(order: 1, exerciseId: id ?? lift, targetReps: 8, targetSets: load.count, targetRIR: target, suggestedLoad: 0)
+        item.actualLoads = load; item.actualReps = reps; item.actualRIRs = rirs; item.waveRaw = wave
+        let s = Session(date: Calendar.current.date(byAdding: .day, value: -daysAgo, to: now)!, status: status, weekIndex: 1, items: [item])
+        ctx.insert(s)
+        return s
+    }
+
+    private func settings(_ profile: UserProfile? = nil, custom: [CustomExercise] = [], effortOff: Bool = false, allZero: Bool = false) -> OpeningLoad.Settings {
+        OpeningLoad.Settings(profile: profile, customExercises: custom, effortOff: effortOff, ratingsAllZero: allZero, referenceDate: now)
+    }
+
+    /// Sized from `previous` as the previous block (and all of history).
+    private func size(_ previous: [Session], _ id: String? = nil, reps: Int = 8, rir: Int = 2, role: WorkingSetFilter.Role = .backOff,
+                      verdict: ExerciseVerdict? = .insufficient, settings s: OpeningLoad.Settings? = nil) -> OpeningLoad.Sizing {
+        OpeningLoad.size(for: id ?? lift, goalReps: reps, targetRIR: rir, role: role, verdict: verdict,
+                         previousBlock: previous, history: previous, settings: s ?? settings())
+    }
+
+    // MARK: Source RIR
+
+    func test_source_e1RM_isLoadTimesRepsOverReserve() {
+        XCTAssertEqual(E1RMCalculator.e1RM(load: 100, reps: 8, rir: 2), 100 * (1 + 8.0 / 30) / 0.95, accuracy: 1e-9)
+        XCTAssertEqual(E1RMCalculator.e1RM(load: 100, reps: 8, rir: 0), E1RMCalculator.e1RM(load: 100, reps: 8), accuracy: 1e-9)
+        XCTAssertEqual(E1RMCalculator.e1RM(load: 0, reps: 8, rir: 2), 0)
+    }
+
+    func test_source_usesTheLoggedRIR_belowAndAtTheTargetPlusOne() throws {
+        let ctx = try makeContext()
+        for logged in [0, 1, 2, 3] {
+            let s = size([session(ctx, rirs: [logged], target: 2)])
+            XCTAssertEqual(s.sets.first?.rir, logged)
+            XCTAssertEqual(s.sets.first?.reason, .logged)
+        }
+    }
+
+    func test_source_loggedRIR_isCappedAtTheSessionsTargetPlusOne() throws {
+        let ctx = try makeContext()
+        let four = size([session(ctx, rirs: [4], target: 2)]), three = size([session(ctx, rirs: [3], target: 2)])
+        XCTAssertEqual(four.sets.first?.rir, 3)
+        XCTAssertEqual(four.sets.first?.reason, .capped)
+        XCTAssertEqual(four.sets.first?.loggedRIR, 4, "what was logged is kept beside what was used")
+        XCTAssertEqual(four.load, three.load)
+        XCTAssertEqual(size([session(ctx, rirs: [4], target: 1)]).sets.first?.rir, 2, "the cap follows that session's own target")
+    }
+
+    func test_source_notLogged_reachesTheRuleAsNotLogged_andReadsTheTarget() throws {
+        let ctx = try makeContext()
+        for (name, rirs) in [("unset", [RIREntry.unset]), ("no entry", [])] {
+            let item = try XCTUnwrap(session(ctx, rirs: rirs, target: 3).items.first)
+            XCTAssertNil(WorkingSetFilter.workingRows(of: item).first?.loggedRIR, name)
+            XCTAssertEqual(WorkingSetFilter.workingRows(of: item).first?.rir, 0, "\(name): what the existing seeds read is unchanged")
+            let s = size([session(ctx, rirs: rirs, target: 3)])
+            XCTAssertEqual(s.sets.first?.rir, 3, name)
+            XCTAssertEqual(s.sets.first?.reason, .notLogged, name)
+        }
+        let zero = size([session(ctx, rirs: [0], target: 3)])
+        XCTAssertEqual(zero.sets.first?.rir, 0, "a logged 0 is a real 0")
+        XCTAssertEqual(zero.sets.first?.reason, .logged)
+    }
+
+    func test_source_allZeroRatings_readTheTarget() throws {
+        let ctx = try makeContext()
+        let s = size([session(ctx, rirs: [0], target: 2)], settings: settings(allZero: true))
+        XCTAssertEqual(s.sets.first?.rir, 2)
+        XCTAssertEqual(s.sets.first?.reason, .allZeroRatings)
+    }
+
+    func test_source_effortTrackingOff_readsTheTarget() throws {
+        let ctx = try makeContext()
+        let s = size([session(ctx, rirs: [0], target: 2)], settings: settings(effortOff: true))
+        XCTAssertEqual(s.sets.first?.rir, 2)
+        XCTAssertEqual(s.sets.first?.reason, .effortOff)
+    }
+
+    func test_source_isolationLift_readsTheTarget_builtInAndCustom() throws {
+        let ctx = try makeContext()
+        XCTAssertFalse(RIREntry.isCompound(isolation))
+        let s = size([session(ctx, isolation, rirs: [0], target: 2)], isolation)
+        XCTAssertEqual(s.sets.first?.rir, 2)
+        XCTAssertEqual(s.sets.first?.reason, .isolation)
+        let fly = CustomExercise(id: "custom_t_fly", name: "Test Fly", primaryMuscleRaw: "chest", isCompound: false)
+        let press = CustomExercise(id: "custom_t_press", name: "Test Press", primaryMuscleRaw: "chest", isCompound: true)
+        let both = settings(custom: [fly, press])
+        XCTAssertEqual(size([session(ctx, fly.id, rirs: [1])], fly.id, settings: both).sets.first?.reason, .isolation)
+        XCTAssertEqual(size([session(ctx, press.id, rirs: [1])], press.id, settings: both).sets.first?.reason, .logged)
+    }
+
+    // MARK: Target and verdict share
+
+    func test_target_isTwoAndAHalfPercentPerTargetRIR() throws {
+        let ctx = try makeContext()
+        // 200 x 8 with nothing left; asked for the same 8 reps with 0...4 in reserve, on a 1 lb step.
+        let p = UserProfile(minLoadIncrement: 1)
+        let past = session(ctx, load: [200], rirs: [0])
+        XCTAssertEqual((0...4).map { size([past], rir: $0, settings: settings(p)).load }, [200, 195, 190, 185, 180])
+    }
+
+    func test_factor_insufficient_opensAtTheWholeBest() throws {
+        let ctx = try makeContext()
+        XCTAssertEqual(size([session(ctx, load: [200])], verdict: .insufficient).load, 200)
+        XCTAssertEqual(size([session(ctx, load: [200])], verdict: nil).load, 200)
+    }
+    func test_factor_progressing_is95() throws {
+        XCTAssertEqual(size([session(try makeContext(), load: [200])], verdict: .progressing).load, 190)
+    }
+    func test_factor_holding_is90() throws {
+        XCTAssertEqual(size([session(try makeContext(), load: [200])], verdict: .plateaued).load, 180)
+    }
+    func test_factor_declining_is85() throws {
+        XCTAssertEqual(size([session(try makeContext(), load: [200])], verdict: .declining).load, 170)
+    }
+
+    // MARK: Loadable weight
+
+    func test_barWeight_landsOnTheBarPlusWholeSteps() throws {
+        let ctx = try makeContext()
+        let p = UserProfile(minLoadIncrement: 5); p.setLoadBase(31, exerciseId: lift)
+        // 236 x 8, holding: 236 x 0.9 = 212.4 -> 31 + 36 x 5 = 211
+        XCTAssertEqual(size([session(ctx, load: [236])], verdict: .plateaued, settings: settings(p)).load, 211)
+    }
+
+    func test_step_isTheLiftersOwn() throws {
+        let ctx = try makeContext()
+        let p = UserProfile(minLoadIncrement: 2.5); p.setLoadStep(10, exerciseId: lift)
+        // 200 x 0.95 = 190 on a 10 lb step; 206 x 0.95 = 195.7 -> 190
+        XCTAssertEqual(size([session(ctx, load: [206])], verdict: .progressing, settings: settings(p)).load, 190)
+    }
+
+    func test_rounding_isDown() {
+        XCTAssertEqual(OpeningLoad.loadable(103.9, step: 5, unit: .lb, base: 0, cap: nil), 100)
+        XCTAssertEqual(OpeningLoad.loadable(209, step: 5, unit: .lb, base: 31, cap: nil), 206)
+    }
+    func test_rounding_aNearMissGoesUp() {
+        XCTAssertEqual(OpeningLoad.loadable(104.2, step: 5, unit: .lb, base: 0, cap: nil), 105)
+        XCTAssertEqual(OpeningLoad.loadable(210.2, step: 5, unit: .lb, base: 31, cap: nil), 211)
+    }
+
+    func test_cap_holdsTheLoad_andIsRoundedDownToALoadableWeight() throws {
+        let ctx = try makeContext()
+        let p = UserProfile(minLoadIncrement: 5); p.setMaxLoad(150, exerciseId: lift)
+        XCTAssertEqual(size([session(ctx, load: [200])], settings: settings(p)).load, 150)
+        p.setLoadBase(31, exerciseId: lift)
+        XCTAssertEqual(size([session(ctx, load: [200])], settings: settings(p)).load, 146, "150 cannot be loaded on a 31 lb bar in 5s")
+        XCTAssertEqual(OpeningLoad.loadable(120, step: 5, unit: .lb, base: 0, cap: 150), 120, "under the cap nothing changes")
+    }
+
+    func test_belowTheBar_isTheBar() throws {
+        let ctx = try makeContext()
+        let p = UserProfile(minLoadIncrement: 5); p.setLoadBase(45, exerciseId: lift)
+        XCTAssertEqual(size([session(ctx, load: [45])], verdict: .declining, settings: settings(p)).load, 45)
+    }
+
+    func test_aCapUnderTheBar_leavesNoLoadToWrite() {
+        XCTAssertEqual(OpeningLoad.loadable(120, step: 5, unit: .lb, base: 45, cap: 40), 0, "neither above the cap nor a weight that cannot be loaded")
+    }
+
+    func test_kg_landsOnKgSteps_barAndCapIncluded() {
+        let u = LoadUnit.kg
+        XCTAssertEqual(u.fromStoredLb(OpeningLoad.loadable(u.toStoredLb(83.3), step: 2.5, unit: u, base: 20, cap: nil)), 82.5, accuracy: 1e-6)
+        XCTAssertEqual(u.fromStoredLb(OpeningLoad.loadable(u.toStoredLb(12), step: 2.5, unit: u, base: 20, cap: nil)), 20, accuracy: 1e-6)
+        XCTAssertEqual(u.fromStoredLb(OpeningLoad.loadable(u.toStoredLb(120), step: 2.5, unit: u, base: 20, cap: u.toStoredLb(101))), 100, accuracy: 1e-6)
+    }
+
+    // MARK: Bodyweight and fixed loads
+
+    func test_bodyweight_isZero() throws {
+        let ctx = try makeContext()
+        let id = try XCTUnwrap(ExerciseCatalog.builtIn.first { ExerciseCatalog.isBodyweight(exerciseId: $0.id) }).id
+        let s = size([session(ctx, id, load: [25])], id)
+        XCTAssertEqual(s.load, 0)
+        XCTAssertEqual(s.source, .bodyweight)
+    }
+
+    func test_fixedLoad_isTheLastLiftedLoad_untouchedByStepBarOrCap() throws {
+        let ctx = try makeContext()
+        let p = UserProfile(minLoadIncrement: 5)
+        p.setProgressionExempt(true, exerciseId: lift); p.setMaxLoad(100, exerciseId: lift); p.setLoadBase(31, exerciseId: lift)
+        let s = size([session(ctx, daysAgo: 30, load: [200]), session(ctx, daysAgo: 2, load: [112.5])], verdict: .declining, settings: settings(p))
+        XCTAssertEqual(s.load, 112.5)
+        XCTAssertEqual(s.source, .fixed)
+    }
+
+    // MARK: The whole rule
+
+    /// Same reps, same RIR, no verdict: the load that was lifted, at every rep count and RIR, compound or not, on a plain step or a bar.
+    func test_roundTrip_sameRepsSameRIR_insufficient_givesTheSameLoad() throws {
+        let ctx = try makeContext()
+        let bar = UserProfile(minLoadIncrement: 5); bar.setLoadBase(31, exerciseId: lift)
+        for reps in [3, 5, 8, 12, 20] {
+            for rir in 0...4 {
+                for load in [45.0, 137.5, 200, 685] {
+                    XCTAssertEqual(size([session(ctx, load: [load], reps: [reps], rirs: [rir], target: rir)], reps: reps, rir: rir).load, load, accuracy: 1e-9, "\(load) x \(reps) @ \(rir)")
+                }
+                XCTAssertEqual(size([session(ctx, load: [246], reps: [reps], rirs: [rir], target: rir)], reps: reps, rir: rir, settings: settings(bar)).load, 246, accuracy: 1e-9)
+                XCTAssertEqual(size([session(ctx, isolation, load: [35], reps: [reps], rirs: [], target: rir)], isolation, reps: reps, rir: rir).load, 35, accuracy: 1e-9)
+            }
+        }
+    }
+
+    func test_previousBlocksBestSet_winsOverHistory_andHistoryIsAveragedWithNoShare() throws {
+        let ctx = try makeContext()
+        let old = session(ctx, daysAgo: 100, load: [300]), a = session(ctx, daysAgo: 30, load: [180]), b = session(ctx, daysAgo: 5, load: [200])
+        let peak = OpeningLoad.size(for: lift, goalReps: 8, targetRIR: 2, verdict: .insufficient, previousBlock: [a, b], history: [old, a, b], settings: settings())
+        XCTAssertEqual(peak.source, .peak)
+        XCTAssertEqual(peak.load, 200)
+        XCTAssertEqual(peak.sets.map(\.load), [200])
+        let fallback = OpeningLoad.size(for: lift, goalReps: 8, targetRIR: 2, verdict: .declining, previousBlock: [], history: [a], settings: settings())
+        XCTAssertEqual(fallback.source, .history)
+        XCTAssertEqual(fallback.load, 180, "a verdict describes the previous block: it does not discount older history")
+        let blended = OpeningLoad.size(for: lift, goalReps: 8, targetRIR: 2, verdict: nil, previousBlock: [], history: [old, a, b], settings: settings())
+        XCTAssertGreaterThan(blended.load, 180); XCTAssertLessThan(blended.load, 240)
+        XCTAssertEqual(size([]).source, .none)
+        XCTAssertEqual(size([]).load, 0)
+    }
+
+    func test_whatDoesNotCount_isNotASource() throws {
+        let ctx = try makeContext()
+        let real = session(ctx, load: [100])
+        let inserted = session(ctx, load: [200]); inserted.insertedDeload = true
+        let reduced = session(ctx, load: [200]); reduced.isReduced = true
+        let maintenance = session(ctx, load: [200])
+        let block = MesoBlock(name: "M", startDate: now, status: .archived, totalWeeks: 4, isMaintenance: true); ctx.insert(block); maintenance.meso = block
+        for (name, s) in [("planned", session(ctx, load: [200], status: .planned)), ("deload week", session(ctx, load: [200], wave: "deload")),
+                          ("inserted deload", inserted), ("reduced", reduced), ("maintenance", maintenance)] {
+            XCTAssertEqual(size([real, s]).load, 100, name)
+        }
+        XCTAssertEqual(size([session(ctx, load: [100, 40], reps: [8, 60], rirs: [2, 2])]).load, 100, "a warm-up is not a source")
+    }
+
+    func test_topRole_readsTopRows_atTheTopSetsOwnTarget() throws {
+        let ctx = try makeContext()
+        let s = session(ctx, load: [200, 200, 260], reps: [8, 8, 4], rirs: [2, 2, RIREntry.unset], target: 2)
+        let item = try XCTUnwrap(s.items.first)
+        item.setRolesBySet = SessionItem.roles(backOffs: 2, tops: 1); item.topRIR = 1
+        let top = size([s], reps: 4, rir: 1, role: .top)
+        XCTAssertEqual(top.load, 260)
+        XCTAssertEqual(top.sets.first?.rir, 1, "a top set not logged reads the top set's target")
+        XCTAssertEqual(size([s]).load, 200, "back-offs are sized from back-offs")
+    }
+}
