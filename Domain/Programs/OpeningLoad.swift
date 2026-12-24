@@ -8,7 +8,7 @@ import Foundation
 /// 1. Source: a performed set's e1RM = load x (1 + reps/30) / (1 - 0.025 x RIR), with the RIR `rirUsed` decides.
 /// 2. The best set of the previous block, x the share its verdict sets. With none there, the decay-weighted best sets of all history
 ///    (no verdict share: a verdict describes the previous block).
-/// 3. The time since the lift was last trained sets a second share (`timeFactor`), combined with the verdict's by `combination`.
+/// 3. x the share the time since the lift was last trained sets (`timeFactor`). Both cuts apply.
 /// 4. Target: the existing inverse, `E1RMCalculator.load(for:reps:targetRIR:)` (2.5% per target RIR).
 /// 5. `loadable`: base weight, the lifter's step, down with near-miss up, max-load cap.
 ///
@@ -58,24 +58,6 @@ enum OpeningLoad {
         return days <= 28 ? 0.95 : 0.90
     }
 
-    /// How the verdict's share and the time share make one.
-    enum Combination: String, CaseIterable {
-        /// Both cuts apply.
-        case product
-        /// Only the deeper cut applies.
-        case minimum
-
-        func share(verdict: Double, time: Double) -> Double {
-            switch self {
-            case .product: return verdict * time
-            case .minimum: return min(verdict, time)
-            }
-        }
-    }
-
-    /// The switch between the two. Not settled: the impact report compares them.
-    static let combination: Combination = .product
-
     /// Whole days from the lift's last working set to `blockStart`. Every completed session counts, deload, maintenance and reduced ones
     /// included (it is about when the lift was last done, not what it is sized from).
     static func daysSinceLastSet(of exerciseId: String, in history: [Session], blockStart: Date, calendar: Calendar = .current) -> Int? {
@@ -120,7 +102,7 @@ enum OpeningLoad {
     struct Sizing: Equatable {
         let load: Double
         let source: HistorySeedLoad.SeedSource
-        /// The whole share applied: the verdict's and the time's, combined.
+        /// The whole share applied: the verdict's x the time's.
         var factor: Double = 1
         /// The verdict's share (1 unless the source is the previous block's peak).
         var verdictFactor: Double = 1
@@ -139,7 +121,6 @@ enum OpeningLoad {
         /// `CoachingEngine.lifterRatingsUninformative`: every recent compound rating is 0.
         var ratingsAllZero = false
         var referenceDate = Date()
-        var combination = OpeningLoad.combination
         var unit: LoadUnit { profile?.loadUnit ?? .lb }
     }
 
@@ -154,7 +135,7 @@ enum OpeningLoad {
         }
         let days = daysSinceLastSet(of: exerciseId, in: history, blockStart: blockStart), time = timeFactor(daysSinceLastSet: days)
         func opening(_ e1RM: Double, verdictShare: Double, source: HistorySeedLoad.SeedSource, sets: [SourceSet]) -> Sizing {
-            let share = settings.combination.share(verdict: verdictShare, time: time)
+            let share = verdictShare * time
             let load = loadable(E1RMCalculator.load(for: e1RM, reps: goalReps, targetRIR: targetRIR) * share,
                                 step: UserProfile.loadStep(for: exerciseId, profile: profile, unit: settings.unit), unit: settings.unit,
                                 base: UserProfile.loadBase(for: exerciseId, profile: profile),

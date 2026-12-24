@@ -623,21 +623,14 @@ final class OpeningLoadTests: XCTestCase {
         }
     }
 
-    private func load(_ combination: OpeningLoad.Combination, _ verdict: ExerciseVerdict, daysAgo: Int) throws -> Double {
-        var s = settings(UserProfile(minLoadIncrement: 1)); s.combination = combination
-        return size([session(try makeContext(), daysAgo: daysAgo, load: [1000])], verdict: verdict, settings: s).load
-    }
-    func test_combination_product_appliesBothCuts() throws {
-        XCTAssertEqual(try load(.product, .progressing, daysAgo: 20), 902, "0.95 x 0.95")
-        XCTAssertEqual(try load(.product, .plateaued, daysAgo: 40), 810, "0.90 x 0.90")
-        XCTAssertEqual(try load(.product, .declining, daysAgo: 20), 807, "0.85 x 0.95")
-        XCTAssertEqual(try load(.product, .declining, daysAgo: 5), 850)
-    }
-    func test_combination_minimum_appliesTheDeeperCutOnly() throws {
-        XCTAssertEqual(try load(.minimum, .progressing, daysAgo: 20), 950, "0.95 and 0.95")
-        XCTAssertEqual(try load(.minimum, .progressing, daysAgo: 40), 900, "the time cut is deeper")
-        XCTAssertEqual(try load(.minimum, .declining, daysAgo: 40), 850, "the verdict cut is deeper")
-        XCTAssertEqual(try load(.minimum, .declining, daysAgo: 5), 850)
+    func test_verdictAndTime_bothCut() throws {
+        func load(_ verdict: ExerciseVerdict, daysAgo: Int) throws -> Double {
+            size([session(try makeContext(), daysAgo: daysAgo, load: [1000])], verdict: verdict, settings: settings(UserProfile(minLoadIncrement: 1))).load
+        }
+        XCTAssertEqual(try load(.progressing, daysAgo: 20), 902, "0.95 x 0.95")
+        XCTAssertEqual(try load(.plateaued, daysAgo: 40), 810, "0.90 x 0.90")
+        XCTAssertEqual(try load(.declining, daysAgo: 20), 807, "0.85 x 0.95")
+        XCTAssertEqual(try load(.declining, daysAgo: 5), 850)
     }
 
     func test_time_countsFromTheLastWorkingSetOfAnyKind_notFromTheSource() throws {
@@ -709,8 +702,6 @@ final class OpeningLoadTests: XCTestCase {
 /// sourceDays / lastDays: days from the (newest) source set, and from the lift's last working set of any kind, to the block start. firstSet: the first
 /// working set of the lift in week 1 (date | load | reps | logged RIR | target RIR). supports / supportsBest: the load that set, or the best set of its
 /// session, supports at the row's reps and RIR by the rule's own conversion.
-///
-/// new is the rule without the time factor (the flags A and D read it); newProduct and newMinimum are the rule with it, under each `Combination`. B and C check all three.
 @MainActor
 final class OpeningLoadImpactReportTests: XCTestCase {
 
@@ -729,8 +720,7 @@ final class OpeningLoadImpactReportTests: XCTestCase {
         defer { sandbox.restore() }
         var tsv = [["backup", "start", "path", "lift", "role", "reps", "rir", "old", "oldSource", "new", "pct", "newSource", "verdict", "sets", "bestSame", "bestReps", "implied",
                     "flags", "cappedSource", "cappedAll", "allSets", "week1",
-                    "sourceDays", "lastDays", "firstSet", "supports", "supportsBest",
-                    "newProduct", "newMinimum", "timeFactor"].joined(separator: "\t")]
+                    "sourceDays", "lastDays", "firstSet", "supports", "supportsBest", "timeFactor"].joined(separator: "\t")]
         func out(_ s: String) { print("OPENING| \(s)") }
         defer { if let p = ProcessInfo.processInfo.environment["EP_OPENING_REPORT"], !p.isEmpty { try? tsv.joined(separator: "\n").write(toFile: p, atomically: true, encoding: .utf8) } }
         let cal = Calendar.current, day = DateFormatter(); day.dateFormat = "yyyy-MM-dd"
@@ -830,19 +820,7 @@ final class OpeningLoadImpactReportTests: XCTestCase {
 
                 for r in rows {
                     let canonical = ExerciseCatalog.canonicalExerciseId(for: r.id), verdict = verdicts[canonical]
-                    func sized(_ c: OpeningLoad.Combination) -> OpeningLoad.Sizing {
-                        var s = settings; s.combination = c
-                        return OpeningLoad.size(for: r.id, goalReps: r.reps, targetRIR: r.rir, role: r.role, verdict: verdict, previousBlock: previousSessions, history: history, blockStart: start, settings: s)
-                    }
-                    let product = sized(.product), minimum = sized(.minimum)
-                    // `new` is the rule WITHOUT the time factor: the same source, the verdict's share alone.
-                    let withoutTime: Double = {
-                        guard product.source == .peak || product.source == .history else { return product.load }
-                        let e1RM = product.source == .peak ? product.sets[0].e1RM : E1RMCalculator.decayWeightedE1RM(from: product.sets.map { ($0.e1RM, $0.date) }, referenceDate: clock)
-                        return OpeningLoad.loadable(E1RMCalculator.load(for: e1RM, reps: r.reps, targetRIR: r.rir) * product.verdictFactor, step: UserProfile.loadStep(for: r.id, profile: profile, unit: unit), unit: unit,
-                                                    base: UserProfile.loadBase(for: r.id, profile: profile), cap: UserProfile.effectiveMaxLoad(for: r.id, profile: profile, customExercises: custom))
-                    }()
-                    let new = OpeningLoad.Sizing(load: withoutTime, source: product.source, factor: product.verdictFactor, sets: product.sets)
+                    let new = OpeningLoad.size(for: r.id, goalReps: r.reps, targetRIR: r.rir, role: r.role, verdict: verdict, previousBlock: previousSessions, history: history, blockStart: start, settings: settings)
 
                     // Everything the lifter has shown on the lift: every completed working set, deloads, maintenance and top sets included.
                     let compound = custom.first { $0.id == canonical }?.resolvedIsCompound ?? RIREntry.isCompound(canonical)
@@ -861,13 +839,13 @@ final class OpeningLoadImpactReportTests: XCTestCase {
                     }
                     let implied = E1RMCalculator.e1RM(load: new.load, reps: r.reps, rir: r.rir)
                     let step = UserProfile.loadStep(for: r.id, profile: profile, unit: unit), base = UserProfile.loadBase(for: r.id, profile: profile)
-                    let steps = [new.load, product.load, minimum.load].map { (unit.fromStoredLb($0) - base) / step }
+                    let steps = (unit.fromStoredLb(new.load) - base) / step
                     let sizedByRule = new.source == .peak || new.source == .history
                     var flags: [String] = []
                     if implied > bestSame * (1 + 1e-9) { flags.append("A") }
                     if implied > bestReps * (1 + 1e-9) { flags.append("a") }
-                    if let cap = UserProfile.effectiveMaxLoad(for: r.id, profile: profile, customExercises: custom), max(new.load, product.load, minimum.load) > cap + 1e-6 { flags.append("B") }
-                    if sizedByRule && (min(new.load, product.load, minimum.load) <= 0 || steps.contains { $0 < -1e-6 || abs($0 - $0.rounded()) > 1e-6 }) { flags.append("C") }
+                    if let cap = UserProfile.effectiveMaxLoad(for: r.id, profile: profile, customExercises: custom), new.load > cap + 1e-6 { flags.append("B") }
+                    if sizedByRule && (new.load <= 0 || steps < -1e-6 || abs(steps - steps.rounded()) > 1e-6) { flags.append("C") }
                     if r.old > 0 && new.load > r.old * 1.1 + 1e-9 { flags.append("D") }
                     let lifted = week1[canonical].flatMap { l in l.first { $0.targetReps == r.reps } ?? l.first }
                     if lifted != nil { flags.append("E") }
@@ -882,7 +860,7 @@ final class OpeningLoadImpactReportTests: XCTestCase {
                         return OpeningLoad.loadable(E1RMCalculator.load(for: E1RMCalculator.e1RM(load: load, reps: reps, rir: used), reps: r.reps, targetRIR: r.rir), step: step, unit: unit, base: base,
                                                     cap: UserProfile.effectiveMaxLoad(for: r.id, profile: profile, customExercises: custom))
                     }
-                    if sizedByRule { XCTAssertEqual(product.daysSinceLastSet.map(String.init) ?? "", days(lastDate), "\(r)") }
+                    if sizedByRule { XCTAssertEqual(new.daysSinceLastSet.map(String.init) ?? "", days(lastDate), "\(r)") }
                     let f = first[canonical]
                     let sets = new.sets.sorted { ($0.date, $0.load) < ($1.date, $1.load) }.map { "\(day.string(from: $0.date)) \(n($0.load))x\($0.reps) logged \($0.loggedRIR.map(String.init) ?? "-") target \($0.targetRIR) used \($0.rir) \($0.reason.rawValue)" }
                     tsv.append([name, day.string(from: start), r.path, ExerciseCatalog.displayName(for: r.id), "\(r.role)", "\(r.reps)", "\(r.rir)", "\(r.old)", r.oldSource, "\(new.load)",
@@ -894,7 +872,7 @@ final class OpeningLoadImpactReportTests: XCTestCase {
                                 f.map { "\(day.string(from: $0.date))|\(n($0.load))|\($0.reps)|\($0.logged.map(String.init) ?? "-")|\($0.target)" } ?? "",
                                 f.map { "\(supports($0.load, $0.reps, $0.logged, $0.target))" } ?? "",
                                 f.map { f in "\(f.sessionSets.map { supports($0.load, $0.reps, $0.loggedRIR, f.target) }.max() ?? 0)" } ?? "",
-                                "\(product.load)", "\(minimum.load)", "\(product.timeFactor)"].joined(separator: "\t"))
+                                "\(new.timeFactor)"].joined(separator: "\t"))
                 }
             } while index < starts.count
         }
