@@ -389,9 +389,10 @@ final class SessionItemEditServiceNextMesoTests: XCTestCase {
         XCTAssertEqual(result.refusals, [], "\(result.refusals)")
         let planned = try XCTUnwrap(result.sessions.first { $0.dayLabel == p.day && $0.weekIndex == 1 }?
             .items.first { ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) == ExerciseCatalog.canonicalExerciseId(for: p.x) })
-        let expected = try XCTUnwrap(HistorySeedLoad.peakLoad(for: p.x, goalReps: planned.targetReps, targetRIR: planned.targetRIR,
-                                                              in: block.sessions, loadIncrement: 2.5))
-        XCTAssertEqual(planned.seed, expected)
+        let set = E1RMCalculator.e1RM(load: 150, reps: 6, rir: OpeningLoad.rirUsed(logged: 2, target: it.targetRIR, isCompound: RIREntry.isCompound(p.x), effortOff: false, ratingsAllZero: false).rir)
+        let days = Calendar.current.dateComponents([.day], from: Calendar.current.startOfDay(for: first.date), to: result.startDate).day
+        XCTAssertEqual(planned.seed, OpeningLoad.loadable(E1RMCalculator.load(for: set, reps: planned.targetReps, targetRIR: planned.targetRIR) * OpeningLoad.timeFactor(daysSinceLastSet: days),
+                                                          step: 2.5, unit: .lb, base: 0, cap: nil), "one session: no verdict, so only the time off cuts it")
         XCTAssertEqual(planned.seedSource, .peak)
         XCTAssertGreaterThan(planned.seed, 0)
         let todayStart = Calendar.current.startOfDay(for: now)
@@ -827,56 +828,123 @@ final class NextMesoVerdictGateTests: XCTestCase {
         XCTAssertEqual(S.nextMesoGate(verdict: nil, flatForLast: 0, fallback: 0.95).factor, 0.95)
     }
 
-    /// A block of 5 weekly sessions: bench flat at 200 (Holding), row climbing 100 -> 120 (Progressing), pulldown dropping (Declining).
-    private func plans() throws -> (gated: SessionItemEditService.NextMesoPlan, ungated: SessionItemEditService.NextMesoPlan) {
+    private typealias Svc = SessionItemEditService
+
+    /// A block of 5 weekly sessions, the last one 12 days ago: bench flat at 200 (Holding), row climbing 100 -> 120 (Progressing), pulldown
+    /// dropping from 150 (Declining), Smith press on a 42 lb bar with a top set, flat at 187 / 227. All 8 reps at RIR 2, as planned.
+    private func makeOldBlock() throws -> (ModelContext, MesoBlock) {
         let c = try ModelContainer(for: AppSchema.makeSchema(), configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none))
         parked.append(c)
         let ctx = ModelContext(c)
         let cal = Calendar.current
+        let profile = UserProfile(minLoadIncrement: 5); profile.setLoadBase(42, exerciseId: smith); ctx.insert(profile)
         let meso = MesoBlock(name: "Old", startDate: cal.date(byAdding: .day, value: -40, to: Date())!, status: .active, totalWeeks: 5)
         meso.createdAt = cal.date(byAdding: .day, value: -41, to: Date()); ctx.insert(meso)
-        func item(_ id: String, load: Double) -> SessionItem {
+        func item(_ id: String, load: Double, top: Double? = nil) -> SessionItem {
             let i = SessionItem(order: 1, exerciseId: id, targetReps: 8, targetSets: 3, targetRIR: 2, suggestedLoad: load, waveRaw: "a", priorityRaw: "anchor",
                                 setMin: 3, setMax: 3, repMin: 6, repMax: 8, targetRIRMin: 2, targetRIRMax: 2,
                                 plannedRepsBySet: [8, 8, 8], plannedLoadsBySet: [load, load, load], plannedRIRsBySet: [2, 2, 2])
-            i.actualLoads = [load, load, load]; i.actualReps = [8, 8, 8]; i.actualRIRs = [2, 2, 2]; return i
+            i.actualLoads = [load, load, load]; i.actualReps = [8, 8, 8]; i.actualRIRs = [2, 2, 2]
+            if let top {
+                i.plannedRepsBySet += [4]; i.plannedLoadsBySet += [top]; i.plannedRIRsBySet += [1]
+                i.actualLoads += [top]; i.actualReps += [4]; i.actualRIRs += [1]
+                i.setRolesBySet = SessionItem.roles(backOffs: 3, tops: 1); i.topRepMin = 4; i.topRepMax = 4; i.topRIR = 1
+            }
+            return i
         }
         for w in 0..<5 {
-            let items = [item("bench_press", load: 200), item("seated_cable_row", load: 100 + Double(w) * 5), item("wide_grip_pulldown", load: 150 - Double(w) * 5)]
+            let items = [item("bench_press", load: 200), item("seated_cable_row", load: 100 + Double(w) * 5), item("wide_grip_pulldown", load: 150 - Double(w) * 5),
+                         item(smith, load: 187, top: 227)]
             for (n, i) in items.enumerated() { i.order = n + 1 }
             let s = Session(date: cal.date(byAdding: .day, value: w * 7 - 40, to: cal.startOfDay(for: Date()))!, status: .completed, weekIndex: w + 1, dayLabel: "Upper A", items: items)
             s.meso = meso; meso.sessions.append(s); ctx.insert(s)
         }
         try ctx.save()
-        let start = cal.date(byAdding: .day, value: 30, to: cal.startOfDay(for: Date()))!
-        typealias Svc = SessionItemEditService
-        let g = Svc.planNextMeso(meso: meso, name: "Next", startDate: start, endOldMesoNow: true, context: ctx)
-        let u = Svc.planNextMeso(meso: meso, name: "Next", startDate: start, endOldMesoNow: true, verdictGated: false, context: ctx)
-        return (g, u)
+        return (ctx, meso)
+    }
+    private let smith = "seated_smith_machine_shoulder_press"
+
+    private func plan(_ ctx: ModelContext, _ meso: MesoBlock, startsIn days: Int) -> Svc.NextMesoPlan {
+        let cal = Calendar.current
+        return Svc.planNextMeso(meso: meso, name: "Next", startDate: cal.date(byAdding: .day, value: days, to: cal.startOfDay(for: Date()))!, endOldMesoNow: true, context: ctx)
+    }
+    private func item(_ plan: Svc.NextMesoPlan, _ id: String) throws -> Svc.NextMesoItem {
+        try XCTUnwrap(plan.sessions.first?.items.first { $0.exerciseId == id })
     }
 
-    func test_theSeedFollowsTheVerdict_roundedDownToTheStep() throws {
-        let (g, u) = try plans()
-        func item(_ plan: SessionItemEditService.NextMesoPlan, _ id: String) throws -> SessionItemEditService.NextMesoItem {
-            try XCTUnwrap(plan.sessions.first?.items.first { $0.exerciseId == id })
+    func test_theSeedFollowsTheVerdict_andThePreviewSaysWhy() throws {
+        let (ctx, meso) = try makeOldBlock()
+        let p = plan(ctx, meso, startsIn: 1)          // 13 days after the last session: no time cut
+        let bench = try item(p, "bench_press"), row = try item(p, "seated_cable_row"), pull = try item(p, "wide_grip_pulldown")
+        XCTAssertEqual([bench.seed, row.seed, pull.seed], [180, 110, 125], "200 x 0.90, 120 x 0.95 = 114, 150 x 0.85 = 127.5, down to a 5 lb step")
+        XCTAssertEqual([bench.seedFactor, row.seedFactor, pull.seedFactor], [0.90, 0.95, 0.85])
+        XCTAssertEqual(StartNextMesoModel.sourceText(bench), "Holding for 5 sessions: starting at 90% of your best.")
+        XCTAssertEqual(StartNextMesoModel.sourceText(row), "Progressing: starting at 95% of your best.")
+        XCTAssertEqual(StartNextMesoModel.sourceText(pull), "Declining: starting at 85% of your best.")
+        XCTAssertTrue(p.previewLines().contains { $0.contains("Holding for 5 sessions") })
+    }
+
+    func test_timeOff_cutsTheSeed_andThePreviewSaysSo() throws {
+        let (ctx, meso) = try makeOldBlock()
+        let three = plan(ctx, meso, startsIn: 8), six = plan(ctx, meso, startsIn: 30)
+        XCTAssertEqual(try item(three, "bench_press").seed, 170, "200 x 0.90 x 0.95 = 171")
+        XCTAssertEqual(try item(six, "bench_press").seed, 160, "200 x 0.90 x 0.90 = 162")
+        XCTAssertEqual(StartNextMesoModel.sourceText(try item(three, "bench_press")), "Holding for 5 sessions, 20 days since you trained it: starting at 86% of your best.")
+        XCTAssertEqual(StartNextMesoModel.sourceText(try item(six, "seated_cable_row")), "Progressing, 42 days since you trained it: starting at 86% of your best.")
+    }
+
+    /// One session only: no verdict, so nothing is cut; and a lift the old block never trained is sized from history.
+    func test_noVerdict_opensAtTheBest_andHistoryNamesItsTimeOff() throws {
+        let (ctx, meso) = try makeOldBlock()
+        for s in meso.sessions where s.weekIndex < 5 { ctx.delete(s) }
+        try ctx.save()
+        let p = plan(ctx, meso, startsIn: 1), bench = try item(p, "bench_press")
+        XCTAssertEqual(bench.seed, 200)
+        XCTAssertEqual(StartNextMesoModel.sourceText(bench), "100% of your best")
+        let other = MesoBlock(name: "Older", startDate: Date().addingTimeInterval(-90 * 86_400), status: .archived, totalWeeks: 1); ctx.insert(other)
+        meso.sessions.first { $0.weekIndex == 5 }!.meso = other
+        let planned = Session(date: Date().addingTimeInterval(-86_400), status: .planned, weekIndex: 1, dayLabel: "Upper A",
+                              items: [SessionItem(order: 1, exerciseId: "bench_press", targetReps: 8, targetSets: 3, targetRIR: 2, suggestedLoad: 0, waveRaw: "a")])
+        planned.meso = meso; ctx.insert(planned)
+        try ctx.save()
+        XCTAssertEqual(StartNextMesoModel.sourceText(try item(plan(ctx, meso, startsIn: 1), "bench_press")), "from your history")
+        let late = try item(plan(ctx, meso, startsIn: 8), "bench_press")
+        XCTAssertEqual(late.seed, 190)
+        XCTAssertEqual(StartNextMesoModel.sourceText(late), "20 days since you trained it: starting at 95% of your recent level.")
+    }
+
+    func test_thePreview_isWhatIsWritten_topSetsIncluded_andASmithLiftIsLoadable() throws {
+        let (ctx, meso) = try makeOldBlock()
+        let p = plan(ctx, meso, startsIn: 1)
+        let shown = StartNextMesoModel.firstWeekRows(p).flatMap(\.items)
+        let s = try item(p, smith)
+        XCTAssertEqual(s.seed, 167, "187 x 0.90 = 168.3, on a 42 lb bar in 5s")
+        XCTAssertEqual(s.topSeed, 202, "227 x 0.90 = 204.3")
+        for load in [s.seed, s.topSeed] { XCTAssertEqual((load - 42).truncatingRemainder(dividingBy: 5), 0, accuracy: 1e-9, "\(load) can be loaded") }
+
+        let block = try Svc.startNextMeso(p, in: ctx).meso
+        let week1 = block.sessions.filter { $0.weekIndex == 1 }.sorted { $0.date < $1.date }.flatMap { $0.items.sorted { $0.order < $1.order } }
+        XCTAssertEqual(week1.map { LoadFormatter(unit: .lb).text($0.suggestedLoad) }, shown.map(\.load), "the preview's loads are the ones written")
+        XCTAssertEqual(week1.map(\.exerciseId), p.firstWeek.flatMap(\.items).map(\.exerciseId))
+        for w in block.sessions {
+            let i = try XCTUnwrap(w.items.first { $0.exerciseId == smith })
+            XCTAssertEqual(i.plannedLoadsBySet, [167, 167, 167, 202])
         }
-        let benchG = try item(g, "bench_press"), benchU = try item(u, "bench_press")
-        XCTAssertEqual(benchG.seedSource, .peak)
-        XCTAssertEqual(benchG.seedFactor, 0.90)
-        XCTAssertLessThan(benchG.seed, benchU.seed, "Holding starts lower than the flat 95%")
-        XCTAssertEqual(benchG.seed / benchU.seed, 0.90 / 0.95, accuracy: 0.03)
-        XCTAssertTrue(benchG.seedReason?.hasPrefix("Holding for 5 sessions: starting at 90% to climb past it.") == true, benchG.seedReason ?? "nil")
-        let rowG = try item(g, "seated_cable_row"), rowU = try item(u, "seated_cable_row")
-        XCTAssertEqual(rowG.seed, rowU.seed, "Progressing keeps 95%")
-        XCTAssertEqual(rowG.seedReason, "Progressing: starting at 95% of your best.")
-        let pullG = try item(g, "wide_grip_pulldown"), pullU = try item(u, "wide_grip_pulldown")
-        XCTAssertEqual(pullG.seedFactor, 0.85)
-        XCTAssertLessThan(pullG.seed, pullU.seed)
-        XCTAssertEqual(pullG.seedReason, "Declining: starting at 85% to rebuild.")
-        XCTAssertEqual(benchU.seedReason, nil, "the ungated plan has no per-lift reason")
-        XCTAssertEqual(StartNextMesoModel.sourceText(benchG, factor: g.peakFactor), benchG.seedReason, "the preview shows the reason")
-        XCTAssertTrue(g.previewLines().contains { $0.contains("Holding for 5 sessions") })
-        // A whole step: the seed is a multiple of the lift's step.
-        XCTAssertEqual(benchG.seed.truncatingRemainder(dividingBy: 2.5), 0, accuracy: 1e-9)
+    }
+
+    /// Out of scope of the opening-load rule: a deload week's item keeps its peak x verdict share, whatever the time off.
+    func test_aDeloadWeek_keepsItsOwnRule() throws {
+        let (ctx, meso) = try makeOldBlock()
+        let cal = Calendar.current
+        let i = SessionItem(order: 1, exerciseId: "bench_press", targetReps: 8, targetSets: 2, targetRIR: 4, suggestedLoad: 150, waveRaw: "deload")
+        let d = Session(date: cal.date(byAdding: .day, value: -5, to: cal.startOfDay(for: Date()))!, status: .planned, weekIndex: 6, dayLabel: "Upper A", items: [i])
+        d.meso = meso; ctx.insert(d); try ctx.save()
+        for days in [1, 30] {
+            let p = plan(ctx, meso, startsIn: days)
+            let item = try XCTUnwrap(p.sessions.first { $0.letter == "deload" }?.items.first)
+            let old = HistorySeedLoad.nextMesoSeed(for: "bench_press", goalReps: 8, targetRIR: 4, previousMeso: meso.sessions, allSessions: meso.sessions, loadIncrement: 5, isFixedLoad: false, factor: 0.90)
+            XCTAssertEqual(item.seed, old.load)
+            XCTAssertEqual(item.seedReason, "Holding for 5 sessions: starting at 90% to climb past it.")
+        }
     }
 }

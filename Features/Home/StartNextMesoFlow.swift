@@ -136,10 +136,10 @@ struct StartNextMesoModel {
         return item.seed > 0 ? LoadFormatter(unit: unit).text(item.seed) : "enter on the day"
     }
 
-    static func sourceText(_ item: Service.NextMesoItem, factor: Double) -> String {
+    static func sourceText(_ item: Service.NextMesoItem) -> String {
         switch item.seedSource {
-        case .peak: return item.seedReason ?? "\(Int(((item.seedFactor ?? factor) * 100).rounded()))% of your best"
-        case .history: return "from your history"
+        case .peak: return item.seedReason ?? "\(Int(((item.seedFactor ?? 1) * 100).rounded()))% of your best"
+        case .history: return item.seedReason ?? "from your history"
         case .fixed: return "last lifted"
         case .bodyweight: return ""
         case .none: return "no history yet"
@@ -154,7 +154,7 @@ struct StartNextMesoModel {
                 items: s.items.map {
                     let key = NextMesoNoteKey.key(dayLabel: s.dayLabel, exerciseId: $0.exerciseId)
                     return ItemRow(name: ExerciseCatalog.displayName(for: $0.exerciseId), prescription: $0.prescription,
-                                   load: loadText($0, unit: plan.unit), source: sourceText($0, factor: plan.peakFactor),
+                                   load: loadText($0, unit: plan.unit), source: sourceText($0),
                                    note: Service.carriedNote($0), noteKey: key, noteRemoved: plan.droppedNotes.contains(key))
                 }
             )

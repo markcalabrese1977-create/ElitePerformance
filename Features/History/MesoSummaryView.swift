@@ -808,7 +808,7 @@ struct MesoSummaryView: View {
             VStack(spacing: 10) {
                 nextBlockButton(
                     title: "Start next meso from this one",
-                    subtitle: "Same exercises, sets, rep targets and cues on new dates. Starting loads are 95% of your best set in this meso.",
+                    subtitle: "Same exercises, sets, rep targets and cues on new dates. Starting loads are 85 to 100% of your best set in this meso, by how each lift was going, and lower after time off.",
                     icon: "arrow.triangle.branch",
                     color: .blue
                 ) {
@@ -1029,7 +1029,7 @@ struct MesoComparisonSection: View {
                     changesGroup(c)
                     musclesGroup(c)
                     notesGroup(c)
-                    Text("A new block's starting loads are 95% of the previous peak, so values early in the block below the old peak are not regressions. Comparisons use regular working sets only (no deload or maintenance weeks).")
+                    Text("A new block often starts below the previous peak, more so after a stall or time off, so values early in the block below the old peak are not regressions. Comparisons use regular working sets only (no deload or maintenance weeks).")
                         .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 .padding()

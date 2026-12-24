@@ -1,8 +1,9 @@
 import Foundation
+import SwiftData
 
 /// The one opening-load rule: the load a lift starts a new block at, from what the lifter performed.
 ///
-/// NOTHING CALLS THIS YET. Each path that writes an opening load moves onto it in its own commit; until then they use
+/// Used by "Start next meso" (main sets and top set), through `OpeningLoads`. The other paths that write an opening load still use
 /// `HistorySeedLoad.nextMesoSeed` and the anchors in `ProgramGenerator` / `MaintenanceProgramSeeder`.
 ///
 /// 1. Source: a performed set's e1RM = load x (1 + reps/30) / (1 - 0.025 x RIR), with the RIR `rirUsed` decides.
@@ -171,5 +172,61 @@ enum OpeningLoad {
     /// warm-ups, rest-pause, drop and skipped sets are left out (the sessions and sets `HistorySeedLoad.peakE1RM` counts).
     private static func bestSets(of exerciseId: String, in sessions: [Session], role: WorkingSetFilter.Role, settings: Settings) -> [SourceSet] {
         sessions.compactMap { sourceSets(of: exerciseId, in: $0, role: role, settings: settings).max { $0.e1RM < $1.e1RM } }
+    }
+}
+
+/// The opening loads of one new block. What the rule reads (verdicts, effort setting, the lifter's settings) is resolved once, here, so
+/// every path that previews or writes the loads of a block gets the same ones from the same data. Nothing depends on the clock: the
+/// age of a set is counted to the block's start day.
+final class OpeningLoads {
+    private let previousBlock: [Session]
+    private let history: [Session]
+    private let blockStart: Date
+    private let settings: OpeningLoad.Settings
+    private let verdicts: [String: ExercisePerformanceSummary]
+    private var cache: [String: OpeningLoad.Sizing] = [:]
+
+    /// - Parameter history: every session outside the new block, the previous block's included.
+    init(previous: MesoBlock?, history: [Session], startDate: Date, profile: UserProfile?, customExercises: [CustomExercise], calendar: Calendar = .current) {
+        previousBlock = previous?.sessions ?? []
+        self.history = history
+        blockStart = calendar.startOfDay(for: startDate)
+        let lastDone = history.filter { $0.status == .completed && $0.countsAsPerformance }.max { $0.date < $1.date }
+        settings = OpeningLoad.Settings(
+            profile: profile, customExercises: customExercises, effortOff: EffortTracking.mode == .off,
+            ratingsAllZero: CoachingEngine.lifterRatingsUninformative(asOf: lastDone, allSessions: history, policy: .shipped),
+            referenceDate: blockStart)
+        let summaries = previous.flatMap { p in
+            MesoPerformanceAnalyzer.analyze(meso: p, allPriorSessions: history.filter { $0.meso?.persistentModelID != p.persistentModelID }, bodyWeight: profile?.bodyWeight)
+        }?.exerciseSummaries ?? []
+        verdicts = Dictionary(summaries.map { ($0.exerciseId, $0) }, uniquingKeysWith: { a, _ in a })
+    }
+
+    func size(for exerciseId: String, goalReps: Int, targetRIR: Int, role: WorkingSetFilter.Role = .backOff) -> OpeningLoad.Sizing {
+        let canonical = ExerciseCatalog.canonicalExerciseId(for: exerciseId)
+        let key = "\(canonical)|\(goalReps)|\(targetRIR)|\(role)"
+        if let hit = cache[key] { return hit }
+        let sizing = OpeningLoad.size(for: exerciseId, goalReps: goalReps, targetRIR: targetRIR, role: role, verdict: verdicts[canonical]?.verdict,
+                                      previousBlock: previousBlock, history: history, blockStart: blockStart, settings: settings)
+        cache[key] = sizing
+        return sizing
+    }
+
+    /// Why a load opens where it does, for the preview: the verdict, the layoff and the share of the best both leave. nil when nothing was cut.
+    func reason(for exerciseId: String, _ sizing: OpeningLoad.Sizing) -> String? {
+        guard sizing.source == .peak || sizing.source == .history, sizing.factor < 1 else { return nil }
+        let summary = verdicts[ExerciseCatalog.canonicalExerciseId(for: exerciseId)]
+        var why: [String] = []
+        if sizing.verdictFactor < 1 {
+            switch summary?.verdict {
+            case .progressing?: why.append("Progressing")
+            case .plateaued?: why.append((summary?.flatForLast ?? 0) >= 2 ? "Holding for \(summary?.flatForLast ?? 0) sessions" : "Holding")
+            case .declining?: why.append("Declining")
+            case .insufficient?, nil: break
+            }
+        }
+        if sizing.timeFactor < 1, let days = sizing.daysSinceLastSet { why.append("\(days) days since you trained it") }
+        let share = Int((sizing.factor * 100).rounded())
+        return "\(why.joined(separator: ", ")): starting at \(share)% of your \(sizing.source == .peak ? "best" : "recent level")."
     }
 }
