@@ -34,6 +34,7 @@ struct MesoSummaryView: View {
     @State private var showStartNextMeso: Bool = false
     @State private var mesoStartDate: Date = MesoLifecycle.defaultMesoStartDate
     @State private var remaining: MesoRemaining? = nil
+    @State private var showTrendInfo: Bool = false
 
     /// "Week 8 of 12 · 37/43 sessions" (completed / due to date).
     /// A meso in progress (active, with sessions still to do) gets the "Week N of M, K weeks left" narrative; a completed one
@@ -553,17 +554,18 @@ struct MesoSummaryView: View {
             Text("By exercise")
                 .font(.subheadline.bold())
 
-            Text(Self.trendCaption)
+            Text(Self.shortCaption)
                 .font(.caption2)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-                .accessibilityIdentifier("trendCaption")
+                .accessibilityIdentifier("trendShortCaption")
 
-            Text(Self.dashNote)
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityIdentifier("trendDashNote")
+            Button { showTrendInfo = true } label: {
+                Label(Self.trendInfoTitle, systemImage: "info.circle")
+                    .font(.caption)
+            }
+            .accessibilityIdentifier("trendInfoButton")
+            .sheet(isPresented: $showTrendInfo) { trendInfoSheet }
 
             VStack(spacing: 8) {
                 ForEach(analysis.exerciseSummaries, id: \.exerciseId) { summary in
@@ -571,6 +573,24 @@ struct MesoSummaryView: View {
                 }
             }
         }
+    }
+
+    /// The full explanation of the cards' numbers, behind the info button.
+    private var trendInfoSheet: some View {
+        NavigationStack {
+            ScrollView {
+                Text(Self.trendCaption)
+                    .font(.subheadline)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding()
+                    .accessibilityIdentifier("trendCaption")
+            }
+            .navigationTitle(Self.trendInfoTitle)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { showTrendInfo = false } } }
+        }
+        .presentationDetents([.medium, .large])
     }
 
     private func exerciseRow(_ summary: ExercisePerformanceSummary) -> some View {
@@ -938,8 +958,11 @@ struct MesoSummaryView: View {
 
     /// What the "—" chip (`ExerciseVerdict.insufficient`) means.
     static let dashNote = "— means there aren't enough sessions to compare yet."
+    /// The two lines above the cards; the full explanation (`trendCaption`) is behind the info button.
+    static let shortCaption = "Chip and % show each lift's trend across this block.\n" + dashNote
+    static let trendInfoTitle = "How this is calculated"
 
-    /// The chip is one word. What it measures is stated once, in `trendCaption`, under the "By exercise" header.
+    /// The chip is one word. What it measures is stated once, in `trendCaption`, behind the "How this is calculated" button.
     private func verdictBadge(_ verdict: ExerciseVerdict) -> some View {
         let (label, color): (String, Color) = {
             switch verdict {
