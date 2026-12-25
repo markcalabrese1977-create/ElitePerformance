@@ -40,6 +40,9 @@ struct SessionView: View {
     /// The Finish step's readiness question (shown before the recap when nothing was answered).
     @State private var showFinishReadiness = false
     @State private var finishReadinessContinues = false
+    /// Finish with no set logged: "Nothing was logged. Skip this session?"
+    @State private var showNothingLogged = false
+    @Environment(\.dismiss) private var dismiss
 
     // MARK: - Initializers
 
@@ -340,6 +343,19 @@ struct SessionView: View {
                 showFinishReadiness = false
             }
         }
+        .alert(NothingLoggedText.title, isPresented: $showNothingLogged) {
+            Button(NothingLoggedText.skip, role: .destructive) {
+                do {
+                    try viewModel.finish(using: modelContext)      // nothing logged: applies the skip
+                    dismiss()
+                } catch {
+                    print("Failed to skip the session: \(error)")
+                }
+            }
+            Button(NothingLoggedText.goBack, role: .cancel) { }
+        } message: {
+            Text(NothingLoggedText.message)
+        }
         .confirmationDialog(
             "Added \(pendingAddedExerciseForPropagation?.exerciseName ?? "exercise")",
             isPresented: $showAddExercisePropagationDialog,
@@ -364,9 +380,11 @@ struct SessionView: View {
 
     
     
-    /// Finish: an unanswered readiness question is asked first (before the recap is built and the completion written); then the recap.
+    /// Finish: a session with nothing logged is asked about first (skip it or go back). Else an unanswered readiness question is asked first (before the recap is built and the completion written); then the recap.
     private func requestFinish() {
-        if viewModel.shouldAskReadinessAtFinish(asks: asksReadiness) {
+        if viewModel.finishWouldSkip(using: modelContext) {
+            showNothingLogged = true
+        } else if viewModel.shouldAskReadinessAtFinish(asks: asksReadiness) {
             finishReadinessContinues = false
             viewModel.markReducedOffered()
             showFinishReadiness = true
@@ -1616,6 +1634,14 @@ private struct SessionSetRowView: View {
 
 /// Sheet to pick a replacement exercise from the catalog.
 /// Shows "recommended" (same primary muscle group) first, then all others.
+/// The question Finish asks when no set was logged.
+enum NothingLoggedText {
+    static let title = "Nothing was logged. Skip this session?"
+    static let message = "It stays in your history as missed, and still counts toward the missed-session check."
+    static let skip = "Skip session"
+    static let goBack = "Go back"
+}
+
 // MARK: - View Model
 
 final class SessionScreenViewModel: ObservableObject {
@@ -2909,6 +2935,16 @@ final class SessionScreenViewModel: ObservableObject {
         CoachingEngine.lifterNoteDue(asOf: session, allSessions: (try? context.fetch(FetchDescriptor<Session>())) ?? [], policy: .shipped)
     }
 
+    /// Every planned row was skipped and no set was logged, on a session that was never finished: Finish skips it instead of completing it
+    /// (the screen asks first). A session finished before keeps its history: finishing it again updates that row, as it always did.
+    func finishWouldSkip(using context: ModelContext) -> Bool {
+        guard isSessionComplete, !exercises.isEmpty, session.status != .completed,
+              !exercises.contains(where: { $0.sets.contains { $0.persistedView.status == .completed } }) else { return false }
+        guard let id = session.id else { return true }
+        let finishedBefore = (try? context.fetchCount(FetchDescriptor<SessionHistory>(predicate: #Predicate { $0.sessionId == id }))) ?? 0
+        return finishedBefore == 0
+    }
+
     /// Finish: the ONE place a session becomes completed. Called by the recap's Done (after the readiness answer, the Reduced toggle and the
     /// load-override reasons are final) and by the launch pass for a session left with every planned row done (`UnfinishedSessionAutoFinish`).
     /// Status, the carry-forward writes and the history row go to the store in the same save.
@@ -2916,6 +2952,13 @@ final class SessionScreenViewModel: ObservableObject {
     func finish(using context: ModelContext, recap shownRecap: SessionRecap? = nil) throws {
         // Every planned row logged or skipped: the Complete button's own condition.
         guard isSessionComplete else { return }
+
+        // Nothing logged: not a completed session. No status, history row, carry-forward, backup trigger or Health link; it is skipped.
+        if finishWouldSkip(using: context) {
+            try SessionItemEditService.skipUnlogged(session, now: Self.clock(), in: context)
+            refreshFromSession()
+            return
+        }
 
         // 🔑 The history entry for this session, if it has one.
         // Match on sessionId when available (stable across date changes).

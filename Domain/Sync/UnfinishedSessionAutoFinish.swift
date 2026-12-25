@@ -9,6 +9,8 @@ import SwiftData
 /// left in progress. "The work" is the moment the last planned row was done, which `persist` stamped on the session (`completedAt`); a
 /// session without that stamp is left for the lifter to finish. The finished session keeps that stamp as its date, not the launch's.
 ///
+/// With no set logged (every planned row skipped) `finish` skips the session instead of completing it; here there is nobody to ask.
+///
 /// Not a one-time migration: there is no completion flag, and a launch with nothing to finish changes nothing.
 enum UnfinishedSessionAutoFinish {
     static func runIfNeeded(in context: ModelContext) {
@@ -31,6 +33,7 @@ enum UnfinishedSessionAutoFinish {
             do {
                 try viewModel.finish(using: context)
                 if session.status == .completed { finished += 1 }
+                else if session.skippedAt != nil { BackfillLog.note("ℹ️ unfinished sessions: \(session.dayLabel ?? "a session") had nothing logged, skipped.") }
             } catch {
                 context.rollback()
                 print("⚠️ Could not finish \(session.dayLabel ?? "session") left with every set logged: \(error)")

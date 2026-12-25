@@ -167,6 +167,9 @@ final class Session {
     /// False for a reduced session: the one test every reader of past performance applies.
     var countsAsPerformance: Bool { isReduced != true }
 
+    /// At least one set was logged (reps recorded), on any lift. A skipped set is not a logged one.
+    var hasLoggedSet: Bool { items.contains { $0.actualReps.contains { $0 > 0 } } }
+
     /// The reasons as the enum, in stored order. An unknown raw value (a reason written by a newer build) is ignored here and kept in `readinessReasonsRaw`,
     /// so it never crashes a read, fails a restore, or is lost on the next export.
     var readinessReasons: [ReadinessReason] { (readinessReasonsRaw ?? []).compactMap(ReadinessReason.init(rawValue:)) }

@@ -2446,6 +2446,34 @@ extension SessionItemEditService {
         try context.save()
     }
 
+    /// The skip of a session whose sets were skipped one by one (Finish with nothing logged): the session goes back to what Skip leaves,
+    /// planned on its planned date, with `skippedAt`. The skipped rows are unlogged again, except the ones skipped for pain: those keep
+    /// their mark and reason, which hold the next load (`PlaceholderRefresh`). No history row, Health link or carry-forward.
+    /// Nothing happens when a set was logged or the session is completed.
+    static func skipUnlogged(_ session: Session, now: Date = Date(), in context: ModelContext) throws {
+        guard session.status != .completed, !session.hasLoggedSet else { return }
+        for item in session.items {
+            let fingerprint = item.writeFingerprint()
+            defer { item.stampIfChanged(since: fingerprint) }
+            // The line "0 of 4 planned sets logged (4 skipped)" describes sets that are no longer marked.
+            if CoachingEngine.isNothingLoggedNote(item.coachNote) { item.coachNote = nil }
+            item.isCompleted = false
+            for i in item.restPausePatternsBySet.indices where item.restPausePatternsBySet[i] == SessionEditSafety.skipMarker {
+                if item.setFeedbackBySet.indices.contains(i) {
+                    if item.setFeedbackBySet[i] == SetFeedback.pain.rawValue { continue }
+                    item.setFeedbackBySet[i] = ""
+                }
+                item.restPausePatternsBySet[i] = ""
+            }
+        }
+        session.status = .planned
+        session.date = session.plannedDate ?? session.date
+        session.completedAt = nil
+        session.startedAt = nil
+        session.skippedAt = now
+        do { try context.save() } catch { context.rollback(); throw error }
+    }
+
     // MARK: Do today / Move
 
     /// "Do today" / "Move": a missed (overdue) planned session goes to the chosen day through the one slide rule (`planSlide`).

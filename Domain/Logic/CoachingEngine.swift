@@ -384,6 +384,12 @@ struct CoachingEngine {
         return "ℹ️ \(logged) of \(planned) planned sets logged\(tail)\(ending.map { " — \($0)" } ?? "")."
     }
 
+    /// The short-item note of an item with no logged set ("ℹ️ 0 of 4 planned sets logged (4 skipped)…"), whatever its ending.
+    static func isNothingLoggedNote(_ note: String?) -> Bool {
+        guard let note else { return false }
+        return note.hasPrefix("ℹ️ 0 of ") && note.contains(" planned sets logged")
+    }
+
     static let shortItemReducedEnding = "reduced session, your plan is unchanged"
 
     /// How a short item's note ends, read from what the next same-letter session (`target`) plans once the write is done: "load held at 45 next
