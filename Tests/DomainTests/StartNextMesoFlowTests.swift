@@ -100,7 +100,7 @@ final class StartNextMesoFlowTests: XCTestCase {
         // No history in this store: loads are entered on the day; bodyweight shows BW.
         let loads = Set(rows.flatMap { $0.items.map(\.load) })
         XCTAssertTrue(loads.contains("enter on the day"))
-        XCTAssertEqual(Model.sourceText(try XCTUnwrap(plan.sessions.first?.items.first), factor: 0.95), "no history yet")
+        XCTAssertEqual(Model.sourceText(try XCTUnwrap(plan.sessions.first?.items.first)), "no history yet")
     }
 
     func test_seedCopy_forEachSource() throws {
@@ -113,9 +113,9 @@ final class StartNextMesoFlowTests: XCTestCase {
         try ctx.save()
         let plan = Model(meso: block, context: ctx, now: first.date.addingTimeInterval(86400), endOldMesoNow: true).plan()
         let item = try XCTUnwrap(plan.sessions.first?.items.first { $0.exerciseId == bench.exerciseId })
-        XCTAssertEqual(Model.sourceText(item, factor: plan.peakFactor), "95% of your best")
+        let share = Int((OpeningLoad.timeFactor(daysSinceLastSet: Calendar.current.dateComponents([.day], from: first.date, to: plan.startDate).day) * 100).rounded())
+        XCTAssertTrue(Model.sourceText(item).contains("\(share)% of your best"), Model.sourceText(item))
         XCTAssertTrue(Model.loadText(item).hasSuffix(LoadFormatter.unitLabel))
-        XCTAssertEqual(Model.sourceText(item, factor: 0.9), "95% of your best", "the item carries its own factor (set by its verdict); the plan factor is only the fallback")
     }
 
     func test_refusalText_coversEveryCase() {

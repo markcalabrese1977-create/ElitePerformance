@@ -808,7 +808,7 @@ struct MesoSummaryView: View {
             VStack(spacing: 10) {
                 nextBlockButton(
                     title: "Start next meso from this one",
-                    subtitle: "Same exercises, sets, rep targets and cues on new dates. Starting loads are 95% of your best set in this meso.",
+                    subtitle: "Same exercises, sets, rep targets and cues on new dates. Starting loads are 85 to 100% of your best set in this meso, by how each lift was going, and lower after time off.",
                     icon: "arrow.triangle.branch",
                     color: .blue
                 ) {
@@ -950,7 +950,7 @@ struct MesoSummaryView: View {
     /// - the chip and the % are the SAME measure: the Theil-Sen trend of this lift's e1RM across ALL of the block's sessions (each session's
     ///   best set of 12 reps or fewer, warm-ups out; deload weeks excluded). The one exception: a Holding lift that rose more than 3% from its
     ///   first session (first vs the median of the last three) reads "+N% this block · flat for the last K sessions". Progressing / Declining at
-    ///   +/-3% or more, else Holding. With no set of 12 reps or fewer it is the best load at matched reps instead;
+    ///   +/-3% or more, else Holding. With fewer than two comparable e1RM sessions it is the best load at matched reps instead;
     ///   a bodyweight lift with no body weight set uses reps per set.
     /// - "best" is the block's best single set of that lift (highest e1RM among sets of 12 reps or fewer).
     /// - sets and volume count the block's working sets (WorkingSetFilter: no warm-ups), load x reps.
@@ -1029,7 +1029,7 @@ struct MesoComparisonSection: View {
                     changesGroup(c)
                     musclesGroup(c)
                     notesGroup(c)
-                    Text("A new block's starting loads are 95% of the previous peak, so values early in the block below the old peak are not regressions. Comparisons use regular working sets only (no deload or maintenance weeks).")
+                    Text("A new block often starts below the previous peak, more so after a decline or time off, so values early in the block below the old peak are not regressions. Comparisons use regular working sets only (no deload or maintenance weeks).")
                         .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 .padding()

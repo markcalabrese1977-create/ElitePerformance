@@ -694,12 +694,31 @@ final class StoreSafetyTests: XCTestCase {
     private func config(_ url: URL) -> ModelConfiguration {
         ModelConfiguration(schema: AppSchema.makeSchema(), url: url, cloudKitDatabase: .none)
     }
-    /// A real populated store on disk (a few sessions), closed again.
+    /// A real populated store on disk (a few sessions), closed again and settled (see `waitUntilSettled`).
     private func makePopulatedStore(at url: URL) throws {
-        let c = try ModelContainer(for: AppSchema.makeSchema(), configurations: config(url))
-        let ctx = ModelContext(c)
-        for i in 0..<5 { ctx.insert(Session(date: Date(timeIntervalSince1970: 1_700_000_000 + Double(i) * 86_400), status: .completed, weekIndex: 1, dayLabel: "D", items: [])) }
-        try ctx.save()
+        func populate() throws {
+            let c = try ModelContainer(for: AppSchema.makeSchema(), configurations: config(url))
+            let ctx = ModelContext(c)
+            for i in 0..<5 { ctx.insert(Session(date: Date(timeIntervalSince1970: 1_700_000_000 + Double(i) * 86_400), status: .completed, weekIndex: 1, dayLabel: "D", items: [])) }
+            try ctx.save()
+        }
+        try populate()
+        try waitUntilSettled(url)
+    }
+    private struct NeverSettled: Error {}
+    /// SQLite closes a released store on its own time: for a few milliseconds it is still folding the write-ahead log into the main file,
+    /// so bytes read then change with nobody touching them. Settled = the log is empty (or gone) and no file changed for 50 ms.
+    private func waitUntilSettled(_ url: URL, timeout: TimeInterval = 10) throws {
+        let dir = url.deletingLastPathComponent(), wal = url.lastPathComponent + "-wal"
+        let deadline = Date().addingTimeInterval(timeout)
+        var last = try fingerprint(dir), since = Date()
+        while Date() < deadline {
+            usleep(5_000)
+            let now = try fingerprint(dir)
+            if now != last { last = now; since = Date() }
+            if (now[wal]?.isEmpty ?? true) && Date().timeIntervalSince(since) >= 0.05 { return }
+        }
+        throw NeverSettled()
     }
     /// Every file in the directory: name -> (bytes, modification date).
     private func fingerprint(_ dir: URL) throws -> [String: Data] {
@@ -2085,53 +2104,6 @@ final class CustomCompoundTests: XCTestCase {
             let mark = (c.isCompound == nil ? "nil" : String(c.isCompound!)) + " | suggested " + String(suggested)
             let why = s.map { "\($0.confidence.rawValue)\($0.baseConfidence.map { "/" + $0.rawValue } ?? "") like \($0.basedOn)" } ?? "no match"
             lines.append("\(c.name): stored \(mark) · \(why)\(c.isCompound != nil && c.isCompound! != suggested ? "   <-- stored differs from suggestion" : "")")
-        }
-        let text = lines.joined(separator: "\n")
-        print(text)
-        if let out = ProcessInfo.processInfo.environment["EP_AUDIT_REPORT_OUT"], !out.isEmpty { try text.write(toFile: out, atomically: true, encoding: .utf8) }
-    }
-}
-
-// MARK: - EEE: next-meso starting loads, with and without RIR credit (local audit)
-
-final class NextMesoSeedAuditTests: XCTestCase {
-
-    // LOCAL ONLY, READ-ONLY.
-    func test_audit_nextMesoStartingLoads_withAndWithoutRIRCredit() throws {
-        guard let path = ProcessInfo.processInfo.environment["EP_BACKUP_FIXTURE"], !path.isEmpty else {
-            throw XCTSkip("set TEST_RUNNER_EP_BACKUP_FIXTURE to a backup JSON to run")
-        }
-        let container = try ModelContainer(for: AppSchema.makeSchema(),
-                                           configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none))
-        _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: container)
-        let ctx = ModelContext(container)
-        ctx.autosaveEnabled = false
-        let meso = try XCTUnwrap(try ctx.fetch(FetchDescriptor<MesoBlock>()).first { $0.status == .active && !$0.isMaintenance })
-        let now = Date(timeIntervalSince1970: 1_794_000_000)   // overridden below by the last completed session
-        let last = meso.sessions.filter { $0.status == .completed }.map(\.date).max() ?? now
-        let at = last.addingTimeInterval(86_400)
-
-        func table(credit: Bool) -> [String: [String]] {
-            let plan = SessionItemEditService.planNextMeso(meso: meso, name: "audit", endOldMesoNow: true, context: ctx, now: at, creditRIR: credit)
-            var out: [String: [String]] = [:]
-            var seen = Set<String>()
-            for s in plan.sessions where s.weekIndex == 1 || s.weekIndex <= 3 {
-                for i in s.items {
-                    let name = ExerciseCatalog.displayName(for: i.exerciseId)
-                    let key = "\(name)|\(s.dayLabel ?? "-")|\(s.letter)"
-                    guard seen.insert(key).inserted else { continue }
-                    out[name, default: []].append("\(s.letter.uppercased()) \(s.dayLabel ?? "-"): \(i.seed) (\(i.seedSource.rawValue))" + (i.topCount > 0 ? " top \(i.topSeed)" : ""))
-                }
-            }
-            return out
-        }
-        let repsOnly = table(credit: false), credited = table(credit: true)
-        let wanted = ["bench", "smith incline", "decline", "single leg press", "t-bar", "t bar"]
-        var lines = ["NEXT MESO STARTING LOADS — reps-only (new) vs RIR-credited (old); source session set: \(meso.name)"]
-        for name in repsOnly.keys.sorted() where wanted.contains(where: { name.lowercased().contains($0) }) {
-            lines.append(name)
-            let a = repsOnly[name] ?? [], b = credited[name] ?? []
-            for (x, y) in zip(a, b) { lines.append("   reps-only \(x)   |   credited \(y)") }
         }
         let text = lines.joined(separator: "\n")
         print(text)

@@ -102,6 +102,15 @@ struct StartNextMesoModel {
         return "\(n) planned session\(n == 1 ? "" : "s") removed from \"\(plan.oldMeso.name)\""
     }
 
+    /// Under "End this meso now". The sessions go as soon as the new meso is created, whatever its start date, so with the toggle on and a
+    /// later start it also says that the days until then are empty.
+    var endNowText: String {
+        let n = remainingSessions.count, cal = Calendar.current
+        let text = "\"\(meso.name)\" still has \(n) planned session\(n == 1 ? "" : "s"). Ending it removes them; finished sessions stay."
+        guard effectiveEndNow, cal.startOfDay(for: startDate) > cal.startOfDay(for: now) else { return text }
+        return text + " Nothing is planned between now and \(startDate.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day()))."
+    }
+
     struct CollisionRow: Equatable {
         let date: Date
         let newSession: String
@@ -136,10 +145,10 @@ struct StartNextMesoModel {
         return item.seed > 0 ? LoadFormatter(unit: unit).text(item.seed) : "enter on the day"
     }
 
-    static func sourceText(_ item: Service.NextMesoItem, factor: Double) -> String {
+    static func sourceText(_ item: Service.NextMesoItem) -> String {
         switch item.seedSource {
-        case .peak: return item.seedReason ?? "\(Int(((item.seedFactor ?? factor) * 100).rounded()))% of your best"
-        case .history: return "from your history"
+        case .peak: return item.seedReason ?? "\(Int(((item.seedFactor ?? 1) * 100).rounded()))% of your best"
+        case .history: return item.seedReason ?? "from your history"
         case .fixed: return "last lifted"
         case .bodyweight: return ""
         case .none: return "no history yet"
@@ -154,7 +163,7 @@ struct StartNextMesoModel {
                 items: s.items.map {
                     let key = NextMesoNoteKey.key(dayLabel: s.dayLabel, exerciseId: $0.exerciseId)
                     return ItemRow(name: ExerciseCatalog.displayName(for: $0.exerciseId), prescription: $0.prescription,
-                                   load: loadText($0, unit: plan.unit), source: sourceText($0, factor: plan.peakFactor),
+                                   load: loadText($0, unit: plan.unit), source: sourceText($0),
                                    note: Service.carriedNote($0), noteKey: key, noteRemoved: plan.droppedNotes.contains(key))
                 }
             )
@@ -248,7 +257,7 @@ struct StartNextMesoFlow: View {
                             }
                         }
                     } footer: {
-                        Text("\"\(meso.name)\" still has \(remaining.count) planned session\(remaining.count == 1 ? "" : "s"). Ending it removes them; finished sessions stay.")
+                        Text(model.endNowText)
                     }
                 }
 

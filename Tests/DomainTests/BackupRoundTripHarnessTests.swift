@@ -1980,19 +1980,27 @@ final class NextMesoGateDryRunTests: XCTestCase {
             guard let old = blocks.filter({ $0.status == .active }).max(by: { $0.sessions.count < $1.sessions.count }) ?? blocks.max(by: { $0.sessions.count < $1.sessions.count }) else { out("(no meso)"); continue }
             let now = Date(), start = Calendar.current.date(byAdding: .day, value: 1, to: Calendar.current.startOfDay(for: now))!
             typealias Svc = SessionItemEditService
-            let before = Svc.planNextMeso(meso: old, name: "Next", startDate: start, endOldMesoNow: true, verdictGated: false, context: ctx, now: now)
             let after = Svc.planNextMeso(meso: old, name: "Next", startDate: start, endOldMesoNow: true, context: ctx, now: now)
             out("================ \(URL(fileURLWithPath: path).lastPathComponent): next meso from \"\(old.name)\" (\(old.status.rawValue), \(old.sessions.count) sessions)")
             out("refusals: \(after.refusals)")
             // One line per lift and wave letter (first appearance).
             var rows: [(name: String, letter: String, oldSeed: Double, newSeed: Double, src: String, factor: Double?, reason: String?)] = []
             var seen = Set<String>()
-            let oldItems = Dictionary(before.sessions.flatMap { s in s.items.map { ("\(s.letter)|\(s.dayLabel ?? "")|\($0.order)", $0) } }, uniquingKeysWith: { first, _ in first })
+            // Old: one flat 95% of the peak for every lift, as before the verdict gate.
+            let all = try ctx.fetch(FetchDescriptor<Session>()), custom = try ctx.fetch(FetchDescriptor<CustomExercise>()), profile = try ctx.fetch(FetchDescriptor<UserProfile>()).first
+            let unit = profile?.loadUnit ?? .lb
+            func flat(_ i: Svc.NextMesoItem) -> Double {
+                UserProfile.clampedLoad(HistorySeedLoad.nextMesoSeed(
+                    for: i.exerciseId, goalReps: i.targetReps, targetRIR: i.targetRIR, previousMeso: old.sessions, allSessions: all,
+                    loadIncrement: UserProfile.loadStep(for: i.exerciseId, profile: profile, unit: unit), unit: unit,
+                    isFixedLoad: UserProfile.isProgressionExempt(exerciseId: i.exerciseId, profile: profile), customExercises: custom, referenceDate: now).load,
+                                        exerciseId: i.exerciseId, profile: profile, customExercises: custom)
+            }
             for s in after.sessions {
                 for i in s.items {
                     let key = "\(ExerciseCatalog.canonicalExerciseId(for: i.exerciseId))|\(s.letter)"
-                    guard seen.insert(key).inserted, let o = oldItems["\(s.letter)|\(s.dayLabel ?? "")|\(i.order)"] else { continue }
-                    rows.append((ExerciseCatalog.displayName(for: i.exerciseId), s.letter.isEmpty ? "-" : s.letter.uppercased(), o.seed, i.seed, i.seedSource.rawValue, i.seedFactor, i.seedReason))
+                    guard seen.insert(key).inserted else { continue }
+                    rows.append((ExerciseCatalog.displayName(for: i.exerciseId), s.letter.isEmpty ? "-" : s.letter.uppercased(), flat(i), i.seed, i.seedSource.rawValue, i.seedFactor, i.seedReason))
                 }
             }
             var changed = 0

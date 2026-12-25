@@ -87,6 +87,10 @@ M1216="${GATE_MARK_1216:-$HOME/Downloads/ElitePerformance_Backup_v1_2026-12-16_1
 # FinishOnceRealBackupTests: Mark's Dec 18 18:16 backup; the Dec 19 Legs A logged at its plan and finished four ways (normal, Reduced, walked away then
 # launched, a load-override reason) with the clock pinned to Dec 19/20 2026. The tests skip when the file is absent.
 F1218="${GATE_FINISH_1218:-$HOME/Downloads/ElitePerformance_Backup_v1_2026-12-18_18-16-16.json}"; [ -f "$F1218" ] && export TEST_RUNNER_EP_FINISH_1218="$F1218"
+# NextMesoProgramSessionsTests / MesoVerdictFallbackTests: Angela's Dec 15 19:07 backup (a converted block with two added sessions). Skips when absent.
+for f in "${GATE_ANGELA_1215:-}" "$HOME/Downloads/Angela_ElitePerformance_Backup_v1_2026-12-15_19-07-31.json" "$HOME/Library/Mobile Documents/com~apple~CloudDocs/Angela_ElitePerformance_Backup_v1_2026-12-15_19-07-31.json"; do
+  [ -n "$f" ] && [ -f "$f" ] && { export TEST_RUNNER_EP_ANGELA_1215="$f"; break; }
+done
 export TEST_CAP="${TEST_CAP:-900}"  # a full test run takes 550-590s, past run_bounded.sh's 480s default; a caller's TEST_CAP still wins
 scripts/run_bounded.sh > "$OUT_DIR/full.out" 2>&1 &
 wait $!
