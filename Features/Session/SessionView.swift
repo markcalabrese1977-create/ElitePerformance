@@ -1637,7 +1637,8 @@ private struct SessionSetRowView: View {
 /// The question Finish asks when no set was logged.
 enum NothingLoggedText {
     static let title = "Nothing was logged. Skip this session?"
-    static let message = "It stays in your history as missed, and still counts toward the missed-session check."
+    /// Every Skip confirmation says this: Finish and Today with nothing logged, and Skip on a missed session (Today, Program).
+    static let message = "It's marked as skipped, and the rest of your plan doesn't change. Skipped sessions aren't listed in History."
     static let skip = "Skip session"
     static let goBack = "Go back"
 }

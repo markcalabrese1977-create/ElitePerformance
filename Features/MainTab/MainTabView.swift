@@ -204,7 +204,7 @@ struct TodayTabView: View {
                 }
                 Button("Cancel", role: .cancel) { skipping = nil }
             } message: {
-                Text("It stays in your history as missed, and still counts toward the missed-session check.")
+                Text(NothingLoggedText.message)
             }
         }
     }

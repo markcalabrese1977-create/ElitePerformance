@@ -59,6 +59,17 @@ class SkipSessionTestCase: XCTestCase {
 
 @MainActor
 final class FinishWithNothingLoggedTests: SkipSessionTestCase {
+    /// A skipped session has no History row, so no Skip confirmation may say it stays there; every one uses the same text.
+    func test_theConfirmation_saysWhatSkippingDoes_onEveryScreen() throws {
+        XCTAssertEqual(NothingLoggedText.message, "It's marked as skipped, and the rest of your plan doesn't change. Skipped sessions aren't listed in History.")
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        for file in ["Features/Home/ProgramPlanView.swift", "Features/MainTab/MainTabView.swift", "Features/Session/SessionView.swift"] {
+            let text = try String(contentsOf: root.appendingPathComponent(file), encoding: .utf8)
+            XCTAssertFalse(text.contains("stays in your history"), file)
+            XCTAssertTrue(text.contains("Text(NothingLoggedText.message)"), file)
+        }
+    }
+
 
     private func make() throws -> (ctx: ModelContext, today: Session, next: Session) {
         let ctx = try context(), b = block(ctx)

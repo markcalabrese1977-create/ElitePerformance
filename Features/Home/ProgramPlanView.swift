@@ -231,7 +231,7 @@ struct ProgramPlanView: View {
             }
             Button("Cancel", role: .cancel) { skippingMissed = nil }
         } message: {
-            Text("It stays in your history as missed, and still counts toward the missed-session check.")
+            Text(NothingLoggedText.message)
         }
         .sheet(isPresented: $showSameEveryWeek) {
             if let block = activeMesoBlock { SameEveryWeekFlow(meso: block, onFinish: { showSameEveryWeek = false }) }
