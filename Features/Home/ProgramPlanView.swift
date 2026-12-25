@@ -27,6 +27,7 @@ struct ProgramPlanView: View {
     @State private var showStartNextMeso = false
     @State private var showSameEveryWeek = false
     @State private var showUndoSameWeek = false
+    @State private var showRestoreRestDays = false
     @State private var removeDeloadWeek: Int?
 
     // Add session (date-targeted)
@@ -91,6 +92,9 @@ struct ProgramPlanView: View {
                             if activeMesoBlock != nil {
                                 Button { showStartNextMeso = true } label: { Label("Start next meso from this one", systemImage: "arrow.triangle.branch") }
                                 Button { showInsertDeload = true } label: { Label("Insert deload week", systemImage: "arrow.down.to.line") }
+                                if RestoreRestDaysText.isOffered(for: activeMesoBlock) {
+                                    Button { showRestoreRestDays = true } label: { Label(RestoreRestDaysText.title, systemImage: "calendar.badge.clock") }
+                                }
                                 if let block = activeMesoBlock, SessionItemEditService.sameWeekTypes(in: block).contains(where: { $0.remaining > 0 }) {
                                     Button { showSameEveryWeek = true } label: { Label(SameWeekText.menuTitle, systemImage: "equal.circle") }
                                 }
@@ -246,6 +250,9 @@ struct ProgramPlanView: View {
             if let block = activeMesoBlock {
                 RemoveDeloadFlow(meso: block, week: removeDeloadWeek, onFinish: { showRemoveDeload = false })
             }
+        }
+        .sheet(isPresented: $showRestoreRestDays) {
+            if let block = activeMesoBlock { RestoreRestDaysFlow(meso: block, onFinish: { showRestoreRestDays = false }) }
         }
         .sheet(isPresented: $showInsertDeload) {
             if let block = activeMesoBlock {

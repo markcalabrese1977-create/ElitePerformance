@@ -201,6 +201,27 @@ final class RestoreRestDaysTests: BlockRescheduleTestCase {
     }
 }
 
+@MainActor
+final class RestoreRestDaysTextTests: BlockRescheduleTestCase {
+
+    func test_theScreen_saysWhatMoves_whereItStarts_andWhatHappensToMissedSessions() throws {
+        let ctx = try context(); let (b, s) = program(ctx, weeks: 2)
+        XCTAssertTrue(RestoreRestDaysText.isOffered(for: b)); XCTAssertFalse(RestoreRestDaysText.isOffered(for: nil))
+        for i in 0..<4 { s[i].status = .completed }
+        s[5].date = at(12, 18); s[6].date = at(12, 19); try ctx.save()                  // Mon -> Sat: its rest days are gone
+        var p = BlockReschedule.planRestore(b, context: ctx, now: at(12, 17, 9))
+        XCTAssertEqual(RestoreRestDaysText.startLine(p), "Starts from your next session, Day 4 on Thu, Dec 17.")
+        XCTAssertEqual(RestoreRestDaysText.summary(p), ["1 of 6 sessions moves", "The block still ends Thu, Dec 24", "Longest run of training days: 5 (now 6), Mon, Dec 14 to Fri, Dec 18"])
+        XCTAssertEqual(p.moves.prefix(3).map(RestoreRestDaysText.line), ["Day 4  Thu, Dec 17 (stays)", "Day 0  Fri, Dec 18 (stays)", "Day 1  Sat, Dec 19 → Mon, Dec 21"])
+        XCTAssertEqual(RestoreRestDaysText.confirmTitle(p), "Back up and move 1 session")
+        p = BlockReschedule.planRestore(b, context: ctx, now: at(12, 19, 9))
+        XCTAssertEqual(RestoreRestDaysText.startLine(p), "Starts today with the 2 sessions you missed, in program order. Skip a missed session first if you don't want to do it.")
+        XCTAssertEqual(RestoreRestDaysText.summary(p)[1], "The block ends Sat, Dec 26 (now Thu, Dec 24)")
+        XCTAssertEqual(RestoreRestDaysText.refusalText(.nextBlockStarts(day: at(12, 26), start: at(12, 25))), "A session would land on Sat, Dec 26, and your next block starts Fri, Dec 25. Move that start later, or let this block end there.")
+        b.dayGaps = nil; XCTAssertFalse(RestoreRestDaysText.isOffered(for: b), "no stored pattern, no menu item")
+    }
+}
+
 /// The real Dec 25 backups (skipped when they aren't in Downloads).
 @MainActor
 final class RestoreRestDaysRealBackupTests: BlockRescheduleTestCase {

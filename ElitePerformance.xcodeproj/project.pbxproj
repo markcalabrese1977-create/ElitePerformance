@@ -129,6 +129,7 @@
 		DF63D5037D974F56104B49DF /* InsertDeloadWeekTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE63D5037D974F56104B49DF /* InsertDeloadWeekTests.swift */; };
 		DF6AB5D455449C744E8B4919 /* RestTodayFlow.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE6AB5D455449C744E8B4919 /* RestTodayFlow.swift */; };
 		DFAE4EC1AFAAA4F1251D9230 /* InsertDeloadFlow.swift in Sources */ = {isa = PBXBuildFile; fileRef = DEAE4EC1AFAAA4F1251D9230 /* InsertDeloadFlow.swift */; };
+		D5F1D6022FC5000100AA0001 /* RestoreRestDaysFlow.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5F1D6012FC5000100AA0001 /* RestoreRestDaysFlow.swift */; };
 		DFBBCE01FDCE3FD6970C5839 /* InsertedDeloadMarkerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DEBBCE01FDCE3FD6970C5839 /* InsertedDeloadMarkerTests.swift */; };
 		E87CA9FA3DBCF24D13286701 /* ExerciseCustomizationSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 53FDCCF184C1A4C6231234A1 /* ExerciseCustomizationSheet.swift */; };
 		EA2200000000000000000000 /* AnalyticsFoundationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA1100000000000000000000 /* AnalyticsFoundationTests.swift */; };
@@ -286,6 +287,7 @@
 		DE63D5037D974F56104B49DF /* InsertDeloadWeekTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InsertDeloadWeekTests.swift; sourceTree = "<group>"; };
 		DE6AB5D455449C744E8B4919 /* RestTodayFlow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RestTodayFlow.swift; sourceTree = "<group>"; };
 		DEAE4EC1AFAAA4F1251D9230 /* InsertDeloadFlow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InsertDeloadFlow.swift; sourceTree = "<group>"; };
+		D5F1D6012FC5000100AA0001 /* RestoreRestDaysFlow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RestoreRestDaysFlow.swift; sourceTree = "<group>"; };
 		DEBBCE01FDCE3FD6970C5839 /* InsertedDeloadMarkerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InsertedDeloadMarkerTests.swift; sourceTree = "<group>"; };
 		E056F9E2B49B8D5D8132BB67 /* LoadUnitTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LoadUnitTests.swift; sourceTree = "<group>"; };
 		E3C7251BF2CB059763DAF7C3 /* UnitDisplayInputTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UnitDisplayInputTests.swift; sourceTree = "<group>"; };
@@ -565,6 +567,7 @@
 			children = (
 				D550F56C2ED52FE00011D54B /* ProgramDayDetailView.swift */,
 				DEAE4EC1AFAAA4F1251D9230 /* InsertDeloadFlow.swift */,
+				D5F1D6012FC5000100AA0001 /* RestoreRestDaysFlow.swift */,
 				E935779C5E69AE2C784DD22A /* StartNextMesoFlow.swift */,
 				DE6AB5D455449C744E8B4919 /* RestTodayFlow.swift */,
 				D5E11680BAB57C164FE1C4EA /* ChangePrescriptionFlow.swift */,
@@ -888,6 +891,7 @@
 				D550020B2F43D6E200908F53 /* ProgramState.swift in Sources */,
 				D550F56D2ED52FE20011D54B /* ProgramDayDetailView.swift in Sources */,
 				DFAE4EC1AFAAA4F1251D9230 /* InsertDeloadFlow.swift in Sources */,
+				D5F1D6022FC5000100AA0001 /* RestoreRestDaysFlow.swift in Sources */,
 				AAAE4D7EE5CAA2B422C49D60 /* StartNextMesoFlow.swift in Sources */,
 				DF6AB5D455449C744E8B4919 /* RestTodayFlow.swift in Sources */,
 				D5E21680BAB57C164FE1C4EA /* ChangePrescriptionFlow.swift in Sources */,

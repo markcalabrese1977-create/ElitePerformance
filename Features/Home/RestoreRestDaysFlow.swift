@@ -1,0 +1,151 @@
+import SwiftUI
+import SwiftData
+
+/// Text for the "Restore rest days" screen. Pure, so the tests read the same strings the screen shows.
+enum RestoreRestDaysText {
+    static let title = "Restore rest days"
+    static let footer = "Only dates change: loads, weeks, exercises and logged work stay as they are. A backup is made first."
+    static let nothingToChange = "Your sessions already have their rest days, so there's nothing to move."
+
+    /// The menu item is there only for a block that knows its rest pattern.
+    static func isOffered(for block: MesoBlock?) -> Bool { block?.dayGaps != nil }
+
+    static func day(_ d: Date) -> String { d.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day()) }
+    static func sessions(_ n: Int) -> String { "\(n) session\(n == 1 ? "" : "s")" }
+
+    static func missed(_ plan: BlockReschedule.Plan, calendar: Calendar = .current) -> [BlockReschedule.Move] {
+        plan.moves.filter { calendar.startOfDay(for: $0.oldDate) < calendar.startOfDay(for: plan.now) }
+    }
+
+    /// Where the layout starts, and what happens to missed sessions.
+    static func startLine(_ plan: BlockReschedule.Plan, calendar: Calendar = .current) -> String {
+        guard let first = plan.moves.first else { return "" }
+        let missed = missed(plan, calendar: calendar).count
+        guard missed > 0 else { return "Starts from your next session, \(first.session.dayLabel ?? "Session") on \(day(first.newDate))." }
+        return "Starts \(calendar.isDate(first.newDate, inSameDayAs: plan.now) ? "today" : "on \(day(first.newDate))") with the \(sessions(missed)) you missed, in program order. Skip a missed session first if you don't want to do it."
+    }
+
+    static func summary(_ plan: BlockReschedule.Plan) -> [String] {
+        var lines = ["\(plan.changes.count) of \(sessions(plan.moves.count)) move\(plan.changes.count == 1 ? "s" : "")"]
+        if let before = plan.endBefore, let after = plan.endAfter {
+            lines.append(before == after ? "The block still ends \(day(after))" : "The block ends \(day(after)) (now \(day(before)))")
+        }
+        if let run = plan.longestRunAfter {
+            let now = plan.longestRunBefore.map { $0.days == run.days ? "" : " (now \($0.days))" } ?? ""
+            lines.append("Longest run of training days: \(run.days)\(now), \(day(run.first)) to \(day(run.last))")
+        }
+        return lines
+    }
+
+    /// "Upper A  Mon, Dec 28 → Wed, Dec 30", or "Lower C  Sat, Dec 26 (stays)".
+    static func line(_ m: BlockReschedule.Move) -> String {
+        let name = m.session.dayLabel ?? "Session"
+        return m.changes ? "\(name)  \(day(m.oldDate)) → \(day(m.newDate))" : "\(name)  \(day(m.oldDate)) (stays)"
+    }
+
+    static func confirmTitle(_ plan: BlockReschedule.Plan) -> String { "Back up and move \(sessions(plan.changes.count))" }
+
+    static func refusalText(_ r: BlockReschedule.Refusal) -> String {
+        switch r {
+        case .notMovable: return "This session is done, started or skipped, so it can't move."
+        case .notLater, .targetInPast: return "Sessions can only move to today or later."
+        case .nextBlockStarts(let d, let start):
+            return "A session would land on \(day(d)), and your next block starts \(day(start)). Move that start later, or let this block end there."
+        case .dayTaken(let d, let occupant): return "\(day(d)) already has \(occupant), which can't move."
+        case .noPattern: return "This block's rest days aren't known, so they can't be put back."
+        case .nothingLeft: return "This block has no sessions left to lay out."
+        }
+    }
+
+    static func errorText(_ e: BlockReschedule.RescheduleError) -> String {
+        switch e {
+        case .refused(let r): return refusalText(r) + " Nothing was changed."
+        case .nothingToChange: return nothingToChange
+        case .planStale: return "The schedule changed since the preview. Nothing was changed: review the updated preview."
+        case .verificationFailed: return "The change couldn't be verified, so nothing was written."
+        case .saveFailed: return "The change couldn't be saved, so nothing was written."
+        }
+    }
+}
+
+struct RestoreRestDaysFlow: View {
+    @Environment(\.modelContext) private var modelContext
+    let meso: MesoBlock
+    let onFinish: () -> Void
+
+    @State private var plan: BlockReschedule.Plan?
+    @State private var errorMessage: String?
+    @StateObject private var seedGuard = SeedBackupGuard()
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if let pattern = BlockReschedule.patternText(meso) {
+                    Section("This block's pattern") { Text(pattern) }
+                }
+                if let plan { preview(plan) }
+                if let errorMessage { Section { Text(errorMessage).foregroundStyle(.red).font(.callout) } }
+            }
+            .onAppear { if plan == nil { refresh() } }
+            .seedBackupGuard(seedGuard)
+            .navigationTitle(RestoreRestDaysText.title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel", action: onFinish).disabled(seedGuard.isBackingUp) } }
+            .safeAreaInset(edge: .bottom) {
+                if let plan, plan.isApplicable {
+                    Button { confirm(plan) } label: {
+                        Text(seedGuard.isBackingUp ? "Backing up…" : RestoreRestDaysText.confirmTitle(plan)).frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .disabled(seedGuard.isBackingUp)
+                    .padding()
+                    .background(.bar)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func preview(_ plan: BlockReschedule.Plan) -> some View {
+        if let refusal = plan.refusal {
+            Section { Text(RestoreRestDaysText.refusalText(refusal)).foregroundStyle(.secondary) }
+        } else if plan.changes.isEmpty {
+            Section { Text(RestoreRestDaysText.nothingToChange).foregroundStyle(.secondary) }
+        } else {
+            Section {
+                ForEach(RestoreRestDaysText.summary(plan), id: \.self) { Text($0) }
+                Text(RestoreRestDaysText.startLine(plan)).font(.callout).foregroundStyle(.secondary)
+            } footer: {
+                Text(RestoreRestDaysText.footer)
+            }
+            let weeks = Dictionary(grouping: plan.moves, by: { $0.session.weekIndex })
+            ForEach(weeks.keys.sorted(), id: \.self) { week in
+                Section("Week \(week)") {
+                    ForEach(weeks[week] ?? [], id: \.session.persistentModelID) { m in
+                        Text(RestoreRestDaysText.line(m)).foregroundStyle(m.changes ? .primary : .secondary)
+                    }
+                }
+            }
+        }
+    }
+
+    private func refresh() { plan = BlockReschedule.planRestore(meso, context: modelContext) }
+
+    /// A verified backup first; if it fails nothing is changed (see SeedBackupGuard).
+    private func confirm(_ plan: BlockReschedule.Plan) {
+        errorMessage = nil
+        seedGuard.run(container: modelContext.container) {
+            do {
+                try BlockReschedule.apply(plan, in: modelContext)
+                Haptics.success()
+                onFinish()
+            } catch let e as BlockReschedule.RescheduleError {
+                errorMessage = RestoreRestDaysText.errorText(e)
+                if e == .planStale { refresh() }
+            } catch {
+                errorMessage = "The change couldn't be saved, so nothing was written."
+            }
+        }
+    }
+}
