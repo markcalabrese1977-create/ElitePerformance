@@ -545,15 +545,16 @@ struct LastLetterPerformance: Equatable {
 
 enum LastSameLetterPerformance {
 
-    /// The one slot filter: performed (completed with a logged set), not `session` itself, earlier, same block, same trimmed dayLabel. The card line (`find`)
+    /// The one slot filter: performed (completed with a logged set), not `session` itself, earlier, same block, same trimmed dayLabel. A named session
+    /// the lifter added (`Session.addedName`) belongs to no block's program, so it also matches its namesake in any earlier block. The card line (`find`)
     /// and the recap comparison (`lastSession`) both use it.
     static func isEarlierCompletedSameSlot(_ candidate: Session, of session: Session, mesoID: PersistentIdentifier?, day: String) -> Bool {
         candidate.isPerformed
             && candidate.countsAsPerformance
             && candidate.persistentModelID != session.persistentModelID
             && candidate.date < session.date
-            && candidate.meso?.persistentModelID == mesoID
             && (candidate.dayLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines) == day
+            && (candidate.meso?.persistentModelID == mesoID || (session.addedName == day && candidate.addedName == day))
     }
 
     /// The wave letter a session is "in": the first non-deload letter on its items (what the Today header shows). Nil = waveless.

@@ -68,6 +68,27 @@ final class RepeatSessionTests: SkipSessionTestCase {
         XCTAssertNoThrow(try AddedSessionRepeat.create(option, on: at(12, 20, 9), week: 1, meso: b, in: ctx))
     }
 
+    // MARK: "vs last time" across blocks
+
+    func test_vsLastTime_reachesAnEarlierBlock_forANamedAddedSessionOnly() throws {
+        let ctx = try context()
+        let old = programBlock(ctx, status: .archived, start: at(10, 1)), now = programBlock(ctx)
+        added(ctx, old, at(10, 5, 9), "Athletic", reps: 7); added(ctx, old, at(10, 6, 9), "Extra Session"); added(ctx, old, at(10, 7, 9), "Upper B").programIndex = 2
+        added(ctx, old, at(10, 8, 9), "Arms")
+        let athletic = added(ctx, now, at(12, 14, 9), "Athletic"), extra = added(ctx, now, at(12, 15, 9), "Extra Session")
+        let program = added(ctx, now, at(12, 16, 9), "Upper B"); program.programIndex = 2
+        let clash = added(ctx, now, at(12, 17, 9), "Arms"); clash.programIndex = 3        // a program day that happens to share an added name
+        try ctx.save()
+        let all = try ctx.fetch(FetchDescriptor<Session>())
+        let c = try XCTUnwrap(SessionRecapComparison.make(for: athletic, allSessions: all))
+        XCTAssertEqual([c.matchedTodayReps, c.matchedLastReps], [24, 21])
+        XCTAssertNil(SessionRecapComparison.make(for: extra, allSessions: all), "an automatic label is no name")
+        XCTAssertNil(SessionRecapComparison.make(for: program, allSessions: all), "a program day still compares inside its block")
+        XCTAssertNil(SessionRecapComparison.make(for: clash, allSessions: all))
+        let later = added(ctx, now, at(12, 18, 9), "Athletic"); try ctx.save()
+        XCTAssertEqual(try XCTUnwrap(SessionRecapComparison.make(for: later, allSessions: try ctx.fetch(FetchDescriptor<Session>()))).matchedLastReps, 24, "the most recent one wins")
+    }
+
     func test_aTopSetComesAlong() throws {
         let ctx = try context(); let b = programBlock(ctx)
         let i = added(ctx, b, at(12, 14, 9), "Heavy").items[0]
@@ -127,6 +148,7 @@ final class RepeatSessionRealBackupTests: SkipSessionTestCase {
         let day = cal.date(from: DateComponents(year: 2027, month: 1, day: 2))!          // Saturday of its first week
         let s = try AddedSessionRepeat.create(options[0], on: day, week: 1, meso: block, in: ctx)
         XCTAssertEqual(shape(s), shape(dec19)); XCTAssertEqual(planned(s), used(dec19)); XCTAssertTrue(s.meso === block)
+        XCTAssertTrue(LastSameLetterPerformance.lastSession(for: s, allSessions: try all(ctx))?.session === dec19, "vs last time finds the one in the old block")
         StartupBackfills.run(using: keep.last!)
         let again = try XCTUnwrap(try all(ModelContext(keep.last!)).last { $0.dayLabel == "Athletic" })
         XCTAssertEqual(again.id, s.id); XCTAssertEqual(planned(again), used(dec19), "the launch pass leaves the loads alone")
