@@ -59,11 +59,11 @@ struct AnalyticsView: View {
     private var summarySection: some View {
         Section("Summary (this meso)") {
             let mesoSessions = sessions.filter { $0.date >= mesoCutoff }
-            let completed = mesoSessions.filter { $0.status == .completed }
+            let completed = Self.performedCount(sessions, since: mesoCutoff)
 
             row("Active since", mesoCutoff.formatted(date: .abbreviated, time: .omitted))
             row("Total sessions", "\(mesoSessions.count)")
-            row("Completed sessions", "\(completed.count)")
+            row("Completed sessions", "\(completed)")
             row("Logged exercise entries", "\(computeLoggedExerciseEntryCount(from: mesoSessions))")
         }
     }
@@ -137,7 +137,12 @@ struct AnalyticsView: View {
         let cal = Calendar.current
         let daysCutoff = cal.date(byAdding: .day, value: -days, to: Date()) ?? Date()
         let cutoff = max(cal.startOfDay(for: daysCutoff), mesoCutoff)
-        return sessions.filter { $0.status == .completed && $0.date >= cutoff }.count
+        return Self.performedCount(sessions, since: cutoff)
+    }
+
+    /// Sessions completed with at least one logged set, dated `cutoff` or later: every "Completed" count on this screen.
+    static func performedCount(_ sessions: [Session], since cutoff: Date) -> Int {
+        sessions.filter { $0.isPerformed && $0.date >= cutoff }.count
     }
 
     private func computeLoggedExerciseEntryCount(from sessions: [Session]) -> Int {
@@ -156,12 +161,12 @@ struct AnalyticsView: View {
         let cal = Calendar.current
         let daysCutoff = cal.date(byAdding: .day, value: -days, to: Date()) ?? Date()
         let cutoff = max(cal.startOfDay(for: daysCutoff), mesoCutoff)
-        let recent = sessions.filter { $0.status == .completed && $0.date >= cutoff }
+        let recent = sessions.filter { $0.isPerformed && $0.date >= cutoff }
         return buildRows(from: recent, limit: limit)
     }
 
     private func allExercises(limit: Int) -> [TopExerciseRow] {
-        let completed = sessions.filter { $0.status == .completed }
+        let completed = sessions.filter(\.isPerformed)
         return buildRows(from: completed, limit: limit)
     }
 

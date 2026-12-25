@@ -179,3 +179,133 @@ final class FinishWithNothingLoggedTests: SkipSessionTestCase {
         XCTAssertEqual(try history(ctx), 1)
     }
 }
+
+// MARK: - Counted and compared: completed with at least one logged set
+
+/// "Upper A" done Dec 4, completed with every set skipped on Dec 11, and today's on Dec 18, in one block. Every test here reads the Dec 11
+/// session through a different screen or check, and expects it not to count.
+@MainActor
+final class PerformedSessionTests: SkipSessionTestCase {
+    private struct Fixture { let ctx: ModelContext, block: MesoBlock, done: Session, empty: Session, today: Session }
+
+    private func make(wave: String? = nil) throws -> Fixture {
+        let ctx = try context(), b = block(ctx, start: at(12, 4))
+        let done = session(ctx, b, at(12, 4, 18), item(100, wave: wave), status: .completed)
+        self.done(done.items[0], reps: 8)
+        let empty = session(ctx, b, at(12, 11, 18), week: 2, item(100, wave: wave), status: .completed)
+        self.done(empty.items[0], reps: nil)
+        let today = session(ctx, b, at(12, 18, 5), week: 3, item(100, wave: wave))
+        self.done(today.items[0], reps: 7)
+        try ctx.save()
+        return Fixture(ctx: ctx, block: b, done: done, empty: empty, today: today)
+    }
+    private func all(_ f: Fixture) throws -> [Session] { try f.ctx.fetch(FetchDescriptor<Session>()) }
+    private func snapshot(_ f: Fixture) throws -> AnalyticsSnapshot { SetRecordBuilder.build(sessions: try all(f)) }
+
+    func test_theTest_isCompletedWithALoggedSet() throws {
+        let f = try make()
+        XCTAssertTrue(f.done.isPerformed)
+        XCTAssertFalse(f.empty.isPerformed)
+        XCTAssertFalse(f.today.isPerformed, "logged, not completed")
+        let records = try snapshot(f).sessions.sorted { $0.date < $1.date }
+        XCTAssertEqual(records.map(\.isPerformed), [true, false, false], "the analytics record gives the same answer")
+    }
+
+    func test_vsLastTime_comparesWithTheLastPerformedSession() throws {
+        let f = try make(wave: "a")
+        let sessions = try all(f)
+        let c = SessionRecapComparison.make(for: f.today, allSessions: sessions)
+        XCTAssertEqual(c?.matchedLastReps, 24, "Dec 4: three sets of 8; the Dec 11 session has nothing to compare with")
+        XCTAssertNil(SessionRecapComparison.make(for: f.empty, allSessions: sessions), "and shows no comparison of its own")
+        XCTAssertTrue(LastSameLetterPerformance.lastExposure(for: f.today.items[0], in: f.today, allSessions: sessions)?.session === f.done, "Last A")
+    }
+
+    func test_mesoSummary_countsPerformedSessions_theOtherStaysDue() throws {
+        let f = try make()
+        XCTAssertEqual(MesoHeader.of(f.block, now: at(12, 18, 18)).sessionsText, "1/3 sessions")
+        XCTAssertEqual(MesoPerformanceAnalyzer.analyze(meso: f.block, allPriorSessions: [], bodyWeight: nil)?.completedSessions, 1)
+        let week = MuscleVolume.weekly(in: try snapshot(f), asOf: at(12, 18, 18))
+        XCTAssertEqual(week.map(\.completedSessions).reduce(0, +), 1)
+        XCTAssertEqual(AnalyticsView.performedCount(try all(f), since: at(12, 1)), 1, "Analytics: Completed")
+    }
+
+    func test_aBlockCompletedWithNothingLogged_isNoBlockToCompareWith() throws {
+        let f = try make()
+        let other = MesoBlock(name: "Later", startDate: at(12, 12), status: .archived, totalWeeks: 1)
+        f.ctx.insert(other)
+        let s = session(f.ctx, other, at(12, 12, 18), item(100), status: .completed)
+        done(s.items[0], reps: nil)
+        try f.ctx.save()
+        XCTAssertEqual(MuscleVolume.currentMesoKey(in: try snapshot(f)), LastBlockComparison.key(for: f.block))
+    }
+
+    /// Misses count only while the block goes on, which a session done later shows. One with nothing logged does not show it, and is a miss itself.
+    func test_fatigueCheck_anEmptySessionIsNotWorkDone() throws {
+        let ctx = try context(), b = block(ctx, start: at(12, 1))
+        let first = session(ctx, b, at(12, 1, 18), item(), status: .completed); done(first.items[0], reps: 8)
+        for d in [3, 5] { session(ctx, b, at(12, d, 5), label: "Day \(d)", item()) }
+        let empty = session(ctx, b, at(12, 9, 18), label: "Day 9", item(), status: .completed); done(empty.items[0], reps: nil)
+        for s in b.sessions { s.plannedDateExact = true }
+        try ctx.save()
+        var policy = FatiguePolicy.default
+        policy.missedSessionCount = 2
+        func missed() throws -> [FatigueSignal] {
+            FatigueMonitor.signals(in: SetRecordBuilder.build(sessions: try ctx.fetch(FetchDescriptor<Session>())), policy: policy, loadIncrementLb: 5, asOf: at(12, 18)).filter { $0.type == .missedSessions }
+        }
+        XCTAssertEqual(try missed().count, 0, "nothing was done after Dec 1: the block was dropped, not missed")
+        let later = session(ctx, b, at(12, 11, 18), label: "Day 11", item(), status: .completed); done(later.items[0], reps: 8)
+        later.plannedDateExact = true
+        try ctx.save()
+        XCTAssertEqual(try missed().last?.evidence.hasPrefix("3 sessions not done"), true, "Dec 3, Dec 5 and the empty Dec 9")
+    }
+
+    func test_aDeloadWithNothingLogged_doesNotResetTheFatigueWindow() throws {
+        let ctx = try context(), b = block(ctx)
+        let deload = session(ctx, b, at(12, 11, 18), item(wave: "deload"), status: .completed); done(deload.items[0], reps: nil)
+        try ctx.save()
+        let snap = SetRecordBuilder.build(sessions: try ctx.fetch(FetchDescriptor<Session>()))
+        XCTAssertTrue(snap.sessions[0].isDeloadWeek, "control")
+        let signals = [FatigueSignal(type: .selfReport, date: at(12, 10), exerciseId: nil, exerciseName: nil, evidence: "x")]
+        XCTAssertEqual(FatigueMonitor.assess(signals: signals, snapshot: snap, asOf: at(12, 12)).signals.count, 1)
+    }
+
+    /// Two performed sessions with every set rated 0; the empty one after them hides neither.
+    func test_everySetRated0_looksAtTheLastTwoPerformedSessions() throws {
+        let f = try make()
+        done(f.done.items[0], reps: 8, rir: 0)
+        done(f.today.items[0], reps: 8, rir: 0)
+        XCTAssertTrue(CoachingEngine.lifterRatingsUninformative(asOf: f.today, allSessions: try all(f), policy: .shipped))
+        done(f.done.items[0], reps: 8, rir: 1)
+        XCTAssertFalse(CoachingEngine.lifterRatingsUninformative(asOf: f.today, allSessions: try all(f), policy: .shipped), "control: one other rating clears it")
+    }
+
+    func test_aMissedSession_isHiddenOnlyByAPerformedOne() throws {
+        let ctx = try context(), b = block(ctx)
+        let missed = session(ctx, b, at(12, 16, 5), item())
+        let empty = session(ctx, b, at(12, 17, 18), item(), status: .completed); done(empty.items[0], reps: nil)
+        try ctx.save()
+        func overdue() -> [Session] { SessionItemEditService.overdueSessions(in: [missed, empty], now: at(12, 18, 8)) }
+        XCTAssertEqual(overdue().count, 1, "nothing replaced it")
+        done(empty.items[0], reps: 8); empty.items[0].restPausePatternsBySet = ["", "", ""]
+        XCTAssertEqual(overdue().count, 0, "control: the same day trained later replaces it")
+    }
+
+    func test_restoreSummary_lastCompletedSession_inTheStoreAndInAFile() throws {
+        let f = try make()
+        let store = try BackupContentSummary.of(store: f.ctx)
+        XCTAssertEqual(store.lastCompletedDate, f.done.date)
+        XCTAssertEqual(store.lastCompletedSessionId, f.done.id)
+        XCTAssertEqual(store.completedSessions, 2, "the data-loss check keeps counting what is stored")
+        let url = try BackupSnapshotExporter.exportFullBackupJSON(modelContext: f.ctx).url
+        let file = try BackupContentSummary.of(file: url)
+        XCTAssertEqual(file.lastCompletedDate, f.done.date)
+        XCTAssertEqual(file.lastCompletedSessionId, f.done.id)
+        XCTAssertEqual(file.completedSessions, 2)
+    }
+
+    func test_healthCard_onlyForAPerformedSession() throws {
+        let f = try make()
+        XCTAssertTrue(WorkoutMetricsVisibility.shows(for: f.done))
+        XCTAssertFalse(WorkoutMetricsVisibility.shows(for: f.empty))
+    }
+}

@@ -170,6 +170,11 @@ final class Session {
     /// At least one set was logged (reps recorded), on any lift. A skipped set is not a logged one.
     var hasLoggedSet: Bool { items.contains { $0.actualReps.contains { $0 > 0 } } }
 
+    /// Completed with at least one logged set: the ONE test for counting sessions and for comparing with an earlier one. A session
+    /// completed with every set skipped (stored by earlier versions; Finish skips it now) is history, not a workout.
+    /// `SessionRecord.isPerformed` (analytics) and `SessionBackupDTO.isPerformed` (a backup file) are the same test.
+    var isPerformed: Bool { status == .completed && hasLoggedSet }
+
     /// The reasons as the enum, in stored order. An unknown raw value (a reason written by a newer build) is ignored here and kept in `readinessReasonsRaw`,
     /// so it never crashes a read, fails a restore, or is lost on the next export.
     var readinessReasons: [ReadinessReason] { (readinessReasonsRaw ?? []).compactMap(ReadinessReason.init(rawValue:)) }

@@ -545,10 +545,10 @@ struct LastLetterPerformance: Equatable {
 
 enum LastSameLetterPerformance {
 
-    /// The one slot filter: completed, not `session` itself, earlier, same block, same trimmed dayLabel. The card line (`find`)
+    /// The one slot filter: performed (completed with a logged set), not `session` itself, earlier, same block, same trimmed dayLabel. The card line (`find`)
     /// and the recap comparison (`lastSession`) both use it.
     static func isEarlierCompletedSameSlot(_ candidate: Session, of session: Session, mesoID: PersistentIdentifier?, day: String) -> Bool {
-        candidate.status == .completed
+        candidate.isPerformed
             && candidate.countsAsPerformance
             && candidate.persistentModelID != session.persistentModelID
             && candidate.date < session.date
@@ -944,6 +944,7 @@ struct SessionRecapComparison: Equatable {
         calendar: Calendar = .current
     ) -> SessionRecapComparison? {
         guard session.countsAsPerformance else { return nil }   // a reduced session is compared with nothing
+        guard session.hasLoggedSet else { return nil }          // nor is one with nothing logged
         guard let (last, wave) = LastSameLetterPerformance.lastSession(for: session, allSessions: allSessions) else { return nil }
 
         var lines: [Line] = []

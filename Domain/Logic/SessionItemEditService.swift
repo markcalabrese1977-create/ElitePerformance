@@ -2409,7 +2409,7 @@ extension SessionItemEditService {
             return l
         }
         var completedDays: [PersistentIdentifier: [String: [Date]]] = [:]       // block -> label -> day of each completion
-        for c in sessions where c.status == .completed {
+        for c in sessions where c.isPerformed {
             guard let block = c.meso?.persistentModelID, let l = label(c) else { continue }
             completedDays[block, default: [:]][l, default: []].append(calendar.startOfDay(for: c.completedAt ?? c.date))
         }

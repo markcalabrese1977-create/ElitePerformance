@@ -329,7 +329,7 @@ enum MesoPerformanceAnalyzer {
         }
         func isBW(_ item: SessionItem) -> Bool { ExerciseCatalog.isBodyweight(exerciseId: item.exerciseId) }
         let completedSessions = meso.sessions
-            .filter { $0.status == .completed }
+            .filter(\.isPerformed)
             .sorted { $0.date < $1.date }
 
         guard !completedSessions.isEmpty else { return nil }

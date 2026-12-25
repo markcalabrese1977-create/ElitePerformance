@@ -67,7 +67,7 @@ struct MesoHeader: Equatable {
     static func compute(
         name: String, totalWeeks: Int?,
         sessions: [(date: Date, plannedDate: Date?, status: SessionStatus, weekIndex: Int)],
-        now: Date = Date(), calendar: Calendar = .current
+        completed: Int? = nil, now: Date = Date(), calendar: Calendar = .current
     ) -> MesoHeader {
         let today = calendar.startOfDay(for: now)
         let endOfToday = calendar.date(byAdding: .day, value: 1, to: today)!
@@ -78,6 +78,15 @@ struct MesoHeader: Equatable {
         let due = sessions.filter { $0.status == .completed || ($0.plannedDate ?? $0.date) < endOfToday }
         return MesoHeader(
             name: name, currentWeek: min(week, max(totalWeeks ?? maxWeek, 1)), totalWeeks: max(totalWeeks ?? maxWeek, 1),
-            completed: sessions.filter { $0.status == .completed }.count, planned: due.count)
+            completed: completed ?? sessions.filter { $0.status == .completed }.count, planned: due.count)
+    }
+
+    /// The header of a stored block. Its completed count is of performed sessions (`Session.isPerformed`); one completed with nothing
+    /// logged still counts as due.
+    static func of(_ meso: MesoBlock, now: Date = Date(), calendar: Calendar = .current) -> MesoHeader {
+        compute(
+            name: meso.name, totalWeeks: meso.totalWeeks,
+            sessions: meso.sessions.map { ($0.date, $0.plannedDate, $0.status, $0.weekIndex) },
+            completed: meso.sessions.filter(\.isPerformed).count, now: now, calendar: calendar)
     }
 }

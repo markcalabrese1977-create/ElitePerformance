@@ -48,16 +48,12 @@ struct MesoSummaryView: View {
 
     /// The one "Week N of M · K sessions left (last <date>)" line, shared by the narrative and the What's next? card.
     private func statusLine(_ r: MesoRemaining) -> String? {
-        let h = MesoHeader.compute(
-            name: meso.name, totalWeeks: meso.totalWeeks,
-            sessions: meso.sessions.map { ($0.date, $0.plannedDate, $0.status, $0.weekIndex) })
+        let h = MesoHeader.of(meso)
         return r.statusLine(week: h.currentWeek, totalWeeks: h.totalWeeks)
     }
 
     private var headerLine: String {
-        let h = MesoHeader.compute(
-            name: meso.name, totalWeeks: meso.totalWeeks,
-            sessions: meso.sessions.map { ($0.date, $0.plannedDate, $0.status, $0.weekIndex) })
+        let h = MesoHeader.of(meso)
         return "\(h.weekText) · \(h.sessionsText)"
     }
 
@@ -912,9 +908,7 @@ struct MesoSummaryView: View {
     /// While planned sessions remain before the final week there is no verdict yet, only how long is left.
     private func nextBlockHeadline(_ analysis: MesoAnalysis) -> String {
         if meso.status == .active, let r = remaining {
-            let h = MesoHeader.compute(
-                name: meso.name, totalWeeks: meso.totalWeeks,
-                sessions: meso.sessions.map { ($0.date, $0.plannedDate, $0.status, $0.weekIndex) })
+            let h = MesoHeader.of(meso)
             if let text = r.cardHeadline(week: h.currentWeek, totalWeeks: h.totalWeeks, finalWeekGuidance: nextBlockRecommendationText(analysis)) {
                 return text
             }

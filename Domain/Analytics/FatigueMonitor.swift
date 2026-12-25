@@ -274,7 +274,7 @@ enum FatigueMonitor {
         var floor = windowStart
         if policy.resetAfterDeload,
            let deloaded = snapshot.sessions
-            .filter({ $0.status == .completed && !$0.isMaintenance && ($0.isDeloadWeek || $0.isInsertedDeload) && $0.date <= asOf })
+            .filter({ $0.isPerformed && !$0.isMaintenance && ($0.isDeloadWeek || $0.isInsertedDeload) && $0.date <= asOf })
             .map(\.date).max() {
             floor = max(floor, deloaded)
         }
@@ -348,7 +348,7 @@ enum FatigueMonitor {
             overrideDates[r.exerciseId, default: []].append(r.sessionDate)
         }
         let deloadDates = snapshot.sessions
-            .filter { $0.status == .completed && $0.date <= asOf && ($0.isDeloadWeek || $0.isInsertedDeload || $0.isMaintenance) }.map(\.date)
+            .filter { $0.isPerformed && $0.date <= asOf && ($0.isDeloadWeek || $0.isInsertedDeload || $0.isMaintenance) }.map(\.date)
 
         func meanReps(_ e: Exposure) -> Double? {
             let reps = e.sets.filter { $0.load >= e.heaviestLoad - tol }.map(\.reps)
@@ -393,10 +393,10 @@ enum FatigueMonitor {
 
     private static func missed(_ sessions: [SessionRecord], policy: FatiguePolicy, asOf: Date) -> [FatigueSignal] {
         var lastDone: [String: Date] = [:]
-        for s in sessions where s.status == .completed { lastDone[s.mesoKey] = max(lastDone[s.mesoKey] ?? .distantPast, s.date) }
+        for s in sessions where s.isPerformed { lastDone[s.mesoKey] = max(lastDone[s.mesoKey] ?? .distantPast, s.date) }
         struct Miss { let at: Date; let label: String }
         var misses: [Miss] = []
-        for s in sessions where s.isRegularTraining && s.status != .completed {
+        for s in sessions where s.isRegularTraining && !s.isPerformed {
             // Only a date recorded at creation is a schedule; a derived (backfilled) one is never read as a miss.
             guard s.plannedDateIsExact, let planned = s.plannedDate else { continue }
             let dueAt = planned.addingTimeInterval(Double(policy.missedGraceDays) * 86_400)
