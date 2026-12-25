@@ -102,6 +102,15 @@ struct StartNextMesoModel {
         return "\(n) planned session\(n == 1 ? "" : "s") removed from \"\(plan.oldMeso.name)\""
     }
 
+    /// Under "End this meso now". The sessions go as soon as the new meso is created, whatever its start date, so with the toggle on and a
+    /// later start it also says that the days until then are empty.
+    var endNowText: String {
+        let n = remainingSessions.count, cal = Calendar.current
+        let text = "\"\(meso.name)\" still has \(n) planned session\(n == 1 ? "" : "s"). Ending it removes them; finished sessions stay."
+        guard effectiveEndNow, cal.startOfDay(for: startDate) > cal.startOfDay(for: now) else { return text }
+        return text + " Nothing is planned between now and \(startDate.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day()))."
+    }
+
     struct CollisionRow: Equatable {
         let date: Date
         let newSession: String
@@ -248,7 +257,7 @@ struct StartNextMesoFlow: View {
                             }
                         }
                     } footer: {
-                        Text("\"\(meso.name)\" still has \(remaining.count) planned session\(remaining.count == 1 ? "" : "s"). Ending it removes them; finished sessions stay.")
+                        Text(model.endNowText)
                     }
                 }
 

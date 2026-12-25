@@ -1015,6 +1015,23 @@ final class NextMesoProgramSessionsTests: XCTestCase {
         XCTAssertEqual(try Svc.startNextMeso(p, in: ctx).sessionsCreated, 5)
     }
 
+    /// Ending the meso removes its sessions at once, so a later start leaves empty days: the confirmation says so.
+    func test_endThisMesoNow_withALaterStart_saysNothingIsPlannedUntilThen() throws {
+        let (ctx, meso) = try makeBlock(indexed: true)
+        let day = date(2026, 9, 14, 20)
+        let left = Session(date: date(2026, 9, 25), status: .planned, weekIndex: 3, dayLabel: "Upper", items: []); left.meso = meso; ctx.insert(left)
+        func text(_ start: Date, on: Bool = true) -> String { StartNextMesoModel(meso: meso, context: ctx, now: day, startDate: start, endOldMesoNow: on).endNowText }
+        let base = "\"\(meso.name)\" still has 1 planned session. Ending it removes them; finished sessions stay."
+        let monday = date(2026, 9, 28).formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day())
+        XCTAssertEqual(text(date(2026, 9, 28)), base + " Nothing is planned between now and \(monday).")
+        XCTAssertTrue(text(date(2026, 9, 15)).contains("Nothing is planned"), "tomorrow is after today")
+        XCTAssertEqual(text(date(2026, 9, 14)), base, "starting today leaves no gap")
+        XCTAssertEqual(text(date(2026, 9, 14, 23)), base, "later the same day is still today")
+        XCTAssertEqual(text(date(2026, 9, 28), on: false), base, "nothing is removed while the toggle is off")
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        XCTAssertTrue(try String(contentsOf: root.appendingPathComponent("Features/Home/StartNextMesoFlow.swift"), encoding: .utf8).contains("Text(model.endNowText)"), "the screen shows it")
+    }
+
     /// Angela's Dec 15 backup: two added sessions shared their weekday with a program day, so every start date was refused.
     func test_angelaDec15_startsOnItsDefaultDate_with50Sessions() throws {
         let (ctx, meso) = try backup("EP_ANGELA_1215")
