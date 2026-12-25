@@ -103,6 +103,7 @@ enum MaintenanceProgramSeeder {
             totalWeeks: totalWeeks,
             isMaintenance: true
         )
+        mesoBlock.dayGaps = TrainingDayGaps.gaps(dates: sessionDates, daysPerWeek: daysPerWeek, calendar: calendar)
         context.insert(mesoBlock)
 
         // 7) Seed sessions using deload wave prescription for every week
@@ -229,6 +230,7 @@ enum MaintenanceProgramSeeder {
             totalWeeks: totalWeeks,
             isMaintenance: true
         )
+        mesoBlock.dayGaps = TrainingDayGaps.gaps(dates: sessionDates, daysPerWeek: daysPerWeek, calendar: calendar)
         context.insert(mesoBlock)
 
         // 6) Seed sessions — same maintenance prescription every week

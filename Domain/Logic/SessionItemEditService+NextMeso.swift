@@ -591,6 +591,11 @@ extension SessionItemEditService {
         )
         block.previousMesoId = old.id
         block.scheduledDeload = old.scheduledDeload
+        // Each day type sits on one weekday all block long (verified below), so the weekdays in order from the first session are the pattern.
+        let newDays = live.sessions.sorted { $0.date < $1.date }.map { calendar.component(.weekday, from: $0.date) }
+        if let first = newDays.first {
+            block.dayGaps = TrainingDayGaps.gaps(weekdays: Set(newDays).sorted { ($0 - first + 7) % 7 < ($1 - first + 7) % 7 })
+        }
         context.insert(block)
         newMeso = block
         for sp in live.sessions {
