@@ -206,10 +206,10 @@ extension SessionItemEditService {
         NoteFields(intensifier: i.intensifierNotes, prescription: i.prescriptionNotes).displayed
     }
 
-    /// Sessions of `meso` dated today or later that are not finished: what an unfinished meso still has ahead of it.
+    /// Sessions of `meso` dated today or later that are not finished or skipped: what an unfinished meso still has ahead of it.
     static func remainingSessions(of meso: MesoBlock, now: Date = Date(), calendar: Calendar = .current) -> [Session] {
         let startOfToday = calendar.startOfDay(for: now)
-        return meso.sessions.filter { $0.status != .completed && $0.date >= startOfToday }
+        return meso.sessions.filter { $0.status != .completed && $0.skippedAt == nil && $0.date >= startOfToday }
     }
 
     /// The day after the meso's last session, at the start of its day; nil for a meso with no sessions.
@@ -259,7 +259,7 @@ extension SessionItemEditService {
         var refusals: [NextMesoRefusal] = []
 
         let remaining = remainingSessions(of: meso, now: now, calendar: cal)
-        let toDelete = endOldMesoNow ? all.filter { $0.status == .planned && $0.date >= startOfToday && SessionEditSafety.isSafeToModify($0) } : []
+        let toDelete = endOldMesoNow ? all.filter { $0.status == .planned && $0.skippedAt == nil && $0.date >= startOfToday && SessionEditSafety.isSafeToModify($0) } : []
 
         func plan(sessions: [NextMesoSession] = [], weeks: Int = 0, collisions: [NextMesoCollision] = []) -> NextMesoPlan {
             var built = NextMesoPlan(oldMeso: meso, name: name, startDate: startDay, endOldMesoNow: endOldMesoNow,

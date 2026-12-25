@@ -1810,10 +1810,10 @@ extension SessionItemEditService {
         guard targetDay >= today else { return plan(refusal: .targetInPast) }
         guard SessionEditSafety.isSafeToModify(session) else { return plan(refusal: .unsafeSession) }
 
-        // Every other session, any block and any status.
+        // Every other session, any block and any status. A skipped one takes no day: nothing is trained on it, and it keeps its date.
         var seen = Set<PersistentIdentifier>()
         let others = (((try? context.fetch(FetchDescriptor<Session>())) ?? []) + meso.sessions)
-            .filter { $0 !== session && seen.insert($0.persistentModelID).inserted }
+            .filter { $0 !== session && $0.skippedAt == nil && seen.insert($0.persistentModelID).inserted }
         let byDay = Dictionary(grouping: others, by: { calendar.startOfDay(for: $0.date) })
 
         let daysToTarget = calendar.dateComponents([.day], from: calendar.startOfDay(for: session.date), to: targetDay).day ?? 0
@@ -1866,7 +1866,7 @@ extension SessionItemEditService {
         }
         if meso.sessions.contains(where: { $0.status == .inProgress }) { return empty(.sessionInProgress) }
         // Today's session in THIS block; sessions of any other block are never candidates.
-        guard let session = meso.sessions.filter({ calendar.startOfDay(for: $0.date) == today && $0.status == .planned })
+        guard let session = meso.sessions.filter({ calendar.startOfDay(for: $0.date) == today && $0.status == .planned && $0.skippedAt == nil })
             .min(by: { ($0.date, $0.programIndex ?? 0) < ($1.date, $1.programIndex ?? 0) })
         else { return empty(.nothingToMove) }
         return planSlide(session, on: tomorrow, context: context, now: now)
@@ -1935,7 +1935,7 @@ extension SessionItemEditService {
             }
         }
         if calendar.startOfDay(for: placed.date) != live.targetDay { problems.append("the session is not on the chosen day") }
-        let afterAll = everySession()
+        let afterAll = everySession().filter { $0.skippedAt == nil }
         let perDay = Dictionary(grouping: afterAll, by: { calendar.startOfDay(for: $0.date) })
         for move in live.moves {
             let d = calendar.startOfDay(for: move.session.date)
@@ -2446,7 +2446,7 @@ extension SessionItemEditService {
         try context.save()
     }
 
-    /// The skip of a session whose sets were skipped one by one (Finish with nothing logged): the session goes back to what Skip leaves,
+    /// "Skip session" on Today, and Finish with every set skipped one by one: the session is what Skip leaves,
     /// planned on its planned date, with `skippedAt`. The skipped rows are unlogged again, except the ones skipped for pain: those keep
     /// their mark and reason, which hold the next load (`PlaceholderRefresh`). No history row, Health link or carry-forward.
     /// Nothing happens when a set was logged or the session is completed.
@@ -2467,7 +2467,7 @@ extension SessionItemEditService {
             }
         }
         session.status = .planned
-        session.date = session.plannedDate ?? session.date
+        if session.completedAt != nil { session.date = session.plannedDate ?? session.date }     // the last skipped row had stamped the time on it
         session.completedAt = nil
         session.startedAt = nil
         session.skippedAt = now

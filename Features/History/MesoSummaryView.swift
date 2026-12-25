@@ -125,7 +125,7 @@ struct MesoSummaryView: View {
             }
             .onAppear {
                             buildAnalysis()
-                            let r = MesoRemaining.compute(sessions: meso.sessions.map { ($0.date, $0.status) })
+                            let r = MesoRemaining.of(meso)
                             remaining = r
                             // an unfinished active meso: the next block starts the day after its last planned session
                             if meso.status == .active, !r.isFinalWeekOrOver { mesoStartDate = r.defaultStart }

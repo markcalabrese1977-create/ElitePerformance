@@ -309,3 +309,98 @@ final class PerformedSessionTests: SkipSessionTestCase {
         XCTAssertFalse(WorkoutMetricsVisibility.shows(for: f.empty))
     }
 }
+
+// MARK: - "Skip session" for today's session
+
+/// Upper A was due yesterday (Dec 17), Push A is today (Dec 18), Pull A tomorrow and Legs A next week.
+@MainActor
+final class SkipTodayTests: SkipSessionTestCase {
+    private struct Fixture { let ctx: ModelContext, block: MesoBlock, missed: Session, today: Session, tomorrow: Session, later: Session }
+
+    private func make() throws -> Fixture {
+        let ctx = try context(), b = block(ctx)
+        let f = Fixture(ctx: ctx, block: b,
+                        missed: session(ctx, b, at(12, 17, 5), item()),
+                        today: session(ctx, b, at(12, 18, 5), label: "Push A", item(id: "overhead_press")),
+                        tomorrow: session(ctx, b, at(12, 19, 5), label: "Pull A", item(id: "barbell_row")),
+                        later: session(ctx, b, at(12, 23, 5), week: 2, label: "Legs A", item(id: "back_squat")))
+        try ctx.save()
+        pin(at(12, 18, 8))
+        return f
+    }
+    private var now: Date { at(12, 18, 8) }
+    private func skip(_ f: Fixture) throws { try SessionItemEditService.skipUnlogged(f.today, now: now, in: f.ctx) }
+
+    func test_offeredOnlyWhileNothingIsLogged() throws {
+        let f = try make()
+        XCTAssertTrue(TodaySessions.canSkip(f.today))
+        let vm = SessionScreenViewModel(session: f.today), id = vm.exercises[0].id
+        vm.skipSet(exerciseID: id, setIndex: 1, context: f.ctx)
+        XCTAssertTrue(TodaySessions.canSkip(f.today), "a skipped set is not a logged one")
+        vm.updateActualLoad(exerciseID: id, setIndex: 2, text: "100")
+        vm.updateActualReps(exerciseID: id, setIndex: 2, text: "8")
+        vm.handleSetLogged(exerciseID: id, setIndex: 2, context: f.ctx)
+        XCTAssertFalse(TodaySessions.canSkip(f.today))
+        try skip(f)
+        XCTAssertNil(f.today.skippedAt, "and the skip itself refuses")
+    }
+
+    func test_skip_leavesTheSessionOnItsDay_andTodayMovesOn() throws {
+        let f = try make()
+        f.today.plannedDate = at(12, 16, 5)          // a date that differs from the day it is on: nothing stamped it, so it stays
+        try skip(f)
+        XCTAssertEqual(f.today.skippedAt, now)
+        XCTAssertEqual(f.today.status, .planned)
+        XCTAssertEqual(f.today.date, at(12, 18, 5))
+        XCTAssertFalse(TodaySessions.canSkip(f.today))
+        XCTAssertNil(TodaySessions.today(f.block.sessions, now: now))
+        XCTAssertTrue(TodaySessions.next(f.block.sessions, now: now) === f.tomorrow)
+        XCTAssertFalse(ProgramListSessions.activeBlockFuture(f.block.sessions, now: now).contains { $0 === f.today }, "off the Program tab's list too")
+    }
+
+    func test_sessionsLeft_andTheCurrentWeek_leaveItOut_dueKeepsIt() throws {
+        let f = try make()
+        XCTAssertEqual(MesoRemaining.of(f.block, now: now).remainingSessions, 3, "control")
+        try skip(f)
+        XCTAssertEqual(MesoRemaining.of(f.block, now: now).remainingSessions, 2)
+        XCTAssertEqual(MesoHeader.of(f.block, now: now).sessionsText, "0/2 sessions", "yesterday's and today's were due")
+        f.tomorrow.skippedAt = now
+        XCTAssertEqual(MesoHeader.of(f.block, now: now).currentWeek, 2, "the next session to do is in week 2")
+    }
+
+    func test_doToday_usesTheDay_andLeavesTheSkippedSessionWhereItIs() throws {
+        let f = try make()
+        XCTAssertEqual(SessionItemEditService.planPlaceOverdue(f.missed, on: now, context: f.ctx, now: now).moves.count, 3, "control: it would push today's and tomorrow's")
+        try skip(f)
+        let plan = SessionItemEditService.planPlaceOverdue(f.missed, on: now, context: f.ctx, now: now)
+        XCTAssertNil(plan.refusal)
+        XCTAssertEqual(plan.moves.count, 1, "the day is free")
+        try SessionItemEditService.applySlide(plan, in: f.ctx)
+        XCTAssertEqual(f.missed.date, at(12, 18, 5))
+        XCTAssertEqual(f.today.date, at(12, 18, 5), "the skipped session keeps its day")
+        XCTAssertEqual(f.tomorrow.date, at(12, 19, 5))
+        XCTAssertTrue(TodaySessions.today(f.block.sessions, now: now) === f.missed)
+    }
+
+    func test_restToday_movesTheSessionToDo_notTheSkippedOne() throws {
+        let f = try make()
+        f.missed.date = at(12, 18, 6); f.missed.plannedDate = at(12, 18, 6)       // a second session today, later than Push A
+        try skip(f)
+        XCTAssertTrue(SessionItemEditService.planRestToday(meso: f.block, context: f.ctx, now: now).session === f.missed)
+    }
+
+    /// Skipped for pain, the session keeps the mark; it still must not hold up the next block.
+    func test_startNextBlock_doesNotCountIt_norRemoveIt() throws {
+        let f = try make()
+        for s in [f.missed, f.tomorrow, f.later] { f.ctx.delete(s) }
+        let vm = SessionScreenViewModel(session: f.today)
+        vm.skipSet(exerciseID: vm.exercises[0].id, setIndex: 1, reason: .pain, context: f.ctx)
+        XCTAssertEqual(SessionItemEditService.remainingSessions(of: f.block, now: now).count, 1, "control")
+        try skip(f)
+        XCTAssertTrue(SessionEditSafety.hasLoggedData(f.today), "control: the pain mark is kept")
+        XCTAssertEqual(SessionItemEditService.remainingSessions(of: f.block, now: now).count, 0)
+        for s in f.block.sessions { s.items.forEach { $0.setFeedbackBySet = ["", "", ""]; $0.restPausePatternsBySet = ["", "", ""] } }
+        let plan = SessionItemEditService.planNextMeso(meso: f.block, name: "Next", startDate: at(12, 21), endOldMesoNow: true, context: f.ctx, now: now)
+        XCTAssertTrue(plan.sessionsToDelete.isEmpty, "a skipped session is history")
+    }
+}

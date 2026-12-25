@@ -64,6 +64,8 @@ struct TodayTabView: View {
     // A session missed in the last two days: Do today / Move / Skip.
     @State private var placing: OverdueRequest?
     @State private var skipping: Session?
+    /// Today's session, while "Skip session" asks.
+    @State private var skippingToday: Session?
     // Shown once, when the lifter never chose an effort mode and every RIR they recorded is 0.
     @State private var showEffortPrompt = false
     @State private var effortPromptShown = false
@@ -94,6 +96,8 @@ struct TodayTabView: View {
         guard let session = todaySession else { return false }
         return session.status == .planned && session.meso != nil
     }
+
+    private var canSkipToday: Bool { todaySession.map(TodaySessions.canSkip) ?? false }
 
     var body: some View {
         NavigationStack {
@@ -182,6 +186,17 @@ struct TodayTabView: View {
             .sheet(item: $placing) { request in
                 OverdueMoveFlow(request: request, onFinish: { placing = nil })
             }
+            .alert(NothingLoggedText.title, isPresented: Binding(get: { skippingToday != nil }, set: { if !$0 { skippingToday = nil } })) {
+                Button(NothingLoggedText.skip, role: .destructive) {
+                    if let s = skippingToday {
+                        do { try SessionItemEditService.skipUnlogged(s, in: context) } catch { print("Failed to skip the session: \(error)") }
+                    }
+                    skippingToday = nil
+                }
+                Button(NothingLoggedText.goBack, role: .cancel) { skippingToday = nil }
+            } message: {
+                Text(NothingLoggedText.message)
+            }
             .alert("Skip this session?", isPresented: Binding(get: { skipping != nil }, set: { if !$0 { skipping = nil } })) {
                 Button("Skip", role: .destructive) {
                     if let s = skipping { try? SessionItemEditService.skip(s, in: context) }
@@ -235,6 +250,24 @@ struct TodayTabView: View {
         }
     }
 
+    private func secondaryAction(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack {
+                Image(systemName: icon)
+                Text(title)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+            .font(.subheadline)
+            .foregroundColor(.secondary)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 8)
+            .background(Color(.systemGray6))
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+        }
+        .buttonStyle(.plain)
+    }
+
     // MARK: - Header / Up Next Card
 
     private var headerCard: some View {
@@ -274,22 +307,11 @@ struct TodayTabView: View {
                     .foregroundStyle(.secondary)
             }
 
-            if canRestToday {
-                Button {
-                    showRestToday = true
-                } label: {
-                    HStack {
-                        Image(systemName: "bed.double")
-                        Text("Rest today")
-                    }
-                    .font(.subheadline)
-                    .foregroundColor(.secondary)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8)
-                    .background(Color(.systemGray6))
-                    .clipShape(RoundedRectangle(cornerRadius: 10))
+            if canRestToday || canSkipToday {
+                HStack(spacing: 8) {
+                    if canRestToday { secondaryAction("Rest today", icon: "bed.double") { showRestToday = true } }
+                    if canSkipToday { secondaryAction(NothingLoggedText.skip, icon: "forward.end") { skippingToday = todaySession } }
                 }
-                .buttonStyle(.plain)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -665,6 +687,11 @@ enum TodaySessions {
         let todayStart = calendar.startOfDay(for: now)
         let todayEnd = calendar.date(byAdding: .day, value: 1, to: todayStart)!
         return visible(sessions, now: now, calendar: calendar).first { $0.date >= todayStart && $0.date < todayEnd }
+    }
+
+    /// "Skip session" is offered for today's session only while nothing is logged in it.
+    static func canSkip(_ session: Session) -> Bool {
+        session.status != .completed && session.skippedAt == nil && !session.hasLoggedSet
     }
 
     /// The first planned session after today, active block or scheduled: what "Next: Push A, Fri Dec 11" names.
