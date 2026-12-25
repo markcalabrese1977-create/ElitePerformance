@@ -49,6 +49,7 @@ enum BlockReschedule {
 
     enum Kind {
         case shift(Session, days: Int)
+        case restore(MesoBlock)
     }
 
     struct Plan {
@@ -151,6 +152,7 @@ enum BlockReschedule {
     private static func replan(_ p: Plan, context: ModelContext, calendar: Calendar) -> Plan {
         switch p.kind {
         case .shift(let session, let days): return planShift(session, days: days, context: context, now: p.now, calendar: calendar)
+        case .restore(let meso): return planRestore(meso, context: context, now: p.now, calendar: calendar)
         }
     }
 
