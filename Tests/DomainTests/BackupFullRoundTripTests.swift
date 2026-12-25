@@ -535,7 +535,9 @@ final class ImportSafetyTests: XCTestCase {
     func test_guard_aBackupExportedMomentsAgoFromTheSameDevice_isNotStale_evenWithFractionalSessionDates() throws {
         let (_, ctx) = try populated()
         // the store keeps sub-second dates; the exported file does not
-        let last = Session(date: Date(timeIntervalSince1970: 1_800_000_000.734), status: .completed, weekIndex: 1, dayLabel: "Z", items: [])
+        // one logged set: a completed session with nothing logged is not the "last completed" one
+        let done = SessionItem(order: 1, exerciseId: "bench_press", targetReps: 8, targetSets: 1, targetRIR: 2, suggestedLoad: 100, actualReps: [8], actualLoads: [100])
+        let last = Session(date: Date(timeIntervalSince1970: 1_800_000_000.734), status: .completed, weekIndex: 1, dayLabel: "Z", items: [done])
         last.id = UUID()
         ctx.insert(last); try ctx.save()
         let file = try fileOf(ctx); defer { try? FileManager.default.removeItem(at: file) }
