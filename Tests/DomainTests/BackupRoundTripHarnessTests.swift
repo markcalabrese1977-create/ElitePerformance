@@ -48,6 +48,7 @@ final class BackupRoundTripHarnessTests: XCTestCase {
         "mesoBlockIsMaintenanceBackfill.v1.completed",
         "prescribedSetsBackfill.v1.completed",
         "plannedDateBackfill.v1.completed",
+        "trainingDayGapsBackfill.v1.completed",
         "customExerciseIdRepairMigration.v1.completed",
         "sessionHistoryBlockBackfill.v1.completed",
         "exerciseNameSnapshotRepair.v6.completed",
@@ -690,9 +691,9 @@ final class OtherUsersStoreStartupTests: XCTestCase {
         XCTAssertEqual(registered, [
             "ExerciseNameSnapshotBackfill", "CanonicalExerciseIdMigration", "CustomExerciseDedupMigration", "SessionHistoryBlockBackfill",
             "MechanicalLoadRecoveryMigration", "CustomExerciseStoreMigration", "CustomExerciseUserDefaultsSyncRepair",
-            "MesoBlockIsMaintenanceBackfill", "BodyweightPhantomLoadMigration", "PrescribedSetsBackfill", "PlannedDateBackfill",
+            "MesoBlockIsMaintenanceBackfill", "BodyweightPhantomLoadMigration", "PrescribedSetsBackfill", "PlannedDateBackfill", "TrainingDayGapsBackfill",
             "LegacyExerciseNotesBackfill", "SessionHistoryExerciseOrderBackfill", "CustomExerciseCompoundBackfill", "RIRUnsetBackfill", "MesoStartDateResync", "CustomExerciseMergeBackfill", "LoadEverWrittenBackfill", "PlannedSetRepairBackfill", "UnfinishedSessionAutoFinish", "PlaceholderRefreshBackfill", "PrescriptionNoteProvenanceBackfill", "SessionHistoryExerciseOrphanCleanup"], "the registered list, in order")
-        XCTAssertEqual(registered.count, 23)
+        XCTAssertEqual(registered.count, 24)
         for launch in [firstLaunch, secondLaunch] {
             XCTAssertEqual(launch.count, registered.count, "exactly one line per backfill")
             for (line, name) in zip(launch, registered) {
