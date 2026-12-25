@@ -117,7 +117,7 @@ enum LastBlockComparison {
                 return Source(summary: s, blockName: s.blockName, isActive: true)
             }
         }
-        let others = snapshot.sessions.filter { $0.status == .completed && !$0.isMaintenance && $0.mesoKey != activeMesoKey && $0.mesoKey != "none" }
+        let others = snapshot.sessions.filter { $0.isPerformed && !$0.isMaintenance && $0.mesoKey != activeMesoKey && $0.mesoKey != "none" }
         guard let latest = others.max(by: { $0.date < $1.date }) else { return nil }
         let s = MuscleVolume.summary(snapshot: snapshot, customs: customs, profile: profile, asOf: asOf, mesoKey: latest.mesoKey, wholeBlock: true)
         guard s.averagedWeeks >= 1, !s.isEmpty else { return nil }

@@ -122,7 +122,7 @@ enum MuscleVolume {
 
     /// The block the lifter is in: the meso of the latest completed regular (non-maintenance) session.
     static func currentMesoKey(in snapshot: AnalyticsSnapshot) -> String? {
-        snapshot.sessions.filter { $0.status == .completed && !$0.isMaintenance }
+        snapshot.sessions.filter { $0.isPerformed && !$0.isMaintenance }
             .max { $0.date < $1.date }?.mesoKey
     }
 
@@ -166,12 +166,12 @@ enum MuscleVolume {
         // Schedule adherence per week, from the block's session records.
         for r in snapshot.sessions where r.date <= asOf || (r.plannedDate ?? r.date) <= asOf {
             if let mesoKey, r.mesoKey != mesoKey { continue }
-            if r.isMaintenance || (r.isInsertedDeload && r.status != .completed) { continue }
+            if r.isMaintenance || (r.isInsertedDeload && !r.isPerformed) { continue }
             let ws = FatigueMonitor.weekStart(r.plannedDate ?? r.date)
             guard byWeek[ws] != nil else { continue }
             var w = byWeek[ws]!
             w.plannedSessions += 1
-            if r.status == .completed { w.completedSessions += 1 }
+            if r.isPerformed { w.completedSessions += 1 }
             if r.isDeloadWeek || r.isInsertedDeload { w.hasDeload = true }
             byWeek[ws] = w
         }

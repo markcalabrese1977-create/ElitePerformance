@@ -48,7 +48,7 @@ struct ProgramPlanView: View {
         let today0 = Calendar.current.startOfDay(for: Date())
 
         return sessions.filter { session in
-            session.status != .completed &&
+            session.status != .completed && session.skippedAt == nil &&
             session.date >= today0
         }
     }
@@ -231,7 +231,7 @@ struct ProgramPlanView: View {
             }
             Button("Cancel", role: .cancel) { skippingMissed = nil }
         } message: {
-            Text("It stays in your history as missed, and still counts toward the missed-session check.")
+            Text(NothingLoggedText.message)
         }
         .sheet(isPresented: $showSameEveryWeek) {
             if let block = activeMesoBlock { SameEveryWeekFlow(meso: block, onFinish: { showSameEveryWeek = false }) }
@@ -685,12 +685,12 @@ enum ProgramListSessions {
         return sessions.filter { ScheduledBlockService.isReplaced($0, scheduledStart: start, calendar: calendar) }.count
     }
 
-    /// Unfinished sessions of the active block from today on, without the ones a scheduled block replaces.
+    /// Unfinished, not skipped sessions of the active block from today on, without the ones a scheduled block replaces.
     static func activeBlockFuture(_ sessions: [Session], now: Date = Date(), calendar: Calendar = .current) -> [Session] {
         let today0 = calendar.startOfDay(for: now)
         let start = ScheduledBlockService.scheduledStart(in: sessions, calendar: calendar)
         return sessions.filter { session in
-            session.status != .completed &&
+            session.status != .completed && session.skippedAt == nil &&
             session.date >= today0 &&
             session.meso?.status == .active &&
             !ScheduledBlockService.isReplaced(session, scheduledStart: start, calendar: calendar)

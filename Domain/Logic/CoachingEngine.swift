@@ -288,12 +288,12 @@ struct CoachingEngine {
 
     // MARK: - `.lifterLevel`: "ratings not informative" for the whole lifter
 
-    /// `.lifterLevel`: every compound rating in the last 2 completed sessions up to `session` (at least 6 rated working sets) is 0. Reads the RAW
+    /// `.lifterLevel`: every compound rating in the last 2 performed sessions up to `session` (at least 6 rated working sets) is 0. Reads the RAW
     /// ratings (so a non-zero one clears it at once); false when effort tracking is Off (nothing to ignore).
     static func lifterRatingsUninformative(asOf session: Session?, allSessions: [Session], policy: CoachingPolicy) -> Bool {
         guard policy.uninformativeRule == .lifterLevel, EffortTracking.mode != .off, let session else { return false }
         let recent = allSessions
-            .filter { ($0 === session || ($0.status == .completed && $0.countsAsPerformance)) && $0.date <= session.date }
+            .filter { $0.hasLoggedSet && ($0 === session || ($0.isPerformed && $0.countsAsPerformance)) && $0.date <= session.date }
             .sorted { $0.date > $1.date }.prefix(2)
         var rated = 0
         for s in recent {
@@ -320,7 +320,7 @@ struct CoachingEngine {
     /// Non-nil only for the session at which the lifter-level mark first holds (no earlier completed session had it).
     static func lifterNoteDue(asOf session: Session?, allSessions: [Session], policy: CoachingPolicy, mode: EffortMode = EffortTracking.mode) -> String? {
         guard mode != .off, let session, lifterRatingsUninformative(asOf: session, allSessions: allSessions, policy: policy) else { return nil }
-        for s in allSessions where s !== session && s.status == .completed && s.countsAsPerformance && s.date < session.date {
+        for s in allSessions where s !== session && s.isPerformed && s.countsAsPerformance && s.date < session.date {
             if lifterRatingsUninformative(asOf: s, allSessions: allSessions, policy: policy) { return nil }
         }
         return lifterNote(mode: mode)
@@ -382,6 +382,12 @@ struct CoachingEngine {
         }
         let tail = parts.isEmpty ? "" : " (\(parts.joined(separator: ", ")))"
         return "ℹ️ \(logged) of \(planned) planned sets logged\(tail)\(ending.map { " — \($0)" } ?? "")."
+    }
+
+    /// The short-item note of an item with no logged set ("ℹ️ 0 of 4 planned sets logged (4 skipped)…"), whatever its ending.
+    static func isNothingLoggedNote(_ note: String?) -> Bool {
+        guard let note else { return false }
+        return note.hasPrefix("ℹ️ 0 of ") && note.contains(" planned sets logged")
     }
 
     static let shortItemReducedEnding = "reduced session, your plan is unchanged"

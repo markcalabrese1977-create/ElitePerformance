@@ -8,6 +8,8 @@ struct BackupContentSummary: Equatable {
     var exportedAt: Date?
     var sessions: Int
     var completedSessions: Int
+    /// The last session completed with at least one logged set (`Session.isPerformed`). `completedSessions` stays a count of what is stored:
+    /// it is compared with the count kept by earlier versions (`DataSentinel`) to notice lost data.
     var lastCompletedDate: Date?
     var sessionHistory: Int
     var customExercises: Int
@@ -39,9 +41,9 @@ struct BackupContentSummary: Equatable {
         let completed = snap.sessions.filter { $0.statusRaw == SessionStatus.completed.rawValue }
         return BackupContentSummary(
             exportedAt: snap.exportedAt, sessions: snap.sessions.count, completedSessions: completed.count,
-            lastCompletedDate: completed.map(\.date).max(), sessionHistory: snap.sessionHistory.count,
+            lastCompletedDate: completed.filter(\.isPerformed).map(\.date).max(), sessionHistory: snap.sessionHistory.count,
             customExercises: snap.customExercises.count, mesoBlocks: snap.mesoBlocks.count,
-            lastCompletedSessionId: completed.max(by: { $0.date < $1.date })?.id,
+            lastCompletedSessionId: completed.filter(\.isPerformed).max(by: { $0.date < $1.date })?.id,
             completedSessionIds: Set(completed.compactMap(\.id)),
             buildIdentity: snap.metadata?.summaryText,
             fileSchemaVersion: snap.metadata?.schemaVersion ?? (snap.version > 1 ? snap.version : nil))
@@ -52,12 +54,17 @@ struct BackupContentSummary: Equatable {
         let completed = sessions.filter { $0.status == .completed }
         return BackupContentSummary(
             exportedAt: nil, sessions: sessions.count, completedSessions: completed.count,
-            lastCompletedDate: completed.map(\.date).max(),
+            lastCompletedDate: completed.filter(\.isPerformed).map(\.date).max(),
             sessionHistory: try context.fetchCount(FetchDescriptor<SessionHistory>()),
             customExercises: try context.fetchCount(FetchDescriptor<CustomExercise>()),
             mesoBlocks: try context.fetchCount(FetchDescriptor<MesoBlock>()),
-            lastCompletedSessionId: completed.max(by: { $0.date < $1.date })?.id)
+            lastCompletedSessionId: completed.filter(\.isPerformed).max(by: { $0.date < $1.date })?.id)
     }
+}
+
+extension SessionBackupDTO {
+    /// The same test as `Session.isPerformed`, on a backup file's session.
+    var isPerformed: Bool { statusRaw == SessionStatus.completed.rawValue && items.contains { $0.actualReps.contains { $0 > 0 } } }
 }
 
 struct PreImportSnapshot: Equatable {

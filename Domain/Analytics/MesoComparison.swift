@@ -243,7 +243,7 @@ enum MesoComparer {
 
         func adherence(_ key: String) -> AdherenceStat {
             let rs = snapshot.sessions.filter { $0.mesoKey == key && !$0.isMaintenance && (($0.plannedDate ?? $0.date) <= asOf) }
-            return AdherenceStat(completed: rs.filter { $0.status == .completed }.count, planned: rs.count)
+            return AdherenceStat(completed: rs.filter(\.isPerformed).count, planned: rs.count)
         }
 
         var notes = NextBlockNotes()

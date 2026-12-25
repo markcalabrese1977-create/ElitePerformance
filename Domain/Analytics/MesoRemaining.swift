@@ -30,6 +30,11 @@ struct MesoRemaining: Equatable {
             remainingSessions: left.count, lastPlannedDate: last, weeksRemaining: weeks, isFinalWeekOrOver: final,
             defaultStart: final ? tomorrow : calendar.date(byAdding: .day, value: 1, to: last)!)
     }
+
+    /// How much of a stored block is left. A skipped session is not left to do.
+    static func of(_ meso: MesoBlock, now: Date = Date(), calendar: Calendar = .current) -> MesoRemaining {
+        compute(sessions: meso.sessions.filter { $0.skippedAt == nil }.map { ($0.date, $0.status) }, now: now, calendar: calendar)
+    }
 }
 
 extension MesoRemaining {
@@ -67,17 +72,28 @@ struct MesoHeader: Equatable {
     static func compute(
         name: String, totalWeeks: Int?,
         sessions: [(date: Date, plannedDate: Date?, status: SessionStatus, weekIndex: Int)],
-        now: Date = Date(), calendar: Calendar = .current
+        completed: Int? = nil, open: [(date: Date, weekIndex: Int)]? = nil, now: Date = Date(), calendar: Calendar = .current
     ) -> MesoHeader {
         let today = calendar.startOfDay(for: now)
         let endOfToday = calendar.date(byAdding: .day, value: 1, to: today)!
         let maxWeek = sessions.map(\.weekIndex).max() ?? 1
-        let upcoming = sessions.filter { $0.status != .completed && calendar.startOfDay(for: $0.date) >= today }
+        let upcoming = (open ?? sessions.filter { $0.status != .completed }.map { ($0.date, $0.weekIndex) })
+            .filter { calendar.startOfDay(for: $0.date) >= today }
             .min { $0.date < $1.date }
         let week = upcoming?.weekIndex ?? maxWeek
         let due = sessions.filter { $0.status == .completed || ($0.plannedDate ?? $0.date) < endOfToday }
         return MesoHeader(
             name: name, currentWeek: min(week, max(totalWeeks ?? maxWeek, 1)), totalWeeks: max(totalWeeks ?? maxWeek, 1),
-            completed: sessions.filter { $0.status == .completed }.count, planned: due.count)
+            completed: completed ?? sessions.filter { $0.status == .completed }.count, planned: due.count)
+    }
+
+    /// The header of a stored block. Its completed count is of performed sessions (`Session.isPerformed`); one completed with nothing
+    /// logged, or skipped, still counts as due; a skipped one is not the session the lifter is at.
+    static func of(_ meso: MesoBlock, now: Date = Date(), calendar: Calendar = .current) -> MesoHeader {
+        compute(
+            name: meso.name, totalWeeks: meso.totalWeeks,
+            sessions: meso.sessions.map { ($0.date, $0.plannedDate, $0.status, $0.weekIndex) },
+            completed: meso.sessions.filter(\.isPerformed).count,
+            open: meso.sessions.filter { $0.status != .completed && $0.skippedAt == nil }.map { ($0.date, $0.weekIndex) }, now: now, calendar: calendar)
     }
 }

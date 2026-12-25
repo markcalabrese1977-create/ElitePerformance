@@ -266,6 +266,12 @@ private struct HistoryExerciseDetail: Identifiable {
 
 // MARK: - Day Detail
 
+/// Whether a session's page shows the "Workout metrics" (Health) card: only for a performed session. One completed with nothing logged has
+/// no workout behind its numbers, and nothing to link.
+enum WorkoutMetricsVisibility {
+    static func shows(for session: Session) -> Bool { session.isPerformed }
+}
+
 private struct HistoryDayDetailView: View {
     @Environment(\.loadUnit) private var unit
     @Environment(\.modelContext) private var context
@@ -279,7 +285,7 @@ private struct HistoryDayDetailView: View {
 
     /// "vs last time" against the last same-wave session (display only; nil hides the card).
     private var comparison: SessionRecapComparison? {
-        guard let s = sourceSession, s.status == .completed else { return nil }
+        guard let s = sourceSession, s.isPerformed else { return nil }
         let all = (try? context.fetch(FetchDescriptor<Session>())) ?? []
         let custom = (try? context.fetch(FetchDescriptor<CustomExercise>())) ?? []
         return SessionRecapComparison.make(for: s, allSessions: all, customExercises: custom, unit: unit)
@@ -592,7 +598,7 @@ private struct HistoryDayDetailView: View {
 
     @ViewBuilder
     private var workoutMetricsCard: some View {
-        if let s = sourceSession {
+        if let s = sourceSession, WorkoutMetricsVisibility.shows(for: s) {
             if s.hkWorkoutUUID == nil {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Workout metrics").font(.headline)

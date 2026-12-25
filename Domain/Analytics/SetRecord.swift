@@ -38,6 +38,11 @@ struct SessionRecord: Equatable {
     /// The lifts this session prescribes (canonical id + wave letter), whatever its status. Used to tell whether a lift is
     /// still programmed in the rest of a block.
     var prescribedLifts: [PrescribedLift] = []
+    /// `Session.hasLoggedSet`.
+    var hasLoggedSet: Bool = true
+
+    /// The same test as `Session.isPerformed`.
+    var isPerformed: Bool { status == .completed && hasLoggedSet }
 
     /// A session whose numbers describe normal training: not a deload, not maintenance.
     var isRegularTraining: Bool { !isDeloadWeek && !isInsertedDeload && !isMaintenance }
@@ -199,7 +204,8 @@ enum SetRecordBuilder {
                         exerciseId: ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId),
                         letter: letterOf($0) ?? ($0.waveRaw?.lowercased() == "deload" ? "" : (sessionLetter ?? "")),
                         sets: $0.targetSets)
-                }
+                },
+                hasLoggedSet: session.hasLoggedSet
             ))
 
             for item in session.items {

@@ -1,0 +1,417 @@
+import XCTest
+import SwiftData
+@testable import ElitePerformance
+
+/// A block of "Upper A" sessions a week apart, one lift each, on a pinned clock (Fri Dec 18, 2026, 18:00).
+@MainActor
+class SkipSessionTestCase: XCTestCase {
+    var keep: [ModelContainer] = []
+    let cal = Calendar.current
+
+    func at(_ m: Int, _ d: Int, _ h: Int = 0) -> Date { cal.date(from: DateComponents(year: 2026, month: m, day: d, hour: h))! }
+
+    func pin(_ now: Date) {
+        SessionScreenViewModel.clock = { now }; PlaceholderRefresh.clock = { now }
+        addTeardownBlock { SessionScreenViewModel.clock = { Date() }; PlaceholderRefresh.clock = { Date() } }
+    }
+
+    func context() throws -> ModelContext {
+        let c = try ModelContainer(for: AppSchema.makeSchema(), configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none))
+        keep.append(c)
+        return ModelContext(c)
+    }
+
+    func item(_ load: Double = 100, id: String = "bench_press", wave: String? = nil) -> SessionItem {
+        let i = SessionItem(order: 1, exerciseId: id, targetReps: 8, targetSets: 3, targetRIR: 2, suggestedLoad: load, repMin: 6, repMax: 8)
+        i.plannedRepsBySet = [8, 8, 8]; i.plannedLoadsBySet = [load, load, load]; i.plannedRIRsBySet = [2, 2, 2]
+        i.waveRaw = wave
+        return i
+    }
+
+    @discardableResult
+    func session(_ ctx: ModelContext, _ block: MesoBlock, _ date: Date, week: Int = 1, label: String = "Upper A", _ item: SessionItem, status: SessionStatus = .planned) -> Session {
+        let s = Session(date: date, status: status, weekIndex: week, dayLabel: label, items: [item])
+        s.meso = block; ctx.insert(s)
+        return s
+    }
+
+    func block(_ ctx: ModelContext, start: Date? = nil) -> MesoBlock {
+        let b = MesoBlock(name: "B", startDate: start ?? at(12, 11), status: .active, totalWeeks: 4)
+        ctx.insert(b)
+        return b
+    }
+
+    /// Marks `item` as three logged sets, or as three skipped ones.
+    func done(_ item: SessionItem, reps: Int?, load: Double = 100, rir: Int = 2) {
+        item.isCompleted = true
+        if let reps {
+            item.actualReps = [reps, reps, reps]; item.actualLoads = [load, load, load]; item.actualRIRs = [rir, rir, rir]
+        } else {
+            item.actualReps = [0, 0, 0]; item.actualLoads = [0, 0, 0]; item.actualRIRs = RIREntry.unsetArray(count: 3)
+            item.restPausePatternsBySet = ["SKIP", "SKIP", "SKIP"]; item.setFeedbackBySet = ["", "", ""]
+        }
+    }
+
+    func history(_ ctx: ModelContext) throws -> Int { try ctx.fetchCount(FetchDescriptor<SessionHistory>()) }
+}
+
+// MARK: - Finishing a session with nothing logged skips it
+
+@MainActor
+final class FinishWithNothingLoggedTests: SkipSessionTestCase {
+    /// A skipped session has no History row, so no Skip confirmation may say it stays there; every one uses the same text.
+    func test_theConfirmation_saysWhatSkippingDoes_onEveryScreen() throws {
+        XCTAssertEqual(NothingLoggedText.message, "It's marked as skipped, and the rest of your plan doesn't change. Skipped sessions aren't listed in History.")
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        for file in ["Features/Home/ProgramPlanView.swift", "Features/MainTab/MainTabView.swift", "Features/Session/SessionView.swift"] {
+            let text = try String(contentsOf: root.appendingPathComponent(file), encoding: .utf8)
+            XCTAssertFalse(text.contains("stays in your history"), file)
+            XCTAssertTrue(text.contains("Text(NothingLoggedText.message)"), file)
+        }
+    }
+
+
+    private func make() throws -> (ctx: ModelContext, today: Session, next: Session) {
+        let ctx = try context(), b = block(ctx)
+        let today = session(ctx, b, at(12, 18, 5), item())
+        let next = session(ctx, b, at(12, 25, 5), week: 2, item(0))        // an empty plan: carry-forward would fill it
+        try ctx.save()
+        pin(at(12, 18, 18))
+        return (ctx, today, next)
+    }
+
+    private func skipAll(_ vm: SessionScreenViewModel, _ ctx: ModelContext, reasons: [SetFeedback] = [.none, .none, .none]) {
+        for (n, r) in reasons.enumerated() { vm.skipSet(exerciseID: vm.exercises[0].id, setIndex: n + 1, reason: r, context: ctx) }
+    }
+
+    func test_everySetSkipped_finishSkipsTheSession_andWritesNothingElse() throws {
+        let (ctx, today, next) = try make()
+        let vm = SessionScreenViewModel(session: today)
+        skipAll(vm, ctx)
+        XCTAssertEqual(today.date, at(12, 18, 18), "control: the last row stamped the work's end on the date")
+        XCTAssertTrue(vm.finishWouldSkip(using: ctx), "the screen asks")
+        try vm.finish(using: ctx)
+
+        XCTAssertEqual(today.status, .planned)
+        XCTAssertEqual(today.skippedAt, at(12, 18, 18))
+        XCTAssertEqual(today.date, at(12, 18, 5), "back on its planned date")
+        XCTAssertNil(today.completedAt)
+        XCTAssertNil(today.hkWorkoutUUID)
+        XCTAssertEqual(try history(ctx), 0, "no History row")
+        XCTAssertEqual(next.items[0].suggestedLoad, 0, "no carry-forward")
+        XCTAssertNil(next.items[0].coachNote)
+        XCTAssertNil(today.items[0].coachNote, "the 0 of 3 line goes with the marks")
+        XCTAssertFalse(SessionEditSafety.hasLoggedData(today), "the rows are unlogged again, as after Skip")
+        XCTAssertFalse(vm.isSessionComplete, "and so are the screen's")
+    }
+
+    func test_aPainReasonIsKept_andHoldsTheNextLoad() throws {
+        let ctx = try context(), b = block(ctx)
+        let first = session(ctx, b, at(12, 11, 5), item(100), status: .completed)
+        done(first.items[0], reps: 8)
+        let today = session(ctx, b, at(12, 18, 5), week: 2, item(100))
+        let next = session(ctx, b, at(12, 25, 5), week: 3, item(80))
+        try ctx.save()
+        pin(at(12, 18, 18))
+        let vm = SessionScreenViewModel(session: today)
+        skipAll(vm, ctx, reasons: [.pain, .fatigue, .none])
+        try vm.finish(using: ctx)
+
+        XCTAssertNotNil(today.skippedAt)
+        XCTAssertEqual(today.items[0].setFeedbackBySet.prefix(3), ["pain", "", ""])
+        XCTAssertEqual(today.items[0].restPausePatternsBySet.prefix(3), ["SKIP", "", ""])
+        pin(at(12, 19, 8))
+        let all = try ctx.fetch(FetchDescriptor<Session>(sortBy: [SortDescriptor(\Session.date)]))
+        func changes() -> Int { PlaceholderRefresh.plan(sessions: all, ctx: .init(profile: nil, customExercises: []), now: at(12, 19, 8)).filter { $0.item === next.items[0] }.count }
+        XCTAssertEqual(changes(), 0, "pain holds the next load")
+        today.items[0].setFeedbackBySet = ["", "", ""]
+        XCTAssertGreaterThan(changes(), 0, "control: without the reason the refresh would write it")
+    }
+
+    func test_leftOpen_theNextDaysLaunchSkipsItWithoutAsking() throws {
+        let (ctx, today, next) = try make()
+        skipAll(SessionScreenViewModel(session: today), ctx)
+        pin(at(12, 19, 8))
+        XCTAssertEqual(UnfinishedSessionAutoFinish.run(in: ctx, now: at(12, 19, 8)), 0, "none was finished")
+        XCTAssertEqual(today.status, .planned)
+        XCTAssertNotNil(today.skippedAt)
+        XCTAssertEqual(today.date, at(12, 18, 5))
+        XCTAssertEqual(try history(ctx), 0)
+        XCTAssertEqual(next.items[0].suggestedLoad, 0)
+    }
+
+    func test_oneLoggedSet_isFinishedAsBefore() throws {
+        let (ctx, today, _) = try make()
+        let vm = SessionScreenViewModel(session: today), id = vm.exercises[0].id
+        vm.updateActualLoad(exerciseID: id, setIndex: 1, text: "100")
+        vm.updateActualReps(exerciseID: id, setIndex: 1, text: "8")
+        vm.handleSetLogged(exerciseID: id, setIndex: 1, context: ctx)
+        for n in 2...3 { vm.skipSet(exerciseID: id, setIndex: n, context: ctx) }
+        XCTAssertFalse(vm.finishWouldSkip(using: ctx))
+        try vm.finish(using: ctx)
+        XCTAssertEqual(today.status, .completed)
+        XCTAssertNil(today.skippedAt)
+        XCTAssertEqual(try history(ctx), 1)
+    }
+
+    /// Logged, then changed to a skip: nothing is logged any more, and the start stamp goes with it.
+    func test_aLoggedSetTurnedIntoASkip_countsAsNothingLogged() throws {
+        let (ctx, today, _) = try make()
+        let vm = SessionScreenViewModel(session: today), id = vm.exercises[0].id
+        vm.updateActualLoad(exerciseID: id, setIndex: 1, text: "100")
+        vm.updateActualReps(exerciseID: id, setIndex: 1, text: "8")
+        vm.handleSetLogged(exerciseID: id, setIndex: 1, context: ctx)
+        XCTAssertNotNil(today.startedAt)
+        skipAll(vm, ctx)
+        try vm.finish(using: ctx)
+        XCTAssertNotNil(today.skippedAt)
+        XCTAssertNil(today.startedAt)
+    }
+
+    /// A session finished before has a History row, and an added set opens it again: finishing it again completes it, whatever was changed
+    /// (a skip would leave that row behind).
+    func test_aSessionFinishedBefore_isNotTurnedIntoASkip() throws {
+        let (ctx, today, _) = try make()
+        let vm = SessionScreenViewModel(session: today), id = vm.exercises[0].id
+        for n in 1...3 {
+            vm.updateActualLoad(exerciseID: id, setIndex: n, text: "100")
+            vm.updateActualReps(exerciseID: id, setIndex: n, text: "8")
+            vm.handleSetLogged(exerciseID: id, setIndex: n, context: ctx)
+        }
+        try vm.finish(using: ctx)
+        vm.addSet(toExerciseID: id, context: ctx)
+        XCTAssertEqual(today.status, .inProgress, "control: the added set opened it again")
+        skipAll(vm, ctx, reasons: [.none, .none, .none, .none])
+        XCTAssertTrue(vm.isSessionComplete)
+        XCTAssertFalse(today.hasLoggedSet, "control: nothing is logged any more")
+        XCTAssertFalse(vm.finishWouldSkip(using: ctx))
+        try vm.finish(using: ctx)
+        XCTAssertEqual(today.status, .completed)
+        XCTAssertEqual(try history(ctx), 1)
+    }
+}
+
+// MARK: - Counted and compared: completed with at least one logged set
+
+/// "Upper A" done Dec 4, completed with every set skipped on Dec 11, and today's on Dec 18, in one block. Every test here reads the Dec 11
+/// session through a different screen or check, and expects it not to count.
+@MainActor
+final class PerformedSessionTests: SkipSessionTestCase {
+    private struct Fixture { let ctx: ModelContext, block: MesoBlock, done: Session, empty: Session, today: Session }
+
+    private func make(wave: String? = nil) throws -> Fixture {
+        let ctx = try context(), b = block(ctx, start: at(12, 4))
+        let done = session(ctx, b, at(12, 4, 18), item(100, wave: wave), status: .completed)
+        self.done(done.items[0], reps: 8)
+        let empty = session(ctx, b, at(12, 11, 18), week: 2, item(100, wave: wave), status: .completed)
+        self.done(empty.items[0], reps: nil)
+        let today = session(ctx, b, at(12, 18, 5), week: 3, item(100, wave: wave))
+        self.done(today.items[0], reps: 7)
+        try ctx.save()
+        return Fixture(ctx: ctx, block: b, done: done, empty: empty, today: today)
+    }
+    private func all(_ f: Fixture) throws -> [Session] { try f.ctx.fetch(FetchDescriptor<Session>()) }
+    private func snapshot(_ f: Fixture) throws -> AnalyticsSnapshot { SetRecordBuilder.build(sessions: try all(f)) }
+
+    func test_theTest_isCompletedWithALoggedSet() throws {
+        let f = try make()
+        XCTAssertTrue(f.done.isPerformed)
+        XCTAssertFalse(f.empty.isPerformed)
+        XCTAssertFalse(f.today.isPerformed, "logged, not completed")
+        let records = try snapshot(f).sessions.sorted { $0.date < $1.date }
+        XCTAssertEqual(records.map(\.isPerformed), [true, false, false], "the analytics record gives the same answer")
+    }
+
+    func test_vsLastTime_comparesWithTheLastPerformedSession() throws {
+        let f = try make(wave: "a")
+        let sessions = try all(f)
+        let c = SessionRecapComparison.make(for: f.today, allSessions: sessions)
+        XCTAssertEqual(c?.matchedLastReps, 24, "Dec 4: three sets of 8; the Dec 11 session has nothing to compare with")
+        XCTAssertNil(SessionRecapComparison.make(for: f.empty, allSessions: sessions), "and shows no comparison of its own")
+        XCTAssertTrue(LastSameLetterPerformance.lastExposure(for: f.today.items[0], in: f.today, allSessions: sessions)?.session === f.done, "Last A")
+    }
+
+    func test_mesoSummary_countsPerformedSessions_theOtherStaysDue() throws {
+        let f = try make()
+        XCTAssertEqual(MesoHeader.of(f.block, now: at(12, 18, 18)).sessionsText, "1/3 sessions")
+        XCTAssertEqual(MesoPerformanceAnalyzer.analyze(meso: f.block, allPriorSessions: [], bodyWeight: nil)?.completedSessions, 1)
+        let week = MuscleVolume.weekly(in: try snapshot(f), asOf: at(12, 18, 18))
+        XCTAssertEqual(week.map(\.completedSessions).reduce(0, +), 1)
+        XCTAssertEqual(AnalyticsView.performedCount(try all(f), since: at(12, 1)), 1, "Analytics: Completed")
+    }
+
+    func test_aBlockCompletedWithNothingLogged_isNoBlockToCompareWith() throws {
+        let f = try make()
+        let other = MesoBlock(name: "Later", startDate: at(12, 12), status: .archived, totalWeeks: 1)
+        f.ctx.insert(other)
+        let s = session(f.ctx, other, at(12, 12, 18), item(100), status: .completed)
+        done(s.items[0], reps: nil)
+        try f.ctx.save()
+        XCTAssertEqual(MuscleVolume.currentMesoKey(in: try snapshot(f)), LastBlockComparison.key(for: f.block))
+    }
+
+    /// Misses count only while the block goes on, which a session done later shows. One with nothing logged does not show it, and is a miss itself.
+    func test_fatigueCheck_anEmptySessionIsNotWorkDone() throws {
+        let ctx = try context(), b = block(ctx, start: at(12, 1))
+        let first = session(ctx, b, at(12, 1, 18), item(), status: .completed); done(first.items[0], reps: 8)
+        for d in [3, 5] { session(ctx, b, at(12, d, 5), label: "Day \(d)", item()) }
+        let empty = session(ctx, b, at(12, 9, 18), label: "Day 9", item(), status: .completed); done(empty.items[0], reps: nil)
+        for s in b.sessions { s.plannedDateExact = true }
+        try ctx.save()
+        var policy = FatiguePolicy.default
+        policy.missedSessionCount = 2
+        func missed() throws -> [FatigueSignal] {
+            FatigueMonitor.signals(in: SetRecordBuilder.build(sessions: try ctx.fetch(FetchDescriptor<Session>())), policy: policy, loadIncrementLb: 5, asOf: at(12, 18)).filter { $0.type == .missedSessions }
+        }
+        XCTAssertEqual(try missed().count, 0, "nothing was done after Dec 1: the block was dropped, not missed")
+        let later = session(ctx, b, at(12, 11, 18), label: "Day 11", item(), status: .completed); done(later.items[0], reps: 8)
+        later.plannedDateExact = true
+        try ctx.save()
+        XCTAssertEqual(try missed().last?.evidence.hasPrefix("3 sessions not done"), true, "Dec 3, Dec 5 and the empty Dec 9")
+    }
+
+    func test_aDeloadWithNothingLogged_doesNotResetTheFatigueWindow() throws {
+        let ctx = try context(), b = block(ctx)
+        let deload = session(ctx, b, at(12, 11, 18), item(wave: "deload"), status: .completed); done(deload.items[0], reps: nil)
+        try ctx.save()
+        let snap = SetRecordBuilder.build(sessions: try ctx.fetch(FetchDescriptor<Session>()))
+        XCTAssertTrue(snap.sessions[0].isDeloadWeek, "control")
+        let signals = [FatigueSignal(type: .selfReport, date: at(12, 10), exerciseId: nil, exerciseName: nil, evidence: "x")]
+        XCTAssertEqual(FatigueMonitor.assess(signals: signals, snapshot: snap, asOf: at(12, 12)).signals.count, 1)
+    }
+
+    /// Two performed sessions with every set rated 0; the empty one after them hides neither.
+    func test_everySetRated0_looksAtTheLastTwoPerformedSessions() throws {
+        let f = try make()
+        done(f.done.items[0], reps: 8, rir: 0)
+        done(f.today.items[0], reps: 8, rir: 0)
+        XCTAssertTrue(CoachingEngine.lifterRatingsUninformative(asOf: f.today, allSessions: try all(f), policy: .shipped))
+        done(f.done.items[0], reps: 8, rir: 1)
+        XCTAssertFalse(CoachingEngine.lifterRatingsUninformative(asOf: f.today, allSessions: try all(f), policy: .shipped), "control: one other rating clears it")
+    }
+
+    func test_aMissedSession_isHiddenOnlyByAPerformedOne() throws {
+        let ctx = try context(), b = block(ctx)
+        let missed = session(ctx, b, at(12, 16, 5), item())
+        let empty = session(ctx, b, at(12, 17, 18), item(), status: .completed); done(empty.items[0], reps: nil)
+        try ctx.save()
+        func overdue() -> [Session] { SessionItemEditService.overdueSessions(in: [missed, empty], now: at(12, 18, 8)) }
+        XCTAssertEqual(overdue().count, 1, "nothing replaced it")
+        done(empty.items[0], reps: 8); empty.items[0].restPausePatternsBySet = ["", "", ""]
+        XCTAssertEqual(overdue().count, 0, "control: the same day trained later replaces it")
+    }
+
+    func test_restoreSummary_lastCompletedSession_inTheStoreAndInAFile() throws {
+        let f = try make()
+        let store = try BackupContentSummary.of(store: f.ctx)
+        XCTAssertEqual(store.lastCompletedDate, f.done.date)
+        XCTAssertEqual(store.lastCompletedSessionId, f.done.id)
+        XCTAssertEqual(store.completedSessions, 2, "the data-loss check keeps counting what is stored")
+        let url = try BackupSnapshotExporter.exportFullBackupJSON(modelContext: f.ctx).url
+        let file = try BackupContentSummary.of(file: url)
+        XCTAssertEqual(file.lastCompletedDate, f.done.date)
+        XCTAssertEqual(file.lastCompletedSessionId, f.done.id)
+        XCTAssertEqual(file.completedSessions, 2)
+    }
+
+    func test_healthCard_onlyForAPerformedSession() throws {
+        let f = try make()
+        XCTAssertTrue(WorkoutMetricsVisibility.shows(for: f.done))
+        XCTAssertFalse(WorkoutMetricsVisibility.shows(for: f.empty))
+    }
+}
+
+// MARK: - "Skip session" for today's session
+
+/// Upper A was due yesterday (Dec 17), Push A is today (Dec 18), Pull A tomorrow and Legs A next week.
+@MainActor
+final class SkipTodayTests: SkipSessionTestCase {
+    private struct Fixture { let ctx: ModelContext, block: MesoBlock, missed: Session, today: Session, tomorrow: Session, later: Session }
+
+    private func make() throws -> Fixture {
+        let ctx = try context(), b = block(ctx)
+        let f = Fixture(ctx: ctx, block: b,
+                        missed: session(ctx, b, at(12, 17, 5), item()),
+                        today: session(ctx, b, at(12, 18, 5), label: "Push A", item(id: "overhead_press")),
+                        tomorrow: session(ctx, b, at(12, 19, 5), label: "Pull A", item(id: "barbell_row")),
+                        later: session(ctx, b, at(12, 23, 5), week: 2, label: "Legs A", item(id: "back_squat")))
+        try ctx.save()
+        pin(at(12, 18, 8))
+        return f
+    }
+    private var now: Date { at(12, 18, 8) }
+    private func skip(_ f: Fixture) throws { try SessionItemEditService.skipUnlogged(f.today, now: now, in: f.ctx) }
+
+    func test_offeredOnlyWhileNothingIsLogged() throws {
+        let f = try make()
+        XCTAssertTrue(TodaySessions.canSkip(f.today))
+        let vm = SessionScreenViewModel(session: f.today), id = vm.exercises[0].id
+        vm.skipSet(exerciseID: id, setIndex: 1, context: f.ctx)
+        XCTAssertTrue(TodaySessions.canSkip(f.today), "a skipped set is not a logged one")
+        vm.updateActualLoad(exerciseID: id, setIndex: 2, text: "100")
+        vm.updateActualReps(exerciseID: id, setIndex: 2, text: "8")
+        vm.handleSetLogged(exerciseID: id, setIndex: 2, context: f.ctx)
+        XCTAssertFalse(TodaySessions.canSkip(f.today))
+        try skip(f)
+        XCTAssertNil(f.today.skippedAt, "and the skip itself refuses")
+    }
+
+    func test_skip_leavesTheSessionOnItsDay_andTodayMovesOn() throws {
+        let f = try make()
+        f.today.plannedDate = at(12, 16, 5)          // a date that differs from the day it is on: nothing stamped it, so it stays
+        try skip(f)
+        XCTAssertEqual(f.today.skippedAt, now)
+        XCTAssertEqual(f.today.status, .planned)
+        XCTAssertEqual(f.today.date, at(12, 18, 5))
+        XCTAssertFalse(TodaySessions.canSkip(f.today))
+        XCTAssertNil(TodaySessions.today(f.block.sessions, now: now))
+        XCTAssertTrue(TodaySessions.next(f.block.sessions, now: now) === f.tomorrow)
+        XCTAssertFalse(ProgramListSessions.activeBlockFuture(f.block.sessions, now: now).contains { $0 === f.today }, "off the Program tab's list too")
+    }
+
+    func test_sessionsLeft_andTheCurrentWeek_leaveItOut_dueKeepsIt() throws {
+        let f = try make()
+        XCTAssertEqual(MesoRemaining.of(f.block, now: now).remainingSessions, 3, "control")
+        try skip(f)
+        XCTAssertEqual(MesoRemaining.of(f.block, now: now).remainingSessions, 2)
+        XCTAssertEqual(MesoHeader.of(f.block, now: now).sessionsText, "0/2 sessions", "yesterday's and today's were due")
+        f.tomorrow.skippedAt = now
+        XCTAssertEqual(MesoHeader.of(f.block, now: now).currentWeek, 2, "the next session to do is in week 2")
+    }
+
+    func test_doToday_usesTheDay_andLeavesTheSkippedSessionWhereItIs() throws {
+        let f = try make()
+        XCTAssertEqual(SessionItemEditService.planPlaceOverdue(f.missed, on: now, context: f.ctx, now: now).moves.count, 3, "control: it would push today's and tomorrow's")
+        try skip(f)
+        let plan = SessionItemEditService.planPlaceOverdue(f.missed, on: now, context: f.ctx, now: now)
+        XCTAssertNil(plan.refusal)
+        XCTAssertEqual(plan.moves.count, 1, "the day is free")
+        try SessionItemEditService.applySlide(plan, in: f.ctx)
+        XCTAssertEqual(f.missed.date, at(12, 18, 5))
+        XCTAssertEqual(f.today.date, at(12, 18, 5), "the skipped session keeps its day")
+        XCTAssertEqual(f.tomorrow.date, at(12, 19, 5))
+        XCTAssertTrue(TodaySessions.today(f.block.sessions, now: now) === f.missed)
+    }
+
+    func test_restToday_movesTheSessionToDo_notTheSkippedOne() throws {
+        let f = try make()
+        f.missed.date = at(12, 18, 6); f.missed.plannedDate = at(12, 18, 6)       // a second session today, later than Push A
+        try skip(f)
+        XCTAssertTrue(SessionItemEditService.planRestToday(meso: f.block, context: f.ctx, now: now).session === f.missed)
+    }
+
+    /// Skipped for pain, the session keeps the mark; it still must not hold up the next block.
+    func test_startNextBlock_doesNotCountIt_norRemoveIt() throws {
+        let f = try make()
+        for s in [f.missed, f.tomorrow, f.later] { f.ctx.delete(s) }
+        let vm = SessionScreenViewModel(session: f.today)
+        vm.skipSet(exerciseID: vm.exercises[0].id, setIndex: 1, reason: .pain, context: f.ctx)
+        XCTAssertEqual(SessionItemEditService.remainingSessions(of: f.block, now: now).count, 1, "control")
+        try skip(f)
+        XCTAssertTrue(SessionEditSafety.hasLoggedData(f.today), "control: the pain mark is kept")
+        XCTAssertEqual(SessionItemEditService.remainingSessions(of: f.block, now: now).count, 0)
+        for s in f.block.sessions { s.items.forEach { $0.setFeedbackBySet = ["", "", ""]; $0.restPausePatternsBySet = ["", "", ""] } }
+        let plan = SessionItemEditService.planNextMeso(meso: f.block, name: "Next", startDate: at(12, 21), endOldMesoNow: true, context: f.ctx, now: now)
+        XCTAssertTrue(plan.sessionsToDelete.isEmpty, "a skipped session is history")
+    }
+}
