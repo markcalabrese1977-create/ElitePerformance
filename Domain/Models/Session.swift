@@ -886,6 +886,12 @@ enum LoggedRowSelection {
 enum AddedSessionLabel {
     static let base = "Extra Session"
 
+    /// "Extra Session" or "Extra Session 2": a label the app gave, not one the lifter typed.
+    static func isAutomatic(_ label: String) -> Bool {
+        let l = label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), b = base.lowercased()
+        return l == b || (l.hasPrefix(b + " ") && Int(l.dropFirst(b.count + 1)) != nil)
+    }
+
     static func next(existing labels: [String?]) -> String {
         let taken = Set(labels.compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
         if !taken.contains(base.lowercased()) { return base }

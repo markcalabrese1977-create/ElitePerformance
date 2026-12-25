@@ -1965,7 +1965,7 @@ final class SessionScreenViewModel: ObservableObject {
                     // the message says its plan stays as set instead of promising a number. An
                     // EMPTY target is seeded regardless of planEdited, so it still reads .exists.
                     let recCarryForwardTarget: CoachingEngine.CarryForwardTarget = {
-                        guard let target = recResolvedTarget else { return .endOfChain }
+                        guard let target = recResolvedTarget else { return session.isAddedByLifter ? .endOfAddedSession : .endOfChain }
                         let hasPlan = target.suggestedLoad != 0 || target.plannedLoadsBySet.contains { $0 != 0 }
                         return target.planEdited && hasPlan ? .existsEdited : .exists
                     }()

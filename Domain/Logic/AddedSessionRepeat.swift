@@ -1,0 +1,106 @@
+import Foundation
+import SwiftData
+
+extension Session {
+    /// True for a session the lifter added to a program ("Add Session"): it has no `programIndex` while its block's own sessions do.
+    /// A block from before the index existed (no session has one) has no added sessions that can be told apart.
+    var isAddedByLifter: Bool {
+        programIndex == nil && insertedDeload != true && (meso?.sessions.contains { $0.programIndex != nil } ?? false)
+    }
+
+    /// The name the lifter gave a session they added, trimmed. Nil for a program session, an unnamed one, and an automatic
+    /// "Extra Session N" (two of those share a label by accident, not because they are the same workout).
+    var addedName: String? {
+        guard let name = dayLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty,
+              !AddedSessionLabel.isAutomatic(name), isAddedByLifter else { return nil }
+        return name
+    }
+}
+
+/// Add Session's Repeat list: every named session the lifter added before, from every block, and a new session made from the latest
+/// one. Reads finished sessions, writes only the new session.
+enum AddedSessionRepeat {
+
+    struct Option: Identifiable {
+        let name: String
+        /// The latest performed session with this name: the one that is copied.
+        let source: Session
+        var id: String { name }
+        var date: Date { source.date }
+        var exerciseCount: Int { source.items.count }
+    }
+
+    enum RepeatError: Error, Equatable { case dayTaken }
+
+    /// Newest first, one per name. Only performed sessions (`Session.isPerformed`): one that was skipped or never trained is no template.
+    static func options(in sessions: [Session]) -> [Option] {
+        var seen = Set<String>()
+        return sessions.filter(\.isPerformed).sorted { $0.date > $1.date }.compactMap { s in
+            guard let name = s.addedName, seen.insert(name).inserted else { return nil }
+            return Option(name: name, source: s)
+        }
+    }
+
+    /// A day takes one session; a skipped one does not hold its day.
+    static func isTaken(_ date: Date, by sessions: [Session], calendar: Calendar = .current) -> Bool {
+        sessions.contains { $0.skippedAt == nil && calendar.isDate($0.date, inSameDayAs: date) }
+    }
+
+    /// The new planned session: the source's lifts, order, sets, rep and effort targets, each lift at the load last used for it on any
+    /// day. No `programIndex`, like every added session. Nothing logged, noted or rated on the source is copied.
+    @discardableResult
+    static func create(_ option: Option, on date: Date, week: Int, meso: MesoBlock?, in context: ModelContext) throws -> Session {
+        let day = Calendar.current.startOfDay(for: date)
+        let all = try context.fetch(FetchDescriptor<Session>())
+        guard !isTaken(day, by: all) else { throw RepeatError.dayTaken }
+        let custom = try context.fetch(FetchDescriptor<CustomExercise>())
+        let profile = try context.fetch(FetchDescriptor<UserProfile>()).first
+
+        let items = option.source.items.sorted { $0.order < $1.order }.map { src in
+            copy(of: src, load: lastUsedLoad(for: src.exerciseId, in: all, profile: profile, customExercises: custom), inMaintenance: meso?.isMaintenance == true)
+        }
+        let session = Session(date: day, status: .planned, readinessStars: 0, sessionNotes: nil, weekIndex: week, dayLabel: option.name, items: items, completedAt: nil)
+        session.meso = meso
+        context.insert(session)
+        do { try context.save() } catch { context.rollback(); throw error }
+        return session
+    }
+
+    /// The working load lifted most recently, on any day of any block (deloads aside), within the lift's max. 0 for a bodyweight lift or
+    /// one never loaded: the session screen then asks for a load, as for any new lift.
+    static func lastUsedLoad(for exerciseId: String, in sessions: [Session], profile: UserProfile?, customExercises: [CustomExercise]) -> Double {
+        guard !ExerciseCatalog.isBodyweight(exerciseId: exerciseId, customExercises: customExercises),
+              let load = SessionItemEditService.lastCompletedLoad(for: exerciseId, in: sessions) else { return 0 }
+        return UserProfile.clampedLoad(load, exerciseId: exerciseId, profile: profile, customExercises: customExercises)
+    }
+
+    private static func copy(of src: SessionItem, load: Double, inMaintenance: Bool) -> SessionItem {
+        let sets = max(1, src.targetSets)
+        func rows(_ values: [Int], fallback: Int, isSet: (Int) -> Bool) -> [Int] {
+            let v = src.backOffValues(values)
+            return (0..<sets).map { v.indices.contains($0) && isSet(v[$0]) ? v[$0] : fallback }
+        }
+        let tops = src.topCount
+        // The top set's own last load, scaled by nothing: what was lifted on the source, else what it planned.
+        let lifted = src.topValues(src.actualLoads, fallback: 0), planned = src.topValues(src.plannedLoadsBySet, fallback: 0)
+        let topLoads = (0..<tops).map { lifted[$0] > 0 ? lifted[$0] : planned[$0] }
+        let item = SessionItem(
+            order: src.order, exerciseId: src.exerciseId, exerciseNameSnapshot: src.exerciseNameSnapshot,
+            targetReps: src.targetReps, targetSets: sets, targetRIR: src.targetRIR, suggestedLoad: load,
+            // Added lifts are outside the A/B/C weeks; in a maintenance block every lift carries its deload tag (see `addExercise`).
+            waveRaw: inMaintenance ? WaveType.deload.rawValue : nil, priorityRaw: src.priorityRaw,
+            setMin: src.setMin, setMax: src.setMax, repMin: src.repMin, repMax: src.repMax,
+            targetRIRMin: src.targetRIRMin, targetRIRMax: src.targetRIRMax, intensifierRaw: src.intensifierRaw,
+            plannedRepsBySet: rows(src.plannedRepsBySet, fallback: src.targetReps) { $0 > 0 } + src.topValues(src.plannedRepsBySet, fallback: src.topRepMin ?? src.targetReps),
+            plannedLoadsBySet: Array(repeating: load, count: sets) + topLoads,
+            plannedRIRsBySet: rows(src.plannedRIRsBySet, fallback: src.targetRIR) { $0 >= 0 } + src.topValues(src.plannedRIRsBySet, fallback: src.topRIR ?? src.targetRIR)
+        )
+        if tops > 0 {
+            item.setRolesBySet = SessionItem.roles(backOffs: sets, tops: tops)
+            item.topRepMin = src.topRepMin; item.topRepMax = src.topRepMax; item.topRIR = src.topRIR
+        }
+        // The load comes from work the lifter did, not from block setup.
+        item.loadEverWritten = load > 0
+        return item
+    }
+}

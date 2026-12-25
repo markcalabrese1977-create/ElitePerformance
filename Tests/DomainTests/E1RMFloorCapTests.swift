@@ -766,7 +766,7 @@ final class FixedLoadExemptTests: XCTestCase {
     /// Behavior (the lowered load is still returned) is unchanged.
     func test_exempt_reducePath_noLoadNumber_claimsOnlyWhatLands() throws {
         let banned = ["earn", "increase", "moving up", "move up", "next week", "next time", "starts at", "next session"]
-        for target in [CoachingEngine.CarryForwardTarget.exists, .existsEdited, .endOfChain, .unresolved] {
+        for target in [CoachingEngine.CarryForwardTarget.exists, .existsEdited, .endOfChain, .endOfAddedSession, .unresolved] {
             let i = item(pushdown, load: 50, reps: [6, 6, 6])
             let rec = try XCTUnwrap(CoachingEngine.recommend(
                 for: i, minLoadIncrement: 2.5, carryForwardTarget: target, isProgressionExempt: true))

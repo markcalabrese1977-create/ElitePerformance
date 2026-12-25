@@ -73,6 +73,7 @@
 		D5AA0B022F99900700AA0001 /* CarryForwardWritesHoldsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5AA0B012F99900700AA0001 /* CarryForwardWritesHoldsTests.swift */; };
 		D5F10C022FA1000100AA0001 /* FinishOnceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5F10C012FA1000100AA0001 /* FinishOnceTests.swift */; };
 		D5F1D1022FC5000100AA0001 /* SkipSessionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5F1D1012FC5000100AA0001 /* SkipSessionTests.swift */; };
+		D5F1D2022FC5000100AA0001 /* RepeatSessionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5F1D2012FC5000100AA0001 /* RepeatSessionTests.swift */; };
 		D5AA0B042F99900700AA0001 /* CarryForwardAuditTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5AA0B032F99900700AA0001 /* CarryForwardAuditTests.swift */; };
 		D5B8A4FD2ECA189800B2A8E8 /* ProgramPlanView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5B8A4FC2ECA189600B2A8E8 /* ProgramPlanView.swift */; };
 		D5B8A4FF2ECA3F8E00B2A8E8 /* ProgramStyle.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5B8A4FE2ECA3F8D00B2A8E8 /* ProgramStyle.swift */; };
@@ -88,6 +89,7 @@
 		D5E02AA92EFCA6EB0035B768 /* RepRangeRulebook.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5E02AA82EFCA6DF0035B768 /* RepRangeRulebook.swift */; };
 		D5E21680BAB57C164FE1C4EA /* ChangePrescriptionFlow.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5E11680BAB57C164FE1C4EA /* ChangePrescriptionFlow.swift */; };
 		D5E224574895A8DF85FC2A1E /* SessionEditSafety.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5E124574895A8DF85FC2A1E /* SessionEditSafety.swift */; };
+		D5F1D3022FC5000100AA0001 /* AddedSessionRepeat.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5F1D3012FC5000100AA0001 /* AddedSessionRepeat.swift */; };
 		D5E22AF63FADD6AF8947F2BB /* HeartRateAgeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5E12AF63FADD6AF8947F2BB /* HeartRateAgeTests.swift */; };
 		D5E251ECF6476A9D2A75A258 /* HealthKitAuthorizationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5E151ECF6476A9D2A75A258 /* HealthKitAuthorizationTests.swift */; };
 		D5E25A9B865F51551C5B4737 /* SessionItemEditServiceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5E15A9B865F51551C5B4737 /* SessionItemEditServiceTests.swift */; };
@@ -224,6 +226,7 @@
 		D5AA0B012F99900700AA0001 /* CarryForwardWritesHoldsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CarryForwardWritesHoldsTests.swift; sourceTree = "<group>"; };
 		D5F10C012FA1000100AA0001 /* FinishOnceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FinishOnceTests.swift; sourceTree = "<group>"; };
 		D5F1D1012FC5000100AA0001 /* SkipSessionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SkipSessionTests.swift; sourceTree = "<group>"; };
+		D5F1D2012FC5000100AA0001 /* RepeatSessionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RepeatSessionTests.swift; sourceTree = "<group>"; };
 		D5AA0B032F99900700AA0001 /* CarryForwardAuditTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CarryForwardAuditTests.swift; sourceTree = "<group>"; };
 		D5B8A4FC2ECA189600B2A8E8 /* ProgramPlanView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProgramPlanView.swift; sourceTree = "<group>"; };
 		D5B8A4FE2ECA3F8D00B2A8E8 /* ProgramStyle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProgramStyle.swift; sourceTree = "<group>"; };
@@ -239,6 +242,7 @@
 		D5E02AA82EFCA6DF0035B768 /* RepRangeRulebook.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RepRangeRulebook.swift; sourceTree = "<group>"; };
 		D5E11680BAB57C164FE1C4EA /* ChangePrescriptionFlow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChangePrescriptionFlow.swift; sourceTree = "<group>"; };
 		D5E124574895A8DF85FC2A1E /* SessionEditSafety.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionEditSafety.swift; sourceTree = "<group>"; };
+		D5F1D3012FC5000100AA0001 /* AddedSessionRepeat.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AddedSessionRepeat.swift; sourceTree = "<group>"; };
 		D5E12AF63FADD6AF8947F2BB /* HeartRateAgeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HeartRateAgeTests.swift; sourceTree = "<group>"; };
 		D5E151ECF6476A9D2A75A258 /* HealthKitAuthorizationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HealthKitAuthorizationTests.swift; sourceTree = "<group>"; };
 		D5E15A9B865F51551C5B4737 /* SessionItemEditServiceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionItemEditServiceTests.swift; sourceTree = "<group>"; };
@@ -483,6 +487,7 @@
 				D5E174D80F395AF82536120C /* SessionItemEditService.swift */,
 				81C3B3DC2BF11A45CEB017EC /* SessionItemEditService+NextMeso.swift */,
 				D5E124574895A8DF85FC2A1E /* SessionEditSafety.swift */,
+				D5F1D3012FC5000100AA0001 /* AddedSessionRepeat.swift */,
 				D537C68D2EE3A9B9006C16F7 /* PlanMemoryEngine.swift */,
 				D5D7DB662EC94F150058D515 /* CoachingEngine.swift */,
 				D5E293872EC6BDB400034D78 /* PRService.swift */,
@@ -628,6 +633,7 @@
 				D5AA0B012F99900700AA0001 /* CarryForwardWritesHoldsTests.swift */,
 				D5F10C012FA1000100AA0001 /* FinishOnceTests.swift */,
 				D5F1D1012FC5000100AA0001 /* SkipSessionTests.swift */,
+				D5F1D2012FC5000100AA0001 /* RepeatSessionTests.swift */,
 				D5AA0B032F99900700AA0001 /* CarryForwardAuditTests.swift */,
 				D5AA000A2F99900A00AA000A /* E1RMFloorCapTests.swift */,
 				D5AA00012F99900100AA0001 /* PerLetterTargetSelectionTests.swift */,
@@ -923,6 +929,7 @@
 				D5E274D80F395AF82536120C /* SessionItemEditService.swift in Sources */,
 				CEBABAAE38EAB695A95019D4 /* SessionItemEditService+NextMeso.swift in Sources */,
 				D5E224574895A8DF85FC2A1E /* SessionEditSafety.swift in Sources */,
+				D5F1D3022FC5000100AA0001 /* AddedSessionRepeat.swift in Sources */,
 				D5EC0F592FB895B000C9E38C /* Notifications.swift in Sources */,
 				D54A94A82F93044200EFBF25 /* ProgramApplicationService.swift in Sources */,
 				D55002072F43883F00908F53 /* MesoBlock.swift in Sources */,
@@ -944,6 +951,7 @@
 				D5AA0B022F99900700AA0001 /* CarryForwardWritesHoldsTests.swift in Sources */,
 				D5F10C022FA1000100AA0001 /* FinishOnceTests.swift in Sources */,
 				D5F1D1022FC5000100AA0001 /* SkipSessionTests.swift in Sources */,
+				D5F1D2022FC5000100AA0001 /* RepeatSessionTests.swift in Sources */,
 				D5AA0B042F99900700AA0001 /* CarryForwardAuditTests.swift in Sources */,
 				D5AA00092F99900900AA0009 /* E1RMFloorCapTests.swift in Sources */,
 				D5AA00022F99900200AA0002 /* PerLetterTargetSelectionTests.swift in Sources */,

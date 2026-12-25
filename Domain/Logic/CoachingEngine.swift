@@ -114,6 +114,9 @@ struct CoachingEngine {
         /// still returned in `nextSuggestedLoad`, but nothing in this block will
         /// receive it, so the message must not promise it.
         case endOfChain
+        /// The session is one the lifter added, and no later one of the same name is planned. Nothing will take the load, and the next
+        /// block does not copy added sessions either, so the message must not say it carries anywhere.
+        case endOfAddedSession
         /// Caller did not resolve a target. Phrased exactly like `.exists` — the
         /// wave letter comes from the item, so a waved item still reads "Next Week
         /// A" and a wave-less one still reads "Next session". Only the end-of-chain
@@ -159,7 +162,10 @@ struct CoachingEngine {
         for item: SessionItem,
         target: CarryForwardTarget
     ) -> String? {
-        if case .endOfChain = target { return nil }
+        switch target {
+        case .endOfChain, .endOfAddedSession: return nil
+        case .exists, .existsEdited, .unresolved: break
+        }
         guard let wave = item.waveRaw?.lowercased(), !wave.isEmpty else {
             return "Next session"
         }
@@ -181,14 +187,16 @@ struct CoachingEngine {
     private enum Forward {
         case lands(String)        // "Next Week B" — the write will land there
         case editedKept(String)   // the user's edited plan stays as set
-        case endOfChain           // nothing left in the block to receive it
+        case endOfChain(String)   // nothing left to receive it: what to say instead
         case silent               // a write is blocked (incomplete evidence / flagged source): no claim
     }
 
     private static func forward(for item: SessionItem, target: CarryForwardTarget, writeBlocked: Bool) -> Forward {
         switch target {
         case .endOfChain:
-            return .endOfChain
+            return .endOfChain(carriesForwardClause)
+        case .endOfAddedSession:
+            return .endOfChain(addedSessionClause)
         case .existsEdited:
             return .editedKept("Your edited plan for \(landingName(for: item)) stays as set.")
         case .exists, .unresolved:
@@ -482,6 +490,10 @@ struct CoachingEngine {
     /// What to say instead of a number when the chain has ended.
     private static let carriesForwardClause =
         "That carries into your next block."
+
+    /// The same for a session the lifter added: neither this block nor the next one plans it.
+    private static let addedSessionClause =
+        "No later session is planned to take it, so set the load yourself next time."
 
     /// The coach's read of one exercise. An item without a top set is judged exactly as before; with
     /// one, the top rows get their own read (against topRepMin/Max and topRIR) and every back-off
@@ -847,8 +859,8 @@ struct CoachingEngine {
                         msg = "\(observed) \(landing) starts at \(LoadFormatter(unit: unit).truncated(snapG(minLoad))). Build from there."
                     case .editedKept(let kept):
                         msg = "\(observed) \(kept)"
-                    case .endOfChain:
-                        msg = "\(observed) \(carriesForwardClause)"
+                    case .endOfChain(let clause):
+                        msg = "\(observed) \(clause)"
                     case .silent:
                         msg = "\(observed) Build from there."
                     }
@@ -978,8 +990,8 @@ struct CoachingEngine {
                         msg = "\(lead) Backing the load down to rebuild in range. \(landing): \(compactLoad(reduced, unit: unit))."
                     case .editedKept(let kept):
                         msg = "\(lead) Backing the load down to rebuild in range. \(kept)"
-                    case .endOfChain:
-                        msg = "\(lead) Backing the load down to rebuild in range. \(carriesForwardClause)"
+                    case .endOfChain(let clause):
+                        msg = "\(lead) Backing the load down to rebuild in range. \(clause)"
                     case .silent:
                         msg = "\(lead) Backing the load down to rebuild in range."
                     }
@@ -1041,8 +1053,8 @@ struct CoachingEngine {
                 msg = "\(lead) \(landing): \(LoadFormatter(unit: unit).oneDecimal(target))."
             case .editedKept(let kept):
                 msg = "\(lead) \(kept)"
-            case .endOfChain:
-                msg = "\(lead) \(carriesForwardClause)"
+            case .endOfChain(let clause):
+                msg = "\(lead) \(clause)"
             case .silent:
                 msg = "\(lead)"
             }
@@ -1067,8 +1079,8 @@ struct CoachingEngine {
                 msg = "\(lead) \(landing): \(LoadFormatter(unit: unit).oneDecimal(target))."
             case .editedKept(let kept):
                 msg = "\(lead) \(kept)"
-            case .endOfChain:
-                msg = "\(lead) \(carriesForwardClause)"
+            case .endOfChain(let clause):
+                msg = "\(lead) \(clause)"
             case .silent:
                 msg = "\(lead)"
             }
