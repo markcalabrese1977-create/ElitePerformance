@@ -89,6 +89,37 @@ final class RepeatSessionTests: SkipSessionTestCase {
         XCTAssertEqual(try XCTUnwrap(SessionRecapComparison.make(for: later, allSessions: try ctx.fetch(FetchDescriptor<Session>()))).matchedLastReps, 24, "the most recent one wins")
     }
 
+    // MARK: Coach note
+
+    /// Logs 3 x 8 at 100 (the top of 6-8) on the session's one lift, through the session screen, and returns the note.
+    private func noteAfterLogging(_ s: Session, _ ctx: ModelContext) throws -> String {
+        let vm = SessionScreenViewModel(session: s)
+        for n in 0..<3 {
+            vm.exercises[0].sets[n].actualLoadText = "100"; vm.exercises[0].sets[n].actualRepsText = "8"; vm.exercises[0].sets[n].actualRIR = 2
+            vm.handleSetLogged(exerciseID: vm.exercises[0].id, setIndex: n + 1, context: ctx)
+        }
+        return vm.exercises[0].coachMessage
+    }
+
+    func test_theCoachNote_promisesNothing_whenAnAddedSessionHasNoLaterOne() throws {
+        let ctx = try context(); pin(at(12, 18, 18)); let b = programBlock(ctx)
+        let athletic = session(ctx, b, at(12, 18), label: "Athletic", item()); try ctx.save()
+        let note = try noteAfterLogging(athletic, ctx)
+        XCTAssertTrue(note.contains("increase earned"), note)
+        XCTAssertTrue(note.hasSuffix("No later session is planned to take it, so set the load yourself next time."), note)
+        XCTAssertFalse(note.contains("next block"), note)
+        XCTAssertEqual(athletic.items[0].coachNote, note, "and that is what is stored")
+    }
+
+    func test_theCoachNote_isUnchanged_onAProgramDay_andWhenALaterNamesakeIsPlanned() throws {
+        let ctx = try context(); pin(at(12, 18, 18)); let b = programBlock(ctx)
+        let program = session(ctx, b, at(12, 18), label: "Upper B", item()); program.programIndex = 2
+        let athletic = session(ctx, b, at(12, 17), label: "Athletic", item()); session(ctx, b, at(12, 24), week: 2, label: "Athletic", item()); try ctx.save()
+        XCTAssertTrue(try noteAfterLogging(program, ctx).hasSuffix("That carries into your next block."))
+        let note = try noteAfterLogging(athletic, ctx)
+        XCTAssertTrue(note.contains("Next session: 102.5"), note)
+    }
+
     func test_aTopSetComesAlong() throws {
         let ctx = try context(); let b = programBlock(ctx)
         let i = added(ctx, b, at(12, 14, 9), "Heavy").items[0]
