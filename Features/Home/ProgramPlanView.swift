@@ -213,7 +213,7 @@ struct ProgramPlanView: View {
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
-                    newSessionDate = Calendar.current.date(byAdding: .day, value: 1, to: Date()) ?? Date()
+                    newSessionDate = Date()
                     newSessionDayLabel = ""
                     showAddSessionSheet = true
                 } label: {
@@ -301,6 +301,26 @@ struct ProgramPlanView: View {
                         .textInputAutocapitalization(.words)
                 }
 
+                let repeats = AddedSessionRepeat.options(in: sessions)
+                if !repeats.isEmpty {
+                    Section {
+                        ForEach(repeats) { option in
+                            Button { repeatSession(option, on: newSessionDate) } label: {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(option.name)
+                                    Text("Last done \(option.date.formatted(date: .abbreviated, time: .omitted)) · \(option.exerciseCount) exercise\(option.exerciseCount == 1 ? "" : "s")")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    } header: {
+                        Text("Repeat")
+                    } footer: {
+                        Text("One tap adds it on the date above, with its exercises, sets and reps, and the last load you used for each.")
+                    }
+                }
+
                 Section("Quick pick") {
                     Button("Tomorrow") {
                         newSessionDate = Calendar.current.date(byAdding: .day, value: 1, to: Date()) ?? Date()
@@ -372,10 +392,8 @@ struct ProgramPlanView: View {
         let day = calendar.startOfDay(for: date)
 
         // Block duplicates with an explicit alert (no silent failure).
-        let alreadyExists = sessions.contains { calendar.isDate($0.date, inSameDayAs: day) }
-        if alreadyExists {
-            addSessionErrorMessage = "A session already exists on \(day.formatted(date: .abbreviated, time: .omitted))."
-            showAddSessionError = true
+        if AddedSessionRepeat.isTaken(day, by: sessions, calendar: calendar) {
+            showDayTaken(day)
             return
         }
 
@@ -409,6 +427,25 @@ struct ProgramPlanView: View {
             addSessionErrorMessage = "Save failed: \(error)"
             showAddSessionError = true
             print("⚠️ Failed to save session: \(error)")
+        }
+    }
+
+    private func showDayTaken(_ day: Date) {
+        addSessionErrorMessage = "A session already exists on \(day.formatted(date: .abbreviated, time: .omitted))."
+        showAddSessionError = true
+    }
+
+    /// Repeat: the named session again on `date`, from its latest version.
+    private func repeatSession(_ option: AddedSessionRepeat.Option, on date: Date) {
+        do {
+            try AddedSessionRepeat.create(option, on: date, week: insertionWeekIndex(for: date), meso: activeMesoBlock, in: modelContext)
+            Haptics.success()
+            showAddSessionSheet = false
+        } catch AddedSessionRepeat.RepeatError.dayTaken {
+            showDayTaken(date)
+        } catch {
+            addSessionErrorMessage = "Save failed: \(error)"
+            showAddSessionError = true
         }
     }
 
