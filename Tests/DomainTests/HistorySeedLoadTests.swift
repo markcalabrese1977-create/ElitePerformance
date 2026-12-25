@@ -488,8 +488,8 @@ final class OpeningLoadTests: XCTestCase {
     func test_factor_progressing_is95() throws {
         XCTAssertEqual(size([session(try makeContext(), load: [200])], verdict: .progressing).load, 190)
     }
-    func test_factor_holding_is90() throws {
-        XCTAssertEqual(size([session(try makeContext(), load: [200])], verdict: .plateaued).load, 180)
+    func test_factor_holding_is95() throws {
+        XCTAssertEqual(size([session(try makeContext(), load: [200])], verdict: .plateaued).load, 190)
     }
     func test_factor_declining_is85() throws {
         XCTAssertEqual(size([session(try makeContext(), load: [200])], verdict: .declining).load, 170)
@@ -500,8 +500,8 @@ final class OpeningLoadTests: XCTestCase {
     func test_barWeight_landsOnTheBarPlusWholeSteps() throws {
         let ctx = try makeContext()
         let p = UserProfile(minLoadIncrement: 5); p.setLoadBase(31, exerciseId: lift)
-        // 236 x 8, holding: 236 x 0.9 = 212.4 -> 31 + 36 x 5 = 211
-        XCTAssertEqual(size([session(ctx, load: [236])], verdict: .plateaued, settings: settings(p)).load, 211)
+        // 236 x 8, holding: 236 x 0.95 = 224.2 -> 31 + 38 x 5 = 221
+        XCTAssertEqual(size([session(ctx, load: [236])], verdict: .plateaued, settings: settings(p)).load, 221)
     }
 
     func test_step_isTheLiftersOwn() throws {
@@ -628,7 +628,7 @@ final class OpeningLoadTests: XCTestCase {
             size([session(try makeContext(), daysAgo: daysAgo, load: [1000])], verdict: verdict, settings: settings(UserProfile(minLoadIncrement: 1))).load
         }
         XCTAssertEqual(try load(.progressing, daysAgo: 20), 902, "0.95 x 0.95")
-        XCTAssertEqual(try load(.plateaued, daysAgo: 40), 810, "0.90 x 0.90")
+        XCTAssertEqual(try load(.plateaued, daysAgo: 40), 855, "0.95 x 0.90")
         XCTAssertEqual(try load(.declining, daysAgo: 20), 807, "0.85 x 0.95")
         XCTAssertEqual(try load(.declining, daysAgo: 5), 850)
     }

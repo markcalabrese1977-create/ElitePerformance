@@ -400,7 +400,7 @@ final class MesoComparisonTests: XCTestCase {
         XCTAssertTrue(source.contains("Starting loads are \(low) to \(high)% of your best set in this meso, by how each lift was going, and lower after time off."),
                       "the Start next meso line states the rule's shares")
         XCTAssertLessThan(OpeningLoad.timeFactor(daysSinceLastSet: 15), 1, "\"lower after time off\"")
-        XCTAssertTrue(source.contains("A new block often starts below the previous peak, more so after a stall or time off, so values early in the block"),
+        XCTAssertTrue(source.contains("A new block often starts below the previous peak, more so after a decline or time off, so values early in the block"),
                       "the comparison footer states the same rule")
         XCTAssertFalse(source.contains("oads are 95% of"), "the old flat 95% wording is gone")
     }

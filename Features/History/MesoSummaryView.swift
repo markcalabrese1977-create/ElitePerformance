@@ -1029,7 +1029,7 @@ struct MesoComparisonSection: View {
                     changesGroup(c)
                     musclesGroup(c)
                     notesGroup(c)
-                    Text("A new block often starts below the previous peak, more so after a stall or time off, so values early in the block below the old peak are not regressions. Comparisons use regular working sets only (no deload or maintenance weeks).")
+                    Text("A new block often starts below the previous peak, more so after a decline or time off, so values early in the block below the old peak are not regressions. Comparisons use regular working sets only (no deload or maintenance weeks).")
                         .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 .padding()

@@ -43,8 +43,7 @@ enum OpeningLoad {
     /// The share of its previous-block best a lift opens at. No verdict reads as insufficient: nothing says it should open lower.
     static func factor(for verdict: ExerciseVerdict?) -> Double {
         switch verdict {
-        case .progressing?: return 0.95
-        case .plateaued?: return 0.90
+        case .progressing?, .plateaued?: return 0.95
         case .declining?: return 0.85
         case .insufficient?, nil: return 1.0
         }

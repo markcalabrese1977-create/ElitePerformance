@@ -876,9 +876,9 @@ final class NextMesoVerdictGateTests: XCTestCase {
         let (ctx, meso) = try makeOldBlock()
         let p = plan(ctx, meso, startsIn: 1)          // 13 days after the last session: no time cut
         let bench = try item(p, "bench_press"), row = try item(p, "seated_cable_row"), pull = try item(p, "wide_grip_pulldown")
-        XCTAssertEqual([bench.seed, row.seed, pull.seed], [180, 110, 125], "200 x 0.90, 120 x 0.95 = 114, 150 x 0.85 = 127.5, down to a 5 lb step")
-        XCTAssertEqual([bench.seedFactor, row.seedFactor, pull.seedFactor], [0.90, 0.95, 0.85])
-        XCTAssertEqual(StartNextMesoModel.sourceText(bench), "Holding for 5 sessions: starting at 90% of your best.")
+        XCTAssertEqual([bench.seed, row.seed, pull.seed], [190, 110, 125], "200 x 0.95, 120 x 0.95 = 114, 150 x 0.85 = 127.5, down to a 5 lb step")
+        XCTAssertEqual([bench.seedFactor, row.seedFactor, pull.seedFactor], [0.95, 0.95, 0.85])
+        XCTAssertEqual(StartNextMesoModel.sourceText(bench), "Holding for 5 sessions: starting at 95% of your best.")
         XCTAssertEqual(StartNextMesoModel.sourceText(row), "Progressing: starting at 95% of your best.")
         XCTAssertEqual(StartNextMesoModel.sourceText(pull), "Declining: starting at 85% of your best.")
         XCTAssertTrue(p.previewLines().contains { $0.contains("Holding for 5 sessions") })
@@ -887,9 +887,9 @@ final class NextMesoVerdictGateTests: XCTestCase {
     func test_timeOff_cutsTheSeed_andThePreviewSaysSo() throws {
         let (ctx, meso) = try makeOldBlock()
         let three = plan(ctx, meso, startsIn: 8), six = plan(ctx, meso, startsIn: 30)
-        XCTAssertEqual(try item(three, "bench_press").seed, 170, "200 x 0.90 x 0.95 = 171")
-        XCTAssertEqual(try item(six, "bench_press").seed, 160, "200 x 0.90 x 0.90 = 162")
-        XCTAssertEqual(StartNextMesoModel.sourceText(try item(three, "bench_press")), "Holding for 5 sessions, 20 days since you trained it: starting at 86% of your best.")
+        XCTAssertEqual(try item(three, "bench_press").seed, 180, "200 x 0.95 x 0.95 = 180.5")
+        XCTAssertEqual(try item(six, "bench_press").seed, 170, "200 x 0.95 x 0.90 = 171")
+        XCTAssertEqual(StartNextMesoModel.sourceText(try item(three, "bench_press")), "Holding for 5 sessions, 20 days since you trained it: starting at 90% of your best.")
         XCTAssertEqual(StartNextMesoModel.sourceText(try item(six, "seated_cable_row")), "Progressing, 42 days since you trained it: starting at 86% of your best.")
     }
 
@@ -918,8 +918,8 @@ final class NextMesoVerdictGateTests: XCTestCase {
         let p = plan(ctx, meso, startsIn: 1)
         let shown = StartNextMesoModel.firstWeekRows(p).flatMap(\.items)
         let s = try item(p, smith)
-        XCTAssertEqual(s.seed, 167, "187 x 0.90 = 168.3, on a 42 lb bar in 5s")
-        XCTAssertEqual(s.topSeed, 202, "227 x 0.90 = 204.3")
+        XCTAssertEqual(s.seed, 177, "187 x 0.95 = 177.7, on a 42 lb bar in 5s")
+        XCTAssertEqual(s.topSeed, 212, "227 x 0.95 = 215.7")
         for load in [s.seed, s.topSeed] { XCTAssertEqual((load - 42).truncatingRemainder(dividingBy: 5), 0, accuracy: 1e-9, "\(load) can be loaded") }
 
         let block = try Svc.startNextMeso(p, in: ctx).meso
@@ -928,7 +928,7 @@ final class NextMesoVerdictGateTests: XCTestCase {
         XCTAssertEqual(week1.map(\.exerciseId), p.firstWeek.flatMap(\.items).map(\.exerciseId))
         for w in block.sessions {
             let i = try XCTUnwrap(w.items.first { $0.exerciseId == smith })
-            XCTAssertEqual(i.plannedLoadsBySet, [167, 167, 167, 202])
+            XCTAssertEqual(i.plannedLoadsBySet, [177, 177, 177, 212])
         }
     }
 

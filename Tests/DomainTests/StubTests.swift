@@ -5810,7 +5810,7 @@ final class PreparedWaveProgramTests: XCTestCase {
         let (next, old) = try store()
         let plan = SessionItemEditService.planNextMeso(meso: old, name: "Next", startDate: start, endOldMesoNow: true, context: next, now: at(-1))
         let opening = OpeningLoads(previous: old, history: try next.fetch(FetchDescriptor<Session>()), startDate: start, profile: try next.fetch(FetchDescriptor<UserProfile>()).first, customExercises: [])
-        for (id, load) in [(up, 215.0), (flat, 170), (down, 190), (barred, 196)] {
+        for (id, load) in [(up, 215.0), (flat, 180), (down, 190), (barred, 206)] {
             XCTAssertEqual(plan.sessions.first?.items.first { $0.exerciseId == id }?.seed, load, "\(id)")
             XCTAssertEqual(opening.size(for: id, goalReps: 8, targetRIR: 2).load, load, "\(id)")
         }
