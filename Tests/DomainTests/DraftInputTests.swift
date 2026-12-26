@@ -367,6 +367,37 @@ final class DraftInputTests: XCTestCase {
         XCTAssertFalse(text.contains("9+3"))
     }
 
+    // MARK: Both schedule styles
+
+    /// Flexible moves a session to today on its first LOGGED set. A typed set, saved by another control, neither moves it nor counts as
+    /// that first set; Fixed never moves it.
+    func test_flexibleAndFixed_typingDoesNotStartTheSession_loggingDoes() throws {
+        for style in [ScheduleStyle.fixed, .flexible] {
+            let w = try make()
+            let meso = MesoBlock(name: "Block", startDate: day(0), status: .active)
+            meso.scheduleStyle = style.rawValue
+            w.ctx.insert(meso)
+            w.today.meso = meso; w.next.meso = meso
+            w.today.date = day(2); w.next.date = day(9)
+            w.today.programIndex = 1; w.next.programIndex = 2
+            try w.ctx.save()
+            let planned = w.today.date
+
+            let vm = SessionScreenViewModel(session: w.today)
+            type(vm, 0, set: 1)
+            vm.setReduced(true, using: w.ctx)
+            vm.setReduced(false, using: w.ctx)
+            XCTAssertEqual(w.today.date, planned, "\(style): typing moves nothing")
+            XCTAssertNil(w.today.startedAt, "\(style)")
+            XCTAssertFalse(w.today.hasLoggedSet, "\(style)")
+
+            log(vm, 0, set: 1, w.ctx)
+            XCTAssertEqual(Calendar.current.isDateInToday(w.today.date), style == .flexible, "\(style): the first logged set")
+            XCTAssertEqual(w.bench.actualReps.first, 9, "\(style)")
+            XCTAssertNil(SetDraft.decode(w.bench.setDrafts)[1], "\(style)")
+        }
+    }
+
     // MARK: c. A note being typed
 
     func test_c_aNoteStillBeingTyped_isStoredWhenTheAppLeaves() throws {
