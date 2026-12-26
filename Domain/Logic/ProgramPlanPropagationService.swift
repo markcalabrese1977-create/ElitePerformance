@@ -49,7 +49,7 @@ struct ProgramPlanPropagationService {
         )
     }
 
-    /// The sessions a propagation from `source` may change: future, planned, in a LATER week of the same meso, SAME day slot
+    /// The sessions a propagation from `source` may change: still ahead (`StillAhead`), planned, in a LATER week of the same meso, SAME day slot
     /// (`DaySlot`: dayLabel plus its place among that week's sessions of the label, by programIndex), SAME wave letter(s). Never the
     /// source itself. The weekday is not part of it, so a session slid to another day still receives the edit; a later week with
     /// no session at that place is skipped (no fallback to another occurrence).
@@ -63,7 +63,7 @@ struct ProgramPlanPropagationService {
         for (week, sessions) in Dictionary(grouping: pool, by: { $0.weekIndex }) where week > source.weekIndex {
             let slots = DaySlot.slots(ofWeek: sessions)
             out += sessions.filter {
-                $0.status == .planned && $0.date > today && slots[$0.persistentModelID] == slot && waveLetters($0) == waves
+                $0.status == .planned && StillAhead.holds($0, byDate: $0.date > today) && slots[$0.persistentModelID] == slot && waveLetters($0) == waves
             }
         }
         return out.sorted { ($0.date, $0.programIndex ?? 0) < ($1.date, $1.programIndex ?? 0) }
@@ -199,14 +199,14 @@ struct ProgramPlanPropagationService {
 // MARK: - Apply to the block (by exercise)
 
 extension ProgramPlanPropagationService {
-    /// Future planned sessions of the SOURCE's meso with the same (trimmed) dayLabel. Never another meso.
-    static func blockTargets(from source: Session, in context: ModelContext) -> [Session] {
+    /// Planned sessions still ahead (`StillAhead`) of the SOURCE's meso with the same (trimmed) dayLabel. Never another meso.
+    static func blockTargets(from source: Session, in context: ModelContext, now: Date = Date()) -> [Session] {
         guard !WavePrescriptionGuard.isWaveBasedBlock(source), let meso = source.meso else { return [] }
         let label = source.dayLabel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !label.isEmpty else { return [] }
-        let today = Calendar.current.startOfDay(for: Date())
+        let today = Calendar.current.startOfDay(for: now)
         return meso.sessions.filter {
-            $0.id != source.id && $0.status == .planned && $0.date > today && !isDeloadSession($0) &&
+            $0.id != source.id && $0.status == .planned && StillAhead.holds($0, byDate: $0.date > today) && !isDeloadSession($0) &&
             ($0.dayLabel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "") == label
         }
     }

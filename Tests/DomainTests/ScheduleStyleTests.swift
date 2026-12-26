@@ -220,3 +220,36 @@ final class StillAheadMaxLoadTests: StillAheadTestCase {
         }
     }
 }
+
+@MainActor
+final class StillAheadCopyForwardTests: StillAheadTestCase {
+
+    private func days(_ s: [Session]) -> [Int] { s.map { cal.component(.day, from: $0.date) }.sorted() }
+    private func forward(_ b: Block) -> [Int] { days(ProgramPlanPropagationService.targets(from: b.done, in: b.ctx, now: now)) }
+    private func toBlock(_ b: Block) -> [Int] { days(ProgramPlanPropagationService.blockTargets(from: b.done, in: b.ctx, now: now)) }
+
+    func test_copyingAPlanForward_reachesPastDatedUnstartedSessions_onlyWhenFlexible() throws {
+        for (style, expected) in [(ScheduleStyle.fixed, [28]), (.flexible, [14, 21, 28])] {
+            let b = try make(style)
+            XCTAssertEqual(forward(b), expected, "later weeks, \(style)")
+            XCTAssertEqual(toBlock(b), expected, "apply to the block, \(style)")
+        }
+    }
+
+    func test_pastSkippedAndAddedSessions_areLeftAloneInBothStyles() throws {
+        for style in ScheduleStyle.allCases {
+            let b = try make(style)
+            b.first.skippedAt = now; b.second.skippedAt = now
+            _ = try added(b)
+            XCTAssertEqual(forward(b), [28], "\(style)")
+            XCTAssertEqual(toBlock(b), [28], "\(style)")
+        }
+    }
+
+    func test_theCopy_isWritten_toThePastDatedSession_onFlexible() throws {
+        let b = try make(.flexible)
+        b.done.items[0].targetRIR = 1
+        ProgramPlanPropagationService.applyPlanEditsForward(from: b.done, in: b.ctx, now: now)
+        XCTAssertEqual([b.first, b.second, b.next].map { $0.items[0].targetRIR }, [1, 1, 1])
+    }
+}
