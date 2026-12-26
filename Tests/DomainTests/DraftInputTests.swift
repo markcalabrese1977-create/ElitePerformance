@@ -367,6 +367,15 @@ final class DraftInputTests: XCTestCase {
         XCTAssertFalse(text.contains("9+3"))
     }
 
+    func test_aFieldWritingBackWhatItShows_recordsNoDraft() throws {
+        let w = try make()
+        let vm = SessionScreenViewModel(session: w.today)
+        let id = vm.exercises[0].id, row = vm.exercises[0].sets[0]
+        vm.updateActualLoad(exerciseID: id, setIndex: 1, text: row.actualLoadText)
+        vm.updateActualReps(exerciseID: id, setIndex: 1, text: row.actualRepsText)
+        XCTAssertNil(w.bench.setDrafts)
+    }
+
     // MARK: Both schedule styles
 
     /// Flexible moves a session to today on its first LOGGED set. A typed set, saved by another control, neither moves it nor counts as

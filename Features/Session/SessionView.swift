@@ -2045,7 +2045,7 @@ final class SessionScreenViewModel: ObservableObject {
 
     func updateActualLoad(exerciseID: UUID, setIndex: Int, text: String) {
         editInput(exerciseID, setIndex) { set in
-            guard set.actualLoadText != text else { return }
+            let changed = set.actualLoadText != text     // a field writing back what it shows is not typing
             set.actualLoadText = text
 
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2055,13 +2055,13 @@ final class SessionScreenViewModel: ObservableObject {
                 // nil = unreadable, or the text a stored load already displays as: no write (no drift).
                 set.actualLoad = max(0, value)
             }
-            if set.isOpen { set.draft.loadText = text; set.draft.load = set.actualLoad }
+            if set.isOpen, changed { set.draft.loadText = text; set.draft.load = set.actualLoad }
         }
     }
 
     func updateActualReps(exerciseID: UUID, setIndex: Int, text: String) {
         editInput(exerciseID, setIndex) { set in
-            guard set.actualRepsText != text else { return }
+            let changed = set.actualRepsText != text
             set.actualRepsText = text
 
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2070,7 +2070,7 @@ final class SessionScreenViewModel: ObservableObject {
             } else if let value = Int(trimmed) {
                 set.actualReps = value
             }
-            if set.isOpen { set.draft.repsText = text; set.draft.reps = set.actualReps }
+            if set.isOpen, changed { set.draft.repsText = text; set.draft.reps = set.actualReps }
         }
     }
 
