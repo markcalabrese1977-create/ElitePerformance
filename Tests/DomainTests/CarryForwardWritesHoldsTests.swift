@@ -159,13 +159,96 @@ final class CarryForwardWritesHoldsTests: XCTestCase {
         XCTAssertEqual(tgt.suggestedLoad, 300, accuracy: 0.001)
     }
 
-    func test_exemptExercise_writesNothing() throws {
-        let pushdown = "cable_tricep_rope_pushdown"
-        for reps in [[12, 12, 10], [6, 6, 6]] {
+    // MARK: - Fixed load: the plan is the load the lifter used
+
+    private let pushdown = "cable_tricep_rope_pushdown"
+
+    /// Holds, a rep crash (the coach would say 95%) and the top of the range (the coach gives no load): all plan what was lifted.
+    func test_fixedLoad_plansTheLoadUsed() throws {
+        for reps in [[12, 12, 10], [6, 6, 6], [12, 12, 12]] {
             let tgt = target(pushdown, seed: 70)
             try run(source(pushdown, load: 60, reps: reps), tgt, context: try fixedLoadContext(pushdown))
-            XCTAssertEqual(tgt.suggestedLoad, 70, accuracy: 0.001, "\(reps)")
+            XCTAssertEqual(tgt.suggestedLoad, 60, accuracy: 0.001, "\(reps)")
+            XCTAssertEqual(tgt.plannedLoadsBySet, [60, 60, 60], "\(reps)")
         }
+    }
+
+    /// Lifted above the plan: the plan follows the lifter, and no further.
+    func test_fixedLoad_coachNeverStepsUp() throws {
+        for reps in [[12, 12, 12], [15, 15, 15]] {
+            let tgt = target(pushdown, seed: 50)
+            try run(source(pushdown, load: 60, reps: reps), tgt, context: try fixedLoadContext(pushdown))
+            XCTAssertEqual(tgt.suggestedLoad, 60, accuracy: 0.001, "\(reps)")
+        }
+    }
+
+    func test_fixedLoad_setsDiffer_planIsTheLastCountedWorkingSet() throws {
+        let tgt = target(pushdown, seed: 27.5)
+        try run(source(pushdown, load: 35, reps: [10, 10, 10], loads: [35, 35, 25]), tgt, context: try fixedLoadContext(pushdown))
+        XCTAssertEqual(tgt.suggestedLoad, 25, accuracy: 0.001)
+    }
+
+    func test_fixedLoad_editedPlan_painAndFlaggedSource_areLeftAlone() throws {
+        let edited = target(pushdown, seed: 70, edited: true)
+        try run(source(pushdown, load: 60, reps: [12, 12, 10]), edited, context: try fixedLoadContext(pushdown))
+        XCTAssertEqual(edited.suggestedLoad, 70, accuracy: 0.001, "edited")
+
+        let sore = source(pushdown, load: 60, reps: [12, 12, 10])
+        sore.setFeedbackBySet = [SetFeedback.pain.rawValue, "", ""]
+        let afterPain = target(pushdown, seed: 70)
+        try run(sore, afterPain, context: try fixedLoadContext(pushdown))
+        XCTAssertEqual(afterPain.suggestedLoad, 70, accuracy: 0.001, "pain")
+
+        let flagged = target(pushdown, seed: 70)
+        try run(source(pushdown, load: 60, reps: [12, 12, 10], override: .jointTenderness), flagged, context: try fixedLoadContext(pushdown))
+        XCTAssertEqual(flagged.suggestedLoad, 70, accuracy: 0.001, "temporarily reduced load")
+    }
+
+    /// Saving an older session again never puts its load over one from a later session.
+    func test_fixedLoad_targetFollowsTheLatestSession_notAnOlderOneSavedAgain() throws {
+        let ctx = try fixedLoadContext(pushdown)
+        let older = Session(date: day(-8), status: .completed, weekIndex: 1, dayLabel: "Legs A", items: [source(pushdown, load: 50, reps: [12, 12, 10])])
+        let later = Session(date: day(-1), status: .completed, weekIndex: 2, dayLabel: "Legs A", items: [source(pushdown, load: 60, reps: [12, 12, 10])])
+        let tgt = target(pushdown, seed: 60)
+        [older, later, Session(date: day(6), status: .planned, weekIndex: 3, dayLabel: "Legs A", items: [tgt])].forEach(ctx.insert)
+        try ctx.save()
+        PlanMemoryEngine(context: ctx).carryForwardPlans(from: older)
+        XCTAssertEqual(tgt.suggestedLoad, 60, accuracy: 0.001)
+    }
+
+    /// The next same-day session already under way keeps its plan.
+    func test_fixedLoad_startedSessionIsNotWritten() throws {
+        let tgt = target(pushdown, seed: 70)
+        tgt.actualReps = [10, 0, 0]; tgt.actualLoads = [70, 0, 0]
+        try run(source(pushdown, load: 60, reps: [12, 12, 10]), tgt, context: try fixedLoadContext(pushdown))
+        XCTAssertEqual(tgt.suggestedLoad, 70, accuracy: 0.001)
+    }
+
+    /// A blank next session: the plan is the load used (15), not the source's plan (17.5) or a projection under it.
+    func test_fixedLoad_blankTarget_takesTheLoadUsed() throws {
+        let tgt = target(pushdown, seed: 0)
+        let src = source(pushdown, load: 17.5, reps: [12, 12, 12], loads: [15, 15, 15])
+        try run(src, tgt, context: try fixedLoadContext(pushdown))
+        XCTAssertEqual(tgt.suggestedLoad, 15, accuracy: 0.001)
+        XCTAssertEqual(tgt.plannedLoadsBySet, [15, 15, 15])
+    }
+
+    /// After a rep crash the coach would seed a blank plan 5% down; a fixed load is not stepped.
+    func test_fixedLoad_blankTarget_afterARepCrash_isNotSteppedDown() throws {
+        let tgt = target(pushdown, seed: 0)
+        try run(source(pushdown, load: 60, reps: [6, 6, 6]), tgt, context: try fixedLoadContext(pushdown))
+        XCTAssertEqual(tgt.suggestedLoad, 60, accuracy: 0.001)
+    }
+
+    func test_fixedLoad_topSet_plansTheTopLoadUsed() throws {
+        let ctx = try fixedLoadContext(pushdown)
+        let src = source(pushdown, load: 60, reps: [12, 12, 10, 8], loads: [60, 60, 60, 80], targetSets: 3)
+        src.setRolesBySet = SessionItem.roles(backOffs: 3, tops: 1)
+        let tgt = target(pushdown, seed: 70)
+        tgt.setRolesBySet = SessionItem.roles(backOffs: 3, tops: 1)
+        tgt.plannedLoadsBySet = [70, 70, 70, 90]
+        try run(src, tgt, context: ctx)
+        XCTAssertEqual(tgt.plannedLoadsBySet, [60, 60, 60, 80])
     }
 
     func test_deloadTarget_writesNothing() throws {
@@ -415,7 +498,7 @@ final class CarryForwardWritesHoldsTests: XCTestCase {
             for banned in ["next week", "next session", "lowered", "same load", "stays as set"] {
                 XCTAssertFalse(lower.contains(banned), "\(reps): \(msg)")
             }
-            XCTAssertEqual(tgt.suggestedLoad, 70, accuracy: 0.001, "and nothing was written")
+            XCTAssertEqual(tgt.suggestedLoad, 60, accuracy: 0.001, "planned at the load used, not the coach's lowering")
         }
     }
 

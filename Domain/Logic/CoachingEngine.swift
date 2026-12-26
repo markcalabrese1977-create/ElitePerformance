@@ -980,7 +980,7 @@ struct CoachingEngine {
                 let lead = "Reps came in well under the bottom of the range across multiple sets."
                 if isProgressionExempt {
                     // Fixed-load: no load number and no claim of a lowering or a landing, for
-                    // any target state — carry-forward never writes an exempt exercise's plan.
+                    // any target state — carry-forward plans the load used, never this one.
                     msg = "\(lead) Load is fixed on this exercise; change it yourself if you want to rebuild in range."
                 } else if case .unresolved = carryForwardTarget {
                     msg = "\(lead) Backing the load down to \(LoadFormatter(unit: unit).oneDecimal(reduced)) next session to rebuild in range."

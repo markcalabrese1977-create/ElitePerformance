@@ -28,6 +28,18 @@ class FlexibleOrderTestCase: StillAheadTestCase {
 @MainActor
 final class FlexibleCarryForwardTests: FlexibleOrderTestCase {
 
+    /// Fixed load: an older session saved again does not put its load over a later one's, even onto a session nobody has trained yet.
+    func test_fixedLoad_anOlderSessionSavedAgain_leavesTheLaterLoad() throws {
+        let b = try make(.flexible)
+        let profile = UserProfile()
+        profile.setProgressionExempt(true, exerciseId: b.done.items[0].exerciseId)
+        b.ctx.insert(profile)
+        b.first.items[0].suggestedLoad = 100; b.first.items[0].plannedLoadsBySet = [100, 100, 100]
+        try finish(b.second, on: 15, in: b.ctx)                   // done ahead of Dec 14's session, at 100
+        PlanMemoryEngine(context: b.ctx).carryForwardPlans(from: b.done, now: now)
+        XCTAssertEqual(b.first.items[0].suggestedLoad, 100, accuracy: 0.001, "not the older 110")
+    }
+
     func test_aLateFinish_carriesToTheNextSessionInProgramOrder() throws {
         for (style, wrote) in [(ScheduleStyle.fixed, [false, true]), (.flexible, [true, false])] {
             let b = try make(style)

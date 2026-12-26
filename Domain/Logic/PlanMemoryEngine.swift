@@ -344,6 +344,14 @@ struct PlanMemoryEngine {
                 }
             }
 
+            // Fixed-load lift: whatever the coach or the projection wrote above, the plan is the load the lifter used.
+            if isProgressionExempt, !sourceItem.setFeedbackBySet.contains(SetFeedback.pain.rawValue),
+               sourceItem.loadOverrideReason?.suppressesEarnedProgression != true,
+               let used = CoachingEngine.heldLoad(for: sourceItem, policy: policy), used > 0 {
+                targetItem.suggestedLoad = used
+                targetItem.plannedLoadsBySet = Self.propagatedPlan(used, for: targetItem)
+            }
+
             // The load as it will be stored (the lifter's bar weight and max applied), so the notes below are checked against it. The same two
             // steps run again when this iteration ends; both leave an adjusted load as it is.
             Self.alignToBase(on: targetItem, profile: profile, step: loadIncrement, unit: unit)
@@ -679,7 +687,6 @@ struct PlanMemoryEngine {
         now: Date = Date()
     ) -> PropagationDecision {
         guard progressionEnabled else { return .skip("progression disabled") }
-        guard !isProgressionExempt else { return .skip("exempt (fixed-load) exercise") }
         guard sourceItem.hasTopSet, targetItem.hasTopSet else { return .skip("no top set on source or target") }
         guard !targetItem.planEdited else { return .skip("target plan edited by the user") }
         guard CoachingEngine.hasTopEvidence(sourceItem) else { return .skip("top set not logged") }
@@ -689,6 +696,11 @@ struct PlanMemoryEngine {
         guard targetItem.waveRaw?.lowercased() != "deload" else { return .skip("deload target holds") }
         if ExerciseCatalog.isBodyweight(exerciseId: targetItem.exerciseId, customExercises: customExercises) {
             return .skip("bodyweight target")
+        }
+        if isProgressionExempt {
+            return fixedLoadDecision(
+                used: CoachingEngine.topWorkingIndices(for: sourceItem).last.map { sourceItem.actualLoads[$0] },
+                sourceItem: sourceItem, targetItem: targetItem, session: session, allSessions: allSessions)
         }
         let projection = LoadProjectionService.project(
             exerciseId: targetItem.exerciseId,
@@ -761,8 +773,6 @@ struct PlanMemoryEngine {
         now: Date = Date()
     ) -> PropagationDecision {
         guard progressionEnabled else { return .skip("progression disabled") }
-        // Fixed-load exercise: an exempt source never writes an increase anywhere.
-        guard !isProgressionExempt else { return .skip("exempt (fixed-load) exercise") }
         guard !targetItem.planEdited else { return .skip("target plan edited by the user") }
         // Incomplete evidence: fewer than min(sets, 3) primary working sets were logged, so
         // there is nothing reliable to write (a 4-set item with 3 logged still qualifies).
@@ -778,6 +788,10 @@ struct PlanMemoryEngine {
         guard targetItem.waveRaw?.lowercased() != "deload" else { return .skip("deload target holds") }
         if ExerciseCatalog.isBodyweight(exerciseId: targetItem.exerciseId, customExercises: customExercises) {
             return .skip("bodyweight target")
+        }
+        if isProgressionExempt {
+            return fixedLoadDecision(used: CoachingEngine.heldLoad(for: sourceItem, policy: policy),
+                                     sourceItem: sourceItem, targetItem: targetItem, session: session, allSessions: allSessions)
         }
 
         let projection = LoadProjectionService.project(
@@ -831,6 +845,28 @@ struct PlanMemoryEngine {
         // Every recommendation with a load propagates — bump, hold or reduce — onto an
         // unedited target: the target tracks the latest same-letter evidence.
         return .write(recommendedLoad)
+    }
+
+    /// A fixed-load lift's next plan is `used`, the load the lifter used: never the coach's step up or down. `used` is the last
+    /// counted working set (`heldLoad`), so 35, 35, 25 plans 25: the load the session ended on, which is what a hold is read from
+    /// for every lift. Only an unstarted session is written, and never from a session older than the latest one of that day that
+    /// trained the lift.
+    private func fixedLoadDecision(used: Double?, sourceItem: SessionItem, targetItem: SessionItem, session: Session,
+                                   allSessions: [Session]) -> PropagationDecision {
+        if sourceItem.setFeedbackBySet.contains(SetFeedback.pain.rawValue) { return .skip("pain flag") }
+        guard let used, used > 0 else { return .skip("no load logged") }
+        guard let target = allSessions.first(where: { s in s.items.contains { $0 === targetItem } }),
+              BlockReschedule.isUnstarted(target) else { return .skip("target session already started or finished") }
+        let exercise = ExerciseCatalog.canonicalExerciseId(for: sourceItem.exerciseId)
+        let finished = session.completedAt ?? session.date
+        let newer = allSessions.contains { s in
+            s !== session && s.status == .completed && s.countsAsPerformance && (s.completedAt ?? s.date) > finished
+                && s.meso?.persistentModelID == session.meso?.persistentModelID
+                && SessionDayLabelMatcher.matches(s.dayLabel, session.dayLabel)
+                && s.items.contains { ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) == exercise
+                    && !CoachingEngine.workingSetIndices(for: $0).isEmpty }
+        }
+        return newer ? .skip("a later session of this day trained the lift") : .write(used)
     }
 
     private func currentProfile() -> UserProfile? {
