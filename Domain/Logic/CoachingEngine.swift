@@ -227,6 +227,12 @@ struct CoachingEngine {
         return item.actualLoads[last]
     }
 
+    /// A fixed-load lift's "load used": the FIRST counted working set that carried a load, so 35, 35, 25 is 35 (the load the
+    /// lifter set out with, not one dropped to). nil when no counted set carried a load.
+    static func usedLoad(for item: SessionItem, policy: CoachingPolicy = .shipped) -> Double? {
+        countedSets(for: item, policy: policy).rows.map { item.actualLoads[$0] }.first { $0 > 0 }
+    }
+
     /// Logged top rows (reps and load > 0), by row. The role is the row's, never the logging order.
     static func topWorkingIndices(for item: SessionItem) -> [Int] {
         let count = min(item.actualReps.count, item.actualLoads.count)

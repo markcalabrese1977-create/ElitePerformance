@@ -182,10 +182,16 @@ final class CarryForwardWritesHoldsTests: XCTestCase {
         }
     }
 
-    func test_fixedLoad_setsDiffer_planIsTheLastCountedWorkingSet() throws {
-        let tgt = target(pushdown, seed: 27.5)
-        try run(source(pushdown, load: 35, reps: [10, 10, 10], loads: [35, 35, 25]), tgt, context: try fixedLoadContext(pushdown))
-        XCTAssertEqual(tgt.suggestedLoad, 25, accuracy: 0.001)
+    /// 35, 35, 25 plans 35: the first counted working set. The same onto a blank plan, and from a source planned with no load.
+    func test_fixedLoad_setsDiffer_planIsTheFirstCountedWorkingSet() throws {
+        for (seed, planned) in [(27.5, 35.0), (0, 35), (27.5, 0)] {
+            let tgt = target(pushdown, seed: seed)
+            let src = source(pushdown, load: planned, reps: [10, 10, 10], loads: [35, 35, 25])
+            try run(src, tgt, context: try fixedLoadContext(pushdown))
+            XCTAssertEqual(tgt.suggestedLoad, 35, accuracy: 0.001, "target \(seed), source plan \(planned)")
+            XCTAssertEqual(tgt.plannedLoadsBySet, [35, 35, 35], "target \(seed), source plan \(planned)")
+            if planned == 0 { XCTAssertEqual(src.suggestedLoad, 35, accuracy: 0.001, "adopted") }
+        }
     }
 
     func test_fixedLoad_editedPlan_painAndFlaggedSource_areLeftAlone() throws {
@@ -258,6 +264,18 @@ final class CarryForwardWritesHoldsTests: XCTestCase {
         tgt.plannedLoadsBySet = [70, 70, 70, 90]
         try run(src, tgt, context: ctx)
         XCTAssertEqual(tgt.plannedLoadsBySet, [60, 60, 60, 80])
+    }
+
+    /// Two top sets that differ: the first one is the load used.
+    func test_fixedLoad_topSetsDiffer_planIsTheFirst() throws {
+        let ctx = try fixedLoadContext(pushdown)
+        let src = source(pushdown, load: 60, reps: [12, 12, 10, 8, 8], loads: [60, 60, 60, 80, 70], targetSets: 3)
+        src.setRolesBySet = SessionItem.roles(backOffs: 3, tops: 2)
+        let tgt = target(pushdown, seed: 70)
+        tgt.setRolesBySet = SessionItem.roles(backOffs: 3, tops: 2)
+        tgt.plannedLoadsBySet = [70, 70, 70, 90, 90]
+        try run(src, tgt, context: ctx)
+        XCTAssertEqual(tgt.plannedLoadsBySet, [60, 60, 60, 80, 80])
     }
 
     func test_deloadTarget_writesNothing() throws {

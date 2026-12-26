@@ -399,8 +399,8 @@ enum PlaceholderRefresh {
         }
         func usable(_ i: SessionItem) -> Double? {
             guard i.loadOverrideReason?.suppressesEarnedProgression != true,
-                  let held = CoachingEngine.heldLoad(for: i), held > 0 else { return nil }
-            return held
+                  let used = CoachingEngine.usedLoad(for: i), used > 0 else { return nil }
+            return used
         }
         let previous = ProgramOrder.sessions(before: target, in: all).last { s in
             s.meso?.persistentModelID == meso.persistentModelID && SessionDayLabelMatcher.matches(s.dayLabel, target.dayLabel)

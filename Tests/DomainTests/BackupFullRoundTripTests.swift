@@ -4417,6 +4417,17 @@ final class PlaceholderRefreshTests: XCTestCase {
         XCTAssertEqual(next.suggestedLoad, 95)
     }
 
+    /// Sets that differ (90, 90, 70): a blank plan takes the first, from the same day's session or from the load last used.
+    func test_fixedLoad_blankPlan_setsDiffer_takesTheFirst() throws {
+        for label in ["Legs A", "Legs B"] {
+            let (ctx, meso) = try fixedCalf()
+            calfDay(ctx, meso, day(11, 10), .completed, label: label, load: 90).actualLoads = [90, 90, 70]
+            let next = calfDay(ctx, meso, day(11, 22), .planned, load: 0)
+            PlaceholderRefresh.run(in: ctx, now: now)
+            XCTAssertEqual(next.suggestedLoad, 90, label)
+        }
+    }
+
     func test_fixedLoad_aPlanWithALoad_isNotTouched() throws {
         let (ctx, meso) = try fixedCalf()
         _ = calfDay(ctx, meso, day(11, 10), .completed, load: 90)
