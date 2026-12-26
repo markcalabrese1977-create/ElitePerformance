@@ -2507,7 +2507,12 @@ final class SessionScreenViewModel: ObservableObject {
             let targets = allSessions.filter { other in
                 guard other.id != session.id else { return false }
                 guard other.status == .planned else { return false }
-                guard calendar.startOfDay(for: other.date) > sourceDate else { return false }
+                // Followed in program order, a program session's place decides; a started, skipped or added one goes by its date.
+                if ProgramOrder.applies(to: session), ProgramOrder.applies(to: other), BlockReschedule.isUnstarted(other) {
+                    guard ProgramOrder.precedes(session, other) else { return false }
+                } else {
+                    guard calendar.startOfDay(for: other.date) > sourceDate else { return false }
+                }
                 guard other.dayLabel?.trimmingCharacters(in: .whitespacesAndNewlines) == sourceDayLabel else { return false }
 
                 if let lhs = session.meso?.persistentModelID, let rhs = other.meso?.persistentModelID {

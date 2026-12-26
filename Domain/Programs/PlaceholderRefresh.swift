@@ -219,8 +219,8 @@ enum PlaceholderRefresh {
                 func sameSlot(_ i: SessionItem) -> Bool {
                     ExerciseCatalog.canonicalExerciseId(for: i.exerciseId) == canonical && (letter.isEmpty ? letterKey(i) != "deload" : letterKey(i) == letter)
                 }
-                let predecessor = all.last { s in
-                    s.date < target.date && s.meso?.persistentModelID == meso.persistentModelID
+                let predecessor = ProgramOrder.sessions(before: target, in: all).last { s in
+                    s.meso?.persistentModelID == meso.persistentModelID
                         && SessionDayLabelMatcher.matches(s.dayLabel, target.dayLabel)
                         && s.items.contains(where: sameSlot)
                 }

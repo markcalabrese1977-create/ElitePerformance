@@ -1,0 +1,321 @@
+import XCTest
+import SwiftData
+@testable import ElitePerformance
+
+/// A Flexible block is followed in program order, whatever the dates. Blocks as in `StillAheadTestCase`: Upper A done Dec 7, then
+/// unstarted on Dec 14 (`first`), 21 (`second`) and 28 (`next`).
+@MainActor
+class FlexibleOrderTestCase: StillAheadTestCase {
+    /// Finishes `s` on `day` (completion overwrites its date), 8 reps at 100.
+    func finish(_ s: Session, on day: Int, in ctx: ModelContext) throws {
+        done(s.items[0], reps: 8)
+        s.items[0].suggestedLoad = 100; s.items[0].plannedLoadsBySet = [100, 100, 100]
+        s.status = .completed; s.date = at(12, day, 12); s.completedAt = s.date
+        try ctx.save()
+    }
+
+    func empty(_ sessions: Session...) {
+        for s in sessions { s.items[0].suggestedLoad = 0; s.items[0].plannedLoadsBySet = [0, 0, 0] }
+    }
+
+    func target(_ source: Session, in ctx: ModelContext) throws -> Session? {
+        let all = try ctx.fetch(FetchDescriptor<Session>())
+        let item = PlanMemoryEngine.nextTargetItem(for: source.items[0], after: source, in: all)
+        return all.first { s in s.items.contains { $0 === item } }
+    }
+}
+
+@MainActor
+final class FlexibleCarryForwardTests: FlexibleOrderTestCase {
+
+    func test_aLateFinish_carriesToTheNextSessionInProgramOrder() throws {
+        for (style, wrote) in [(ScheduleStyle.fixed, [false, true]), (.flexible, [true, false])] {
+            let b = try make(style)
+            empty(b.second, b.next)
+            try finish(b.first, on: 22, in: b.ctx)                 // after Dec 21's date
+            PlanMemoryEngine(context: b.ctx).carryForwardPlans(from: b.first, now: at(12, 22, 13))
+            XCTAssertEqual([b.second, b.next].map { $0.items[0].suggestedLoad > 0 }, wrote, "\(style)")
+        }
+    }
+
+    func test_aFinishDatedAfterEverySession_stillCarries_onFlexible() throws {
+        let b = try make(.flexible)
+        empty(b.second, b.next)
+        try finish(b.first, on: 30, in: b.ctx)
+        PlanMemoryEngine(context: b.ctx).carryForwardPlans(from: b.first, now: at(12, 30, 13))
+        XCTAssertGreaterThan(b.second.items[0].suggestedLoad, 0)
+        XCTAssertEqual(b.next.items[0].suggestedLoad, 0)
+    }
+
+    func test_theWaveLetterStillApplies() throws {
+        let b = try make(.flexible, wave: "a")
+        b.second.items[0].waveRaw = "b"
+        try finish(b.first, on: 30, in: b.ctx)
+        XCTAssertTrue(try target(b.first, in: b.ctx) === b.next)
+    }
+
+    func test_aSkippedSession_isPassedOver_inBothStyles() throws {
+        for style in ScheduleStyle.allCases {
+            let b = try make(style)
+            b.second.skippedAt = now
+            try finish(b.first, on: 22, in: b.ctx)
+            XCTAssertTrue(try target(b.first, in: b.ctx) === b.next, "\(style)")
+        }
+    }
+
+    func test_aStartedOrDoneSession_isPassedOver_onFlexible() throws {
+        let b = try make(.flexible)
+        try finish(b.second, on: 15, in: b.ctx)                    // week 3 done before week 2
+        try finish(b.first, on: 22, in: b.ctx)
+        XCTAssertTrue(try target(b.first, in: b.ctx) === b.next)
+    }
+
+    func test_anAddedSession_keepsItsDate() throws {
+        let b = try make(.flexible)
+        let early = try added(b, day: 16), later = try added(b, day: 24)
+        try finish(b.first, on: 22, in: b.ctx)
+        XCTAssertTrue(try target(b.first, in: b.ctx) === b.second, "Dec 16's added session is dated before the finish")
+        XCTAssertTrue(try target(early, in: b.ctx) === b.second, "an added source goes by date, as on Fixed days")
+        b.second.skippedAt = now
+        XCTAssertTrue(try target(b.first, in: b.ctx) === later, "Dec 24's comes before Dec 28")
+    }
+
+    func test_theCoachLine_readsTheNextWeek_inProgramOrder() throws {
+        let b = try make(.flexible, wave: "a")
+        b.second.items[0].waveRaw = "b"
+        try finish(b.first, on: 30, in: b.ctx)
+        let all = try b.ctx.fetch(FetchDescriptor<Session>())
+        let landing = PlanMemoryEngine.landing(for: b.first.items[0], in: b.first, target: b.next.items[0], allSessions: all)
+        XCTAssertEqual(landing?.nextWeekLetter, "b")
+    }
+}
+
+@MainActor
+final class FlexiblePredecessorTests: FlexibleOrderTestCase {
+
+    private func writes(_ b: Block) -> [Int: Double] {
+        let changes = PlaceholderRefresh.plan(in: b.ctx, now: now).filter { !$0.noteOnly }
+        return Dictionary(uniqueKeysWithValues: changes.map { ($0.session.weekIndex, $0.newLoad) })
+    }
+
+    /// Finishes `s` on `day` with one of its three sets at `load`.
+    private func short(_ s: Session, on day: Int, load: Double, _ ctx: ModelContext) throws {
+        s.items[0].actualReps = [8, 0, 0]; s.items[0].actualLoads = [load, 0, 0]; s.items[0].actualRIRs = [2] + RIREntry.unsetArray(count: 2)
+        s.items[0].isCompleted = true
+        s.status = .completed; s.date = at(12, day, 12); s.completedAt = s.date
+        try ctx.save()
+    }
+
+    func test_aSessionFinishedLate_isStillTheOneBeforeTheNext() throws {
+        for (style, expected) in [(ScheduleStyle.fixed, [4: 120.0]), (.flexible, [3: 120])] {
+            let b = try make(style)
+            try short(b.first, on: 22, load: 120, b.ctx)           // week 2, dated after week 3's; Fixed days reads week 3 as missed
+            XCTAssertEqual(writes(b), expected, "\(style)")
+        }
+    }
+
+    func test_aLaterSessionDoneEarly_isNotTheOneBefore() throws {
+        let b = try make(.flexible)
+        try short(b.next, on: 13, load: 130, b.ctx)                // week 4, dated before week 2's session
+        XCTAssertEqual(writes(b)[2], 110, "week 2 follows week 1")
+    }
+
+    func test_anAddedSessionBetween_countsByItsDate() throws {
+        let b = try make(.flexible)
+        try short(try added(b, day: 16), on: 16, load: 120, b.ctx)
+        XCTAssertEqual(writes(b)[3], 120)
+    }
+}
+
+@MainActor
+final class FlexibleAddForwardTests: FlexibleOrderTestCase {
+
+    private let lift = "incline_db_press"
+
+    /// Adds a lift to `source` and carries it forward; returns the weeks of the other sessions that got it.
+    private func reached(_ source: Session, _ b: Block) throws -> [Int] {
+        let item = item(50, id: lift); item.order = 2
+        source.items.append(item)
+        try b.ctx.save()
+        SessionScreenViewModel(session: source).propagateAddedExerciseForward(exerciseId: lift, context: b.ctx)
+        return try b.ctx.fetch(FetchDescriptor<Session>())
+            .filter { $0 !== source && $0.items.contains { $0.exerciseId == lift } }.map(\.weekIndex).sorted()
+    }
+
+    func test_addingForward_followsProgramOrder() throws {
+        for (style, weeks) in [(ScheduleStyle.fixed, [4]), (.flexible, [3, 4])] {
+            let b = try make(style)
+            b.first.date = at(12, 22, 12)                          // week 2 trained after week 3's date
+            XCTAssertEqual(try reached(b.first, b), weeks, "\(style)")
+        }
+    }
+
+    func test_aLaterSessionsAdd_doesNotReachAnEarlierWeek() throws {
+        let b = try make(.flexible)
+        b.first.date = at(12, 23, 12)                              // week 2, not yet done, dated after week 3
+        XCTAssertEqual(try reached(b.second, b), [4])
+    }
+
+    func test_skippedAndAddedSessions_goByDate_inBothStyles() throws {
+        for style in ScheduleStyle.allCases {
+            let b = try make(style)
+            b.first.skippedAt = now                                // week 2, dated Dec 14
+            b.second.date = at(12, 10, 12)                         // week 3 trained early
+            _ = try added(b, day: 25)                              // week 2 by its label, dated after it
+            XCTAssertEqual(try reached(b.second, b), [2, 2, 4], "\(style)")
+        }
+    }
+}
+
+@MainActor
+final class FlexibleUnitRoundingTests: FlexibleOrderTestCase {
+
+    private func rounded(_ b: Block) -> [Int] {
+        SessionItemEditService.planRoundToUnit(meso: b.meso, unit: .kg, increment: 2.5, profile: nil, now: now)
+            .targets.map { cal.component(.day, from: $0.date) }.sorted()
+    }
+
+    func test_roundingAfterAUnitSwitch_reachesPastDatedUnstartedSessions_onlyWhenFlexible() throws {
+        for (style, days) in [(ScheduleStyle.fixed, [28]), (.flexible, [21, 28])] {
+            XCTAssertEqual(rounded(try make(style)), days, "\(style): Dec 14 has no load to round")
+        }
+    }
+
+    func test_pastSkippedAndAddedSessions_areLeftAloneInBothStyles() throws {
+        for style in ScheduleStyle.allCases {
+            let b = try make(style)
+            b.second.skippedAt = now
+            _ = try added(b)
+            XCTAssertEqual(rounded(b), [28], "\(style)")
+        }
+    }
+}
+
+@MainActor
+final class FlexibleInsertDeloadTests: FlexibleOrderTestCase {
+
+    func test_onlyWeeksFromTheNextUnstartedSessionOnward_areOffered() throws {
+        for (style, weeks) in [(ScheduleStyle.fixed, [4]), (.flexible, [4])] {
+            let b = try make(style)
+            try finish(b.second, on: 21, in: b.ctx)                // week 3 done, week 2 not
+            XCTAssertEqual(SessionItemEditService.eligibleDeloadWeeks(meso: b.meso, now: now), weeks, "\(style)")
+            let plan = SessionItemEditService.planInsertDeloadWeek(meso: b.meso, context: b.ctx, now: now)
+            XCTAssertNil(plan.refusal, "\(style): the first week offered is one the insert takes")
+            XCTAssertEqual(plan.weekIndex, 4, "\(style)")
+        }
+    }
+}
+
+/// Angela's Dec 25 20:33 backup, her block set one way or the other, sessions finished through the session screen's own path.
+/// TEST_RUNNER_EP_ANGELA_1225.
+@MainActor
+final class FlexibleOrderAngelaBackupTests: XCTestCase {
+
+    private var keep: [ModelContainer] = []
+
+    private struct Store { let container: ModelContainer, ctx: ModelContext, all: [Session] }
+
+    private func day(_ month: Int, _ day: Int, year: Int) -> Date {
+        Calendar.current.date(from: DateComponents(year: year, month: month, day: day, hour: 18))!
+    }
+
+    private func pin(_ now: Date) { SessionScreenViewModel.clock = { now }; PlaceholderRefresh.clock = { now } }
+
+    private func restore(_ style: ScheduleStyle, launchedAt now: Date) throws -> Store {
+        guard let path = ProcessInfo.processInfo.environment["EP_ANGELA_1225"] else { throw XCTSkip("set TEST_RUNNER_EP_ANGELA_1225") }
+        for k in UserDefaults.standard.dictionaryRepresentation().keys where k.hasSuffix(".completed") { UserDefaults.standard.removeObject(forKey: k) }
+        pin(now)
+        let c = try BackupTestSupport.makeContainer()
+        keep.append(c)
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: c)
+        let ctx = ModelContext(c)
+        try ctx.fetch(FetchDescriptor<MesoBlock>()).filter { $0.status == .active }.forEach { $0.scheduleStyle = style.rawValue }
+        try ctx.save()
+        StartupBackfills.run(using: c)
+        let fresh = ModelContext(c)
+        return Store(container: c, ctx: fresh, all: try fresh.fetch(FetchDescriptor<Session>(sortBy: [SortDescriptor(\Session.date)])))
+    }
+
+    private func session(_ index: Int, _ store: Store) throws -> Session { try XCTUnwrap(store.all.first { $0.programIndex == index }) }
+
+    /// Every planned load of the block's other sessions, by program index and exercise.
+    private func loads(_ store: Store, besides done: Int) -> [String: [Double]] {
+        var out: [String: [Double]] = [:]
+        for s in store.all where s.programIndex != nil && s.programIndex != done {
+            for i in s.items { out["\(s.programIndex!)|\(i.exerciseId)"] = [i.suggestedLoad] + i.plannedLoadsBySet }
+        }
+        return out
+    }
+
+    /// Logs every planned set 10 lb over its planned load (so a carried load is visible) and finishes. Returns what changed elsewhere.
+    private func finish(_ index: Int, at now: Date, _ store: Store) throws -> [String: (before: [Double], after: [Double])] {
+        pin(now)
+        let before = loads(store, besides: index)
+        let vm = SessionScreenViewModel(session: try session(index, store))
+        for ex in vm.exercises {
+            for set in ex.sets where ex.isPlannedRow(set) {
+                let load = Double(set.plannedLoadText).map { $0 > 0 ? LoadFormatter.number($0 + 10) : set.plannedLoadText } ?? set.plannedLoadText
+                vm.updateActualLoad(exerciseID: ex.id, setIndex: set.index, text: load)
+                vm.updateActualReps(exerciseID: ex.id, setIndex: set.index, text: "\(set.plannedReps)")
+                vm.handleSetLogged(exerciseID: ex.id, setIndex: set.index, context: store.ctx)
+            }
+        }
+        XCTAssertTrue(vm.isSessionComplete, "session \(index)")
+        try vm.finish(using: store.ctx, recap: vm.buildRecap(using: store.ctx))
+        XCTAssertEqual(try session(index, store).status, .completed, "session \(index)")
+        let after = loads(store, besides: index)
+        return Dictionary(uniqueKeysWithValues: before.keys.filter { before[$0] != after[$0] }.map { ($0, (before[$0]!, after[$0]!)) })
+    }
+
+    /// The working sessions that changed. Week 10 (46 to 50) is the block's scheduled deload, which the refresh re-sizes from the latest
+    /// working loads after every finish, in both styles: it is not where a finished session's loads are carried.
+    private func targets(_ changes: [String: (before: [Double], after: [Double])]) -> [Int] {
+        Set(changes.keys.compactMap { Int($0.split(separator: "|")[0]) }).filter { $0 < 46 }.sorted()
+    }
+
+    private func report(_ title: String, _ changes: [String: (before: [Double], after: [Double])]) {
+        print("ORDER| \(title): \(changes.count) planned loads changed, in program sessions \(targets(changes))")
+        for k in changes.keys.sorted() { print("ORDER|   \(k): \(changes[k]!.before.first!) -> \(changes[k]!.after.first!)") }
+    }
+
+    private func lateLowerC(finishedOn now: Date, _ style: ScheduleStyle) throws -> [Int] {
+        let sandbox = DefaultsSandbox()
+        defer { sandbox.restore(); SessionScreenViewModel.clock = { Date() }; PlaceholderRefresh.clock = { Date() } }
+        let store = try restore(style, launchedAt: now)
+        let lowerC = try session(25, store)                        // planned Dec 26; the next Lower C is 30 (Jan 1), then 35 (Jan 7)
+        XCTAssertEqual(lowerC.dayLabel, "Lower C"); XCTAssertEqual(lowerC.status, .planned)
+        let changes = try finish(25, at: now, store)
+        report("\(style) Lower C finished \(now.formatted(.iso8601.year().month().day()))", changes)
+        return targets(changes)
+    }
+
+    /// Three days late, after Lower A's planned date (Dec 28) and before the next Lower C: both styles write Jan 1.
+    func test_lowerCFinishedThreeDaysLate_goesToTheNextLowerC() throws {
+        XCTAssertEqual(try lateLowerC(finishedOn: day(12, 29, year: 2026), .flexible), [30])
+        XCTAssertEqual(try lateLowerC(finishedOn: day(12, 29, year: 2026), .fixed), [30])
+    }
+
+    /// A week late, after the next Lower C's own date: Fixed days writes one further out, Flexible still writes the next in order.
+    func test_lowerCFinishedAWeekLate_stillGoesToTheNextLowerC_onFlexible() throws {
+        XCTAssertEqual(try lateLowerC(finishedOn: day(1, 2, year: 2027), .flexible), [30])
+        XCTAssertEqual(try lateLowerC(finishedOn: day(1, 2, year: 2027), .fixed), [35])
+    }
+
+    /// Weeks 5 to 7, finished in an order the calendar never had, on days long past their own dates.
+    func test_outOfCalendarOrder_everyLoadLandsOnTheNextSameDaySession() throws {
+        let sandbox = DefaultsSandbox()
+        defer { sandbox.restore(); SessionScreenViewModel.clock = { Date() }; PlaceholderRefresh.clock = { Date() } }
+        let store = try restore(.flexible, launchedAt: day(1, 8, year: 2027))
+        // Program order is 25 Lower C (wk 5), 26-30 week 6 (Lower A, Upper A, Lower B, Upper B, Lower C), 31-35 week 7.
+        let order = [26, 31, 25, 29, 27, 30, 28, 32]
+        var written: [Int] = []
+        for (n, index) in order.enumerated() {
+            let changes = try finish(index, at: day(1, 8 + n, year: 2027), store)
+            report("finished \(index)", changes)
+            XCTAssertEqual(targets(changes), [index + 5], "after \(index)")
+            written += targets(changes)
+        }
+        XCTAssertEqual(written.count, Set(written).count, "no session written twice")
+        XCTAssertEqual(written.sorted(), order.map { $0 + 5 }.sorted())
+    }
+}
