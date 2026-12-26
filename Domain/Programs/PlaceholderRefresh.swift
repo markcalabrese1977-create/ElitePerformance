@@ -223,6 +223,8 @@ enum PlaceholderRefresh {
                     s.meso?.persistentModelID == meso.persistentModelID
                         && SessionDayLabelMatcher.matches(s.dayLabel, target.dayLabel)
                         && s.items.contains(where: sameSlot)
+                        // A skipped session is looked past, not read as missed: its load was handed on. A pain mark on it still holds.
+                        && (s.skippedAt == nil || s.items.filter(sameSlot).contains(where: hasPain))
                 }
                 let predItem = predecessor?.items.first(where: sameSlot)
 

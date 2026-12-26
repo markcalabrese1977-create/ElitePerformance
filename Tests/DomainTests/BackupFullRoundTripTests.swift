@@ -4172,16 +4172,18 @@ final class PlaceholderRefreshTests: XCTestCase {
         }
     }
 
-    /// f: week-1 A skipped, week-2 B PERFORMED in this block, week-3 A seeded at 100. The earlier block's A-week set (it would lower to 70) is not evidence for a
+    /// f: week-1 A missed, week-2 B PERFORMED in this block, week-3 A seeded at 100. The earlier block's A-week set (it would lower to 70) is not evidence for a
     /// load that is there. The week-2 B work may raise (120 x 10 at RIR 2 -> floored to 120) and never lowers (60 x 10 leaves 100).
-    func test_f_weekOneSkipped_weekTwoBPerformedInBlock_weekThreeIsNeverLowered_andAnyRaiseComesFromTheBWork() throws {
-        func run(bLoad: Double) throws -> SessionItem {
+    /// A week 1 the lifter SKIPPED is not a missed one: it is looked past, so week 3 has no earlier A session and its load is left alone.
+    func test_f_weekOneMissed_weekTwoBPerformedInBlock_weekThreeIsNeverLowered_andAnyRaiseComesFromTheBWork() throws {
+        func run(bLoad: Double, skipped: Bool = false) throws -> SessionItem {
             let (ctx, meso) = try context()
             let old = MesoBlock(name: "Earlier block", startDate: day(9, 1), status: .archived, totalWeeks: 8); old.createdAt = day(8, 1); ctx.insert(old)
             let src = item("single_arm_pulldown", wave: "a", repMin: 8, repMax: 10, suggested: 80, actual: [80, 80, 80], reps: [8, 8, 8], rirs: [2, 2, 2], edited: true)
             session(ctx, old, day(10, 20), .completed, week: 4, label: "Pull B", [src])
             let w1 = item("single_arm_pulldown", wave: "a", repMin: 8, repMax: 10, suggested: 100)
-            session(ctx, meso, day(11, 3), .planned, week: 1, label: "Pull B", [w1]).skippedAt = day(11, 4)
+            let first = session(ctx, meso, day(11, 3), .planned, week: 1, label: "Pull B", [w1])
+            if skipped { first.skippedAt = day(11, 4) }
             let w2 = item("single_arm_pulldown", wave: "b", repMin: 10, repMax: 12, suggested: bLoad, actual: [bLoad, bLoad, bLoad], reps: [10, 10, 10], rirs: [2, 2, 2], edited: true)
             session(ctx, meso, day(11, 10), .completed, week: 2, label: "Pull B", [w2])
             let target = item("single_arm_pulldown", wave: "a", repMin: 8, repMax: 10, suggested: 100)
@@ -4195,6 +4197,7 @@ final class PlaceholderRefreshTests: XCTestCase {
         let lower = try run(bLoad: 60)
         XCTAssertEqual(lower.suggestedLoad, 100, "an other-letter source in the block never lowers, and the earlier block's A set is not evidence")
         XCTAssertEqual(lower.plannedLoadsBySet, [100, 100, 100])
+        XCTAssertEqual(try run(bLoad: 120, skipped: true).suggestedLoad, 100)
     }
 
     /// The shipped default: the rule is on. Only the impact report turns it off.

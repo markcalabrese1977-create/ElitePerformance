@@ -140,11 +140,17 @@ final class FlexibleSourceTests: FlexibleOrderTestCase {
         try ctx.save()
     }
 
+    /// Finished with nothing performed, so the next session goes to the source lookups.
+    private func emptyFinish(_ s: Session, _ ctx: ModelContext) throws {
+        s.status = .completed; s.completedAt = s.date
+        try ctx.save()
+    }
+
     func test_anOverdueSessionsWork_isASourceThoughDatedAfterTheTarget() throws {
         for style in ScheduleStyle.allCases {
             let b = try make(style)
             try performed(b.first, on: 30, load: 120, b.ctx)       // week 2, done after week 4's date
-            b.second.skippedAt = now                               // week 3 missed, so week 4 goes to the source lookups
+            try emptyFinish(b.second, b.ctx)
             if style == .flexible { XCTAssertEqual(written(b, week: 4), 120) }
             else { XCTAssertNotEqual(written(b, week: 4), 120, "Fixed days reads only what is dated before the target") }
         }
@@ -153,7 +159,7 @@ final class FlexibleSourceTests: FlexibleOrderTestCase {
     func test_aLaterProgramSessionDoneEarly_isNotASource() throws {
         let b = try make(.flexible)
         try performed(b.next, on: 13, load: 130, b.ctx)            // week 4, done before weeks 2 and 3
-        b.first.skippedAt = now                                    // week 2 missed, so week 3 goes to the source lookups
+        try emptyFinish(b.first, b.ctx)
         XCTAssertEqual(written(b, week: 3), 110, "week 1's, the one before it in the program")
     }
 }
@@ -612,6 +618,40 @@ final class SkipHandForwardTests: SkipHandForwardTestCase {
     }
 }
 
+@MainActor
+final class SkippedPredecessorRefreshTests: SkipHandForwardTestCase {
+
+    private func changes(_ b: Block, at now: Date) -> [Int] {
+        PlaceholderRefresh.plan(in: b.ctx, now: now).filter { !$0.noteOnly }.map(\.session.weekIndex).sorted()
+    }
+
+    func test_theHandedLoadStands_onceTheSkippedDayHasPassed() throws {
+        for style in ScheduleStyle.allCases {
+            let (b, coach) = try written(style)
+            try skip(b.first, b)
+            XCTAssertEqual(changes(b, at: at(12, 16, 9)), [], "\(style)")
+            XCTAssertEqual(loads(b.second), [coach], "\(style)")
+        }
+    }
+
+    func test_twoSkippedInARow_areBothLookedPast() throws {
+        let (b, _) = try written()
+        try skip(b.first, b)
+        try skip(b.second, b)
+        XCTAssertEqual(changes(b, at: at(12, 23, 9)), [])
+    }
+
+    func test_aPainMarkOnASkippedSession_stillHolds() throws {
+        let b = try make(.fixed)
+        done(b.first.items[0], reps: nil)
+        b.first.items[0].setFeedbackBySet = [SetFeedback.pain.rawValue, "", ""]
+        b.first.skippedAt = now
+        b.second.items[0].suggestedLoad = 0; b.second.items[0].plannedLoadsBySet = [0, 0, 0]
+        try b.ctx.save()
+        XCTAssertFalse(changes(b, at: at(12, 16, 9)).contains(3), "week 3 gets nothing from before the pain mark")
+    }
+}
+
 /// The two Dec 25 backups, as imported and launched. TEST_RUNNER_EP_MARK_1225 and TEST_RUNNER_EP_ANGELA_1225.
 @MainActor
 final class SkipHandForwardBackupTests: XCTestCase {
@@ -668,9 +708,11 @@ final class SkipHandForwardBackupTests: XCTestCase {
         XCTAssertEqual(loads(jan22)["incline_rear_delt_fly"], 50)
         XCTAssertEqual(loads(jan22), planned, "every load the skipped session held")
 
-        pin(at(2026, 12, 26, 9))
-        StartupBackfills.run(using: c)
-        XCTAssertEqual(loads(try session("Push A", on: (2027, 1, 22), ModelContext(c))), planned)
+        for day in [26, 40] {                                      // the next day, and once Jan 8 is behind
+            pin(at(2026, 12, day, 9))
+            StartupBackfills.run(using: c)
+            XCTAssertEqual(loads(try session("Push A", on: (2027, 1, 22), ModelContext(c))), planned, "Dec \(day)")
+        }
     }
 
     func test_angela_skippingJan1_givesJan7TheCoachsLoads() throws {
@@ -694,5 +736,9 @@ final class SkipHandForwardBackupTests: XCTestCase {
         XCTAssertNotEqual(loads(jan7), coach)
         try SessionItemEditService.skip(jan1, now: at(2026, 12, 26, 19), in: ctx)
         XCTAssertEqual(loads(jan7), coach)
+
+        pin(at(2027, 1, 2, 9))                                     // Jan 1 is behind: skipped, not missed
+        StartupBackfills.run(using: c)
+        XCTAssertEqual(loads(try session("Lower C", on: (2027, 1, 7), ModelContext(c))), coach, "137.5 is not replaced by what was lifted")
     }
 }
