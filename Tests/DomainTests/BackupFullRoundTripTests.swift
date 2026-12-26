@@ -4380,6 +4380,78 @@ final class PlaceholderRefreshTests: XCTestCase {
         XCTAssertEqual(target.suggestedLoad, 280)
     }
 
+    // MARK: Fixed load: a blank plan is filled from the load last used
+
+    private func fixedCalf() throws -> (ModelContext, MesoBlock) {
+        let profile = UserProfile(); profile.setProgressionExempt(true, exerciseId: "standing_calf_raise")
+        return try context(profile: profile)
+    }
+
+    private func calfDay(_ ctx: ModelContext, _ meso: MesoBlock, _ d: Date, _ status: SessionStatus, label: String = "Legs A",
+                         load: Double, planned: Double = 0, feedback: [String] = []) -> SessionItem {
+        let logged = status == .completed
+        let i = item("standing_calf_raise", wave: "", repMin: 10, repMax: 12, suggested: planned,
+                     actual: logged ? [load, load, load] : [], reps: logged ? [10, 10, 10] : [], feedback: feedback)
+        session(ctx, meso, d, status, week: 6, label: label, [i])
+        return i
+    }
+
+    func test_fixedLoad_blankPlan_isFilledFromTheSameDaysLastSession_oneSessionAtATime() throws {
+        let (ctx, meso) = try fixedCalf()
+        _ = calfDay(ctx, meso, day(11, 10), .completed, load: 90)
+        let next = calfDay(ctx, meso, day(11, 22), .planned, load: 0)
+        let later = calfDay(ctx, meso, day(11, 29), .planned, load: 0)
+        PlaceholderRefresh.run(in: ctx, now: now)
+        XCTAssertEqual(next.suggestedLoad, 90)
+        XCTAssertEqual(next.plannedLoadsBySet, [90, 90, 90])
+        XCTAssertEqual(later.suggestedLoad, 0, "filled when the one before it is finished")
+        XCTAssertTrue(PlaceholderRefresh.run(in: ctx, now: now).isEmpty)
+    }
+
+    func test_fixedLoad_blankPlanWithNoEarlierSessionOfTheDay_takesTheLoadLastUsed() throws {
+        let (ctx, meso) = try fixedCalf()
+        _ = calfDay(ctx, meso, day(11, 5), .completed, label: "Legs B", load: 80)
+        _ = calfDay(ctx, meso, day(11, 12), .completed, label: "Legs B", load: 95)
+        let next = calfDay(ctx, meso, day(11, 22), .planned, load: 0)
+        PlaceholderRefresh.run(in: ctx, now: now)
+        XCTAssertEqual(next.suggestedLoad, 95)
+    }
+
+    /// Sets that differ (90, 90, 70): a blank plan takes the first, from the same day's session or from the load last used.
+    func test_fixedLoad_blankPlan_setsDiffer_takesTheFirst() throws {
+        for label in ["Legs A", "Legs B"] {
+            let (ctx, meso) = try fixedCalf()
+            calfDay(ctx, meso, day(11, 10), .completed, label: label, load: 90).actualLoads = [90, 90, 70]
+            let next = calfDay(ctx, meso, day(11, 22), .planned, load: 0)
+            PlaceholderRefresh.run(in: ctx, now: now)
+            XCTAssertEqual(next.suggestedLoad, 90, label)
+        }
+    }
+
+    func test_fixedLoad_aPlanWithALoad_isNotTouched() throws {
+        let (ctx, meso) = try fixedCalf()
+        _ = calfDay(ctx, meso, day(11, 10), .completed, load: 90)
+        let next = calfDay(ctx, meso, day(11, 22), .planned, load: 0, planned: 70)
+        XCTAssertTrue(PlaceholderRefresh.run(in: ctx, now: now).isEmpty)
+        XCTAssertEqual(next.suggestedLoad, 70)
+    }
+
+    func test_fixedLoad_aPainMarkLeavesItBlank_andAReducedSessionIsPassedOver() throws {
+        let (ctx, meso) = try fixedCalf()
+        _ = calfDay(ctx, meso, day(11, 3), .completed, load: 90)
+        let reduced = calfDay(ctx, meso, day(11, 10), .completed, load: 60)
+        reduced.loadOverrideReasonRaw = LoadOverrideReason.jointTenderness.rawValue
+        let next = calfDay(ctx, meso, day(11, 22), .planned, load: 0)
+        PlaceholderRefresh.run(in: ctx, now: now)
+        XCTAssertEqual(next.suggestedLoad, 90, "not the reduced 60")
+
+        let (ctx2, meso2) = try fixedCalf()
+        _ = calfDay(ctx2, meso2, day(11, 10), .completed, load: 90, feedback: [SetFeedback.pain.rawValue, "", ""])
+        let sore = calfDay(ctx2, meso2, day(11, 22), .planned, load: 0)
+        PlaceholderRefresh.run(in: ctx2, now: now)
+        XCTAssertEqual(sore.suggestedLoad, 0)
+    }
+
     // MARK: Idempotence and the gate
 
     func test_runningItTwiceChangesNothingTheSecondTime() throws {
@@ -4681,15 +4753,15 @@ final class WavelessBlockTests: XCTestCase {
         XCTAssertEqual(target2.suggestedLoad, 0); XCTAssertEqual(target2.plannedLoadsBySet, [0, 0, 0]); XCTAssertTrue(target2.planEdited)
     }
 
-    func test_neverForAFixedLoadExercise() throws {
+    func test_aFixedLoadExercise_takesTheLiftedLoadToo_asItIs() throws {
         let profile = UserProfile()
         profile.setProgressionExempt(true, exerciseId: "bench_press")
         let (ctx, source, target, week1A) = try baselineCase(profile: profile)
         PlanMemoryEngine(context: ctx).carryForwardPlans(from: week1A)
-        XCTAssertEqual(source.suggestedLoad, 0, "no baseline adopted")
-        XCTAssertEqual(target.suggestedLoad, 0)
-        XCTAssertFalse(PlaceholderRefresh.run(in: ctx, now: now).contains { $0.item === target }, "left alone by the fill-at-0 path")
-        XCTAssertEqual(target.suggestedLoad, 0)
+        let used = try XCTUnwrap(CoachingEngine.heldLoad(for: source))
+        XCTAssertEqual(source.suggestedLoad, used, "the lifted load is its baseline")
+        XCTAssertEqual(target.suggestedLoad, used, "no step")
+        XCTAssertFalse(PlaceholderRefresh.run(in: ctx, now: now).contains { $0.item === target }, "filled already")
     }
 
     func test_neverWhenTheSourceHasAPainFlag() throws {

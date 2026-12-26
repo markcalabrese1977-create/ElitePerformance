@@ -227,6 +227,12 @@ struct CoachingEngine {
         return item.actualLoads[last]
     }
 
+    /// A fixed-load lift's "load used": the FIRST counted working set that carried a load, so 35, 35, 25 is 35 (the load the
+    /// lifter set out with, not one dropped to). nil when no counted set carried a load.
+    static func usedLoad(for item: SessionItem, policy: CoachingPolicy = .shipped) -> Double? {
+        countedSets(for: item, policy: policy).rows.map { item.actualLoads[$0] }.first { $0 > 0 }
+    }
+
     /// Logged top rows (reps and load > 0), by row. The role is the row's, never the logging order.
     static func topWorkingIndices(for item: SessionItem) -> [Int] {
         let count = min(item.actualReps.count, item.actualLoads.count)
@@ -980,7 +986,7 @@ struct CoachingEngine {
                 let lead = "Reps came in well under the bottom of the range across multiple sets."
                 if isProgressionExempt {
                     // Fixed-load: no load number and no claim of a lowering or a landing, for
-                    // any target state — carry-forward never writes an exempt exercise's plan.
+                    // any target state — carry-forward plans the load used, never this one.
                     msg = "\(lead) Load is fixed on this exercise; change it yourself if you want to rebuild in range."
                 } else if case .unresolved = carryForwardTarget {
                     msg = "\(lead) Backing the load down to \(LoadFormatter(unit: unit).oneDecimal(reduced)) next session to rebuild in range."
