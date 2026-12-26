@@ -415,3 +415,38 @@ final class FlexibleMissedTests: StillAheadTestCase {
                        "Restore rest days still takes them")
     }
 }
+
+@MainActor
+final class FlexibleProgramTabTests: StillAheadTestCase {
+
+    private func listed(_ b: Block) -> [Int] {
+        ProgramWeekOrder.rows(ProgramListSessions.activeBlockFuture(b.meso.sessions, now: now, calendar: cal))
+            .map { cal.component(.day, from: $0.date) }
+    }
+
+    func test_flexible_listsPastDatedSessions() throws {
+        XCTAssertEqual(listed(try make(.fixed)), [28])
+        XCTAssertEqual(listed(try make(.flexible)), [14, 21, 28])
+    }
+
+    func test_rows_areInProgramOrderForFlexible_andByDateForFixed() throws {
+        for (style, expected) in [(ScheduleStyle.fixed, [23, 24, 28]), (.flexible, [28, 23, 24])] {
+            let b = try make(style)
+            b.first.date = at(12, 28, 12); b.second.date = at(12, 23, 12); b.next.date = at(12, 24, 12)
+            XCTAssertEqual(listed(b), expected, "\(style)")
+        }
+    }
+
+    func test_flexible_labelsAnUnstartedProgramDateEarliest() throws {
+        let fixed = try make(.fixed), flexible = try make(.flexible)
+        XCTAssertFalse(ProgramListSessions.dateText(fixed.first).hasPrefix("Earliest"))
+        XCTAssertTrue(ProgramListSessions.dateText(flexible.first).hasPrefix("Earliest "))
+        XCTAssertFalse(ProgramListSessions.dateText(flexible.done).hasPrefix("Earliest"), "done: that is its date")
+        XCTAssertFalse(ProgramListSessions.dateText(try added(flexible)).hasPrefix("Earliest"), "the lifter chose it")
+    }
+
+    func test_flexible_countsEveryUnstartedSessionAsLeft() throws {
+        XCTAssertEqual(MesoRemaining.of(try make(.fixed).meso, now: now, calendar: cal).remainingSessions, 1)
+        XCTAssertEqual(MesoRemaining.of(try make(.flexible).meso, now: now, calendar: cal).remainingSessions, 3)
+    }
+}

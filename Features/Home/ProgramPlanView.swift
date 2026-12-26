@@ -602,7 +602,7 @@ struct ProgramPlanView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
-                Text(session.date.formatted(date: .abbreviated, time: .omitted))
+                Text(ProgramListSessions.dateText(session))
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
@@ -729,13 +729,20 @@ enum ProgramListSessions {
         return sessions.filter { ScheduledBlockService.isReplaced($0, scheduledStart: start, calendar: calendar) }.count
     }
 
+    /// A row's date. In a Flexible block an unstarted program session's date is only the earliest it is expected.
+    static func dateText(_ session: Session) -> String {
+        let date = session.date.formatted(date: .abbreviated, time: .omitted)
+        return ProgramOrder.applies(to: session) && BlockReschedule.isUnstarted(session) ? "Earliest \(date)" : date
+    }
+
     /// Unfinished, not skipped sessions of the active block from today on, without the ones a scheduled block replaces.
+    /// A Flexible block's are all listed, whatever their dates.
     static func activeBlockFuture(_ sessions: [Session], now: Date = Date(), calendar: Calendar = .current) -> [Session] {
         let today0 = calendar.startOfDay(for: now)
         let start = ScheduledBlockService.scheduledStart(in: sessions, calendar: calendar)
         return sessions.filter { session in
             session.status != .completed && session.skippedAt == nil &&
-            session.date >= today0 &&
+            (session.date >= today0 || session.meso?.style == .flexible) &&
             session.meso?.status == .active &&
             !ScheduledBlockService.isReplaced(session, scheduledStart: start, calendar: calendar)
         }
@@ -744,10 +751,11 @@ enum ProgramListSessions {
 
 /// The order of one week's sessions on the Program tab.
 enum ProgramWeekOrder {
-    /// The rows: by date, so a session moved later in its week lists where it now falls; the same date falls back to `programIndex`,
+    /// The rows of a Flexible block are in program order (`ProgramOrder.listed`). Otherwise by date, so a session moved later in its week lists where it now falls; the same date falls back to `programIndex`,
     /// and a session with no programIndex sorts after those that have one. Display only: the D# labels and every engine order stay on `programIndex`.
     static func rows(_ sessions: [Session]) -> [Session] {
-        sessions.sorted { ($0.date, $0.programIndex ?? Int.max) < ($1.date, $1.programIndex ?? Int.max) }
+        if sessions.first?.meso?.style == .flexible { return ProgramOrder.listed(sessions) }
+        return sessions.sorted { ($0.date, $0.programIndex ?? Int.max) < ($1.date, $1.programIndex ?? Int.max) }
     }
 
     /// The program's own order (what the rows used before): `programIndex`, missing last, then date. The week header reads its wave labels in this order.
