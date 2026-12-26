@@ -156,3 +156,44 @@ final class StillAheadRefreshTests: StillAheadTestCase {
         }
     }
 }
+
+@MainActor
+final class StillAheadExerciseEditTests: StillAheadTestCase {
+
+    private func reached(_ b: Block) -> (replace: [Int], change: [Int], count: Int) {
+        func days(_ s: [Session]) -> [Int] { s.map { cal.component(.day, from: $0.date) }.sorted() }
+        let replace = SessionItemEditService.planReplace(meso: b.meso, dayLabel: "Upper A", from: "bench_press", to: "incline_db_press",
+                                                         scope: .allRemaining, context: b.ctx, now: now)
+        let change = SessionItemEditService.planChangePrescription(meso: b.meso, dayLabel: "Upper A", exerciseId: "bench_press",
+                                                                   change: PrescriptionChange(setDelta: 1), now: now)
+        let count = SessionItemEditService.sessionsInScope(meso: b.meso, dayLabel: "Upper A", exerciseId: "bench_press", now: now)
+        return (days(replace.targets.map(\.session)), days(change.targets.map(\.session)), count)
+    }
+
+    func test_allRemaining_reachesAPastDatedUnstartedSession_onlyWhenFlexible() throws {
+        for (style, days) in [(ScheduleStyle.fixed, [28]), (.flexible, [14, 21, 28])] {
+            let r = reached(try make(style))
+            XCTAssertEqual(r.replace, days, "replace, \(style)")
+            XCTAssertEqual(r.change, days, "change, \(style)")
+            XCTAssertEqual(r.count, days.count, "count, \(style)")
+        }
+    }
+
+    func test_pastSkippedAndAddedSessions_areLeftAloneInBothStyles() throws {
+        for style in ScheduleStyle.allCases {
+            let b = try make(style)
+            b.first.skippedAt = now; b.second.skippedAt = now
+            _ = try added(b)
+            let r = reached(b)
+            XCTAssertEqual([r.replace, r.change], [[28], [28]], "\(style)")
+        }
+    }
+
+    func test_applying_writesThePastDatedSession_onFlexible() throws {
+        let b = try make(.flexible)
+        let plan = SessionItemEditService.planChangePrescription(meso: b.meso, dayLabel: "Upper A", exerciseId: "bench_press",
+                                                                 change: PrescriptionChange(setDelta: 1), now: now)
+        _ = try SessionItemEditService.applyChange(plan, in: b.ctx)
+        XCTAssertEqual([b.first, b.second, b.next].map { $0.items[0].targetSets }, [4, 4, 4])
+    }
+}

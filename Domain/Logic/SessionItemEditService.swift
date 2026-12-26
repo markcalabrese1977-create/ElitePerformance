@@ -165,7 +165,7 @@ enum SessionItemEditService {
     // MARK: - Shared target selection
 
     /// Sessions of one day type holding `exercise` (canonical id) that are still "remaining": for
-    /// `.allRemaining`, everything except completed sessions and missed (planned, before today, nothing
+    /// `.allRemaining`, everything except completed sessions and missed (planned, not `StillAhead`, nothing
     /// logged) ones; for `.thisSession`, just that session. Safety is checked separately.
     private static func selectCandidates(
         meso: MesoBlock,
@@ -199,7 +199,7 @@ enum SessionItemEditService {
                 // with nothing logged (missed), are simply left alone. Today's session is remaining
                 // whatever time of day it is dated.
                 if s.status == .completed { continue }
-                if s.status == .planned && s.date < startOfToday && !SessionEditSafety.hasLoggedData(s) { continue }
+                if s.status == .planned && !StillAhead.holds(s, byDate: s.date >= startOfToday) && !SessionEditSafety.hasLoggedData(s) { continue }
                 candidates.append((s, found))
             }
         }
