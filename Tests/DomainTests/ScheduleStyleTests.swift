@@ -280,3 +280,21 @@ final class StillAheadInsertDeloadTests: StillAheadTestCase {
         }
     }
 }
+
+@MainActor
+final class StillAheadFatigueTests: StillAheadTestCase {
+
+    private func late(_ b: Block) throws -> Int {
+        let snapshot = SetRecordBuilder.build(sessions: try b.ctx.fetch(FetchDescriptor<Session>()))
+        return FatigueMonitor.signals(in: snapshot, loadIncrementLb: 5, asOf: at(12, 29)).filter { $0.type == .missedSessions }.count
+    }
+
+    /// Dec 14 and 21 not done, Dec 28 done: two late sessions on Fixed days. A Flexible block has no lateness.
+    func test_theLatenessSignal_isLeftOutForFlexible() throws {
+        for (style, expected) in [(ScheduleStyle.fixed, 1), (.flexible, 0)] {
+            let b = try make(style)
+            done(b.next.items[0], reps: 8); b.next.status = .completed; try b.ctx.save()
+            XCTAssertEqual(try late(b), expected, "\(style)")
+        }
+    }
+}

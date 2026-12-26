@@ -396,7 +396,7 @@ enum FatigueMonitor {
         for s in sessions where s.isPerformed { lastDone[s.mesoKey] = max(lastDone[s.mesoKey] ?? .distantPast, s.date) }
         struct Miss { let at: Date; let label: String }
         var misses: [Miss] = []
-        for s in sessions where s.isRegularTraining && !s.isPerformed {
+        for s in sessions where s.isRegularTraining && !s.isPerformed && !s.isFlexibleBlock {
             // Only a date recorded at creation is a schedule; a derived (backfilled) one is never read as a miss.
             guard s.plannedDateIsExact, let planned = s.plannedDate else { continue }
             let dueAt = planned.addingTimeInterval(Double(policy.missedGraceDays) * 86_400)
