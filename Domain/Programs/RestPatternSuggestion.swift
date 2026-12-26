@@ -71,18 +71,36 @@ enum RestPatternSuggestion {
         guard let count = meso.dayGaps?.count, let names = BlockReschedule.dayNames(meso) else { return nil }
         let program = BlockReschedule.program(of: meso)
         guard let slots = BlockReschedule.slots(of: program, days: count) else { return nil }
+        let credit = credits(context: context)
+        return suggest((0..<count).map { n in
+            let all = program.indices.filter { slots[$0] == n }.map { program[$0] }, left = all.filter(BlockReschedule.isUnstarted)
+            var day = Day(name: names[n])
+            credit((left.isEmpty ? all : left).flatMap(\.items), &day)
+            return day
+        })
+    }
+
+    /// Credits `items` to a day's muscles by share, the lifter's own exercises included.
+    static func credits(context: ModelContext) -> (_ items: [SessionItem], _ day: inout Day) -> Void {
         let customs = (try? context.fetch(FetchDescriptor<CustomExercise>())) ?? []
         let mapped = MuscleVolume.customShares(from: customs)
         // An unmapped custom still says which group it trains.
         let coarse = Dictionary(customs.map { ($0.id, MuscleGroup(rawValue: $0.primaryMuscleRaw).flatMap(FineMuscle.primary(forCoarse:))) }, uniquingKeysWith: { a, _ in a })
-        return suggest((0..<count).map { n in
-            let all = program.indices.filter { slots[$0] == n }.map { program[$0] }, left = all.filter(BlockReschedule.isUnstarted)
-            var day = Day(name: names[n])
-            for i in (left.isEmpty ? all : left).flatMap(\.items) {
+        return { items, day in
+            for i in items {
                 let shares = ExerciseMuscleShares.shares(for: i.exerciseId) ?? mapped[i.exerciseId] ?? (coarse[i.exerciseId] ?? nil).map { [$0: 1.0] }
                 if let shares { day.credit(shares, sets: Double(i.targetSets)) }
             }
-            return day
-        })
+        }
+    }
+
+    /// The half of the body each session trains, by the measure above; nil for one that trains both, or nothing known.
+    static func regions(context: ModelContext) -> (Session) -> Region? {
+        let credit = credits(context: context)
+        return { session in
+            var day = Day(name: "")
+            credit(session.items, &day)
+            return day.region
+        }
     }
 }

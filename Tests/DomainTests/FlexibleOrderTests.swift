@@ -1,5 +1,6 @@
 import XCTest
 import SwiftData
+import SwiftUI
 @testable import ElitePerformance
 
 /// A Flexible block is followed in program order, whatever the dates. Blocks as in `StillAheadTestCase`: Upper A done Dec 7, then
@@ -825,5 +826,123 @@ final class SkipHandForwardBackupTests: XCTestCase {
         pin(at(2027, 1, 2, 9))                                     // Jan 1 is behind: skipped, not missed
         StartupBackfills.run(using: c)
         XCTAssertEqual(loads(try session("Lower C", on: (2027, 1, 7), ModelContext(c))), coach, "137.5 is not replaced by what was lifted")
+    }
+}
+
+// MARK: - Flexible rules
+
+/// Angela's pattern: Lower A, Upper A, Lower B, Upper B, Lower C, then a rest day. Week 1 starts Mon Dec 7, week 2 Sun Dec 13.
+@MainActor
+class FlexibleRulesTestCase: BlockRescheduleTestCase {
+    let names = ["Lower A", "Upper A", "Lower B", "Upper B", "Lower C"]
+
+    func rules(_ style: ScheduleStyle = .flexible, weeks: Int = 2) throws -> (ctx: ModelContext, meso: MesoBlock, s: [Session]) {
+        let ctx = try context(), b = block(ctx, start: at(12, 7))
+        b.scheduleStyle = style.rawValue; b.dayGaps = [1, 1, 1, 1, 2]
+        var all: [Session] = []
+        for w in 0..<weeks {
+            for (n, name) in names.enumerated() {
+                let id = name.hasPrefix("Lower") ? "bulgarian_split_squat" : "dumbbell_fly"
+                let x = session(ctx, b, at(12, 7 + 6 * w + n, 12), week: w + 1, label: name, item(id: id))
+                x.programIndex = all.count + 1
+                all.append(x)
+            }
+        }
+        try ctx.save()
+        return (ctx, b, all)
+    }
+
+    func train(_ x: Session, on day: Int, _ ctx: ModelContext) throws {
+        done(x.items[0], reps: 8); x.status = .completed; x.date = at(12, day, 12); x.completedAt = x.date
+        try ctx.save()
+    }
+}
+
+/// Before a session's first set: is it one the pattern or the body region says to wait with?
+@MainActor
+final class FlexibleStartQuestionTests: FlexibleRulesTestCase {
+
+    private func question(_ x: Session, on day: Int, _ ctx: ModelContext) -> String? {
+        BlockReschedule.startQuestion(for: x, context: ctx, now: at(12, day, 9))
+    }
+
+    func test_theSameHalfAsYesterday_asks_theOtherHalfDoesNot() throws {
+        let r = try rules()
+        try train(r.s[0], on: 7, r.ctx)                                    // Lower A, Monday
+        XCTAssertEqual(question(r.s[2], on: 8, r.ctx), "Lower A was yesterday. Start anyway?")
+        XCTAssertNil(question(r.s[1], on: 8, r.ctx), "Upper A is next in the pattern")
+        XCTAssertNil(question(r.s[2], on: 9, r.ctx), "a day between")
+    }
+
+    func test_thePatternsRestDay_isAskedAbout_thoughTheHalfDiffers() throws {
+        let r = try rules()
+        try train(r.s[4], on: 11, r.ctx)                                   // Lower C: a rest day follows it
+        XCTAssertEqual(question(r.s[6], on: 12, r.ctx), "Lower C was yesterday. Start anyway?", "Upper A on the rest day")
+        XCTAssertNil(question(r.s[6], on: 13, r.ctx))
+    }
+
+    func test_aSecondSessionTheSameDay_breaksThePattern() throws {
+        let r = try rules()
+        try train(r.s[0], on: 7, r.ctx)
+        XCTAssertEqual(question(r.s[1], on: 7, r.ctx), "Lower A was today. Start anyway?")
+    }
+
+    func test_addedSessions_areNeutral() throws {
+        let r = try rules()
+        let added = session(r.ctx, r.meso, at(12, 7, 12), label: "Athletic", item(id: "bulgarian_split_squat"))
+        try train(added, on: 7, r.ctx)
+        XCTAssertNil(question(r.s[0], on: 8, r.ctx), "an added session yesterday counts for nothing")
+        try train(r.s[0], on: 8, r.ctx)
+        let another = session(r.ctx, r.meso, at(12, 9, 12), label: "Athletic", item(id: "bulgarian_split_squat"))
+        try r.ctx.save()
+        XCTAssertNil(question(another, on: 9, r.ctx), "an added session is never asked about")
+    }
+
+    func test_fixedDays_andASessionAlreadyUnderWay_areNeverAsked() throws {
+        let fixed = try rules(.fixed)
+        try train(fixed.s[0], on: 7, fixed.ctx)
+        XCTAssertNil(question(fixed.s[2], on: 8, fixed.ctx))
+        let r = try rules()
+        try train(r.s[0], on: 7, r.ctx)
+        r.s[2].items[0].actualReps = [8, 0, 0]; try r.ctx.save()
+        XCTAssertNil(question(r.s[2], on: 8, r.ctx), "asked before the first set only")
+    }
+
+    /// The real screen: Log asks and stores nothing; "Start anyway" logs the set.
+    func test_theScreen_logAsksFirst_andStartAnywayLogs() async throws {
+        let r = try rules()
+        try train(r.s[0], on: 7, r.ctx)
+        pin(at(12, 8, 9))
+        let window = try show(SessionView(viewModel: SessionScreenViewModel(session: r.s[2])).modelContext(r.ctx))
+        defer { window.isHidden = true; window.rootViewController = nil }
+        try await until("Log") { self.button("Log", in: window) != nil }
+        XCTAssertTrue(button("Log", in: window)!.accessibilityActivate())
+        try await until("the question") { self.element("Lower A was yesterday. Start anyway?", in: window) != nil }
+        XCTAssertFalse(r.s[2].hasLoggedSet, "nothing is stored while it asks")
+        XCTAssertEqual(d(r.s[2].date), "12/9", "and nothing moves")
+        // A system alert's button can't be pressed by accessibility from inside the app: run its action.
+        let alert = try XCTUnwrap(window.rootViewController?.presentedViewController as? UIAlertController)
+        XCTAssertEqual(Set(alert.actions.compactMap(\.title)), ["Start anyway", "Cancel"])
+        typealias Handler = @convention(block) (UIAlertAction) -> Void
+        let action = try XCTUnwrap(alert.actions.first { $0.title == "Start anyway" })
+        let block = try XCTUnwrap(action.value(forKey: "handler"))
+        unsafeBitCast(block as AnyObject, to: Handler.self)(action)
+        try await until("the set") { r.s[2].hasLoggedSet }
+        XCTAssertEqual(d(r.s[2].date), "12/8")
+    }
+
+    /// The element whose label is exactly `text`.
+    private func button(_ text: String, in window: UIWindow) -> NSObject? {
+        var roots: [NSObject] = [], top = window.rootViewController
+        while let vc = top { roots.append(vc.view); top = vc.presentedViewController }
+        var seen = Set<ObjectIdentifier>()
+        func find(_ o: NSObject) -> NSObject? {
+            guard seen.insert(ObjectIdentifier(o)).inserted else { return nil }
+            if o.isAccessibilityElement, o.accessibilityLabel == text { return o }
+            for c in (o.accessibilityElements as? [NSObject] ?? []) + ((o as? UIView)?.subviews ?? []) { if let hit = find(c) { return hit } }
+            return nil
+        }
+        for root in roots.reversed() { if let hit = find(root) { return hit } }
+        return nil
     }
 }

@@ -171,3 +171,35 @@ extension BlockReschedule {
         return text.prefix(1).uppercased() + text.dropFirst()
     }
 }
+
+// MARK: - Flexible: ask before the first set
+
+extension BlockReschedule {
+
+    /// What to ask before the first set of `session` is logged in a Flexible block, or nil to log it. It asks when the pattern's rest after
+    /// the last session trained is not over yet (a second session the same day included), or when a session of the same half of the body was
+    /// trained the day before. Sessions the lifter added are neutral: never asked about, and not counted as trained.
+    static func startQuestion(for session: Session, context: ModelContext, now: Date = Date(), calendar: Calendar = .current) -> String? {
+        guard ProgramOrder.applies(to: session), let meso = session.meso, meso.status == .active, session.skippedAt == nil,
+              session.status != .completed, !session.hasLoggedSet else { return nil }
+        let today = calendar.startOfDay(for: now)
+        func daysAgo(_ s: Session) -> Int { calendar.dateComponents([.day], from: calendar.startOfDay(for: s.date), to: today).day ?? 0 }
+        let trained = ((try? context.fetch(FetchDescriptor<Session>())) ?? [])
+            .filter { $0 !== session && $0.hasLoggedSet && !$0.isAddedByLifter && daysAgo($0) >= 0 }
+            .sorted { ($1.date, $1.programIndex ?? 0) < ($0.date, $0.programIndex ?? 0) }        // the latest first
+
+        var before: Session?
+        if let (gaps, program, slots) = storedPattern(of: meso), let last = trained.first(where: { $0.meso === meso }),
+           let at = program.firstIndex(where: { $0 === last }), daysAgo(last) < gaps[slots[at]] {
+            before = last
+        }
+        if before == nil {
+            let region = RestPatternSuggestion.regions(context: context)
+            if let half = region(session) { before = trained.first { daysAgo($0) == 1 && region($0) == half } }
+        }
+        guard let before else { return nil }
+        let days = daysAgo(before)
+        let when = days == 0 ? "today" : days == 1 ? "yesterday" : "\(days) days ago"
+        return "\(before.dayLabel ?? "A session") was \(when). Start anyway?"
+    }
+}
