@@ -43,13 +43,17 @@ enum RestPatternSuggestion {
             guard total > 0, other.total > 0 else { return 0 }
             return Int((sets.reduce(0) { $0 + min($1.value / total, (other.sets[$1.key] ?? 0) / other.total) } * 100).rounded())
         }
+
+        /// The one test of two days wanting rest between them, for Suggest, the question before a first set and the Flexible layout: the
+        /// same half of the body AND about half or more of the same muscle work. A day that trains both halves never conflicts.
+        func conflicts(with other: Day) -> Bool { region != nil && region == other.region && shared(with: other) >= sharedWork }
     }
 
     static func suggest(_ days: [Day]) -> Suggestion {
         var gaps: [Int] = [], reasons: [String] = [], different = false
         for i in days.indices {
             let a = days[i], b = days[(i + 1) % days.count], work = a.shared(with: b)
-            let rests = a.region != nil && a.region == b.region && work >= sharedWork
+            let rests = a.conflicts(with: b)
             gaps.append(rests ? 2 : 1)
             guard let half = a.region, b.region != nil else { continue }       // said below, once a day
             guard half == b.region else { different = true; continue }
@@ -94,13 +98,13 @@ enum RestPatternSuggestion {
         }
     }
 
-    /// The half of the body each session trains, by the measure above; nil for one that trains both, or nothing known.
-    static func regions(context: ModelContext) -> (Session) -> Region? {
+    /// Each session as a training day, by the measure above.
+    static func days(context: ModelContext) -> (Session) -> Day {
         let credit = credits(context: context)
         return { session in
             var day = Day(name: "")
             credit(session.items, &day)
-            return day.region
+            return day
         }
     }
 }

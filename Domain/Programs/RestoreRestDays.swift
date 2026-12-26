@@ -35,14 +35,14 @@ extension BlockReschedule {
         var daysBefore = spacing(program, slots: slots, gaps: gaps), trainedBefore: Int?
         var day = max(calendar.startOfDay(for: next), today), previous: Int?
         if meso.style == .flexible {
-            daysBefore = keepingHalvesApart(daysBefore, program: program, slots: slots, days: gaps.count, context: context)
+            daysBefore = keepingSimilarDaysApart(daysBefore, program: program, slots: slots, days: gaps.count, context: context)
             // The session trained the day before the layout starts is a neighbour too.
             trainedBefore = program.indices.last { program[$0].hasLoggedSet && calendar.dateComponents([.day], from: calendar.startOfDay(for: program[$0].date), to: day).day == 1 }
         }
         var moves: [Move] = []
         for i in remaining {
             if let previous { day = calendar.date(byAdding: .day, value: daysBefore(i, previous), to: day) ?? day }
-            else if let trainedBefore, daysBefore(i, trainedBefore) > 1, sameHalf(program[i], program[trainedBefore], context: context) {
+            else if let trainedBefore, daysBefore(i, trainedBefore) > 1, conflict(program[i], program[trainedBefore], context: context) {
                 day = calendar.date(byAdding: .day, value: 1, to: day) ?? day
             }
             while taken.contains(day) { day = calendar.date(byAdding: .day, value: 1, to: day) ?? day }
@@ -69,30 +69,29 @@ extension BlockReschedule {
         }
     }
 
-    /// `daysBefore`, with a day between two neighbours that train the same half of the body, unless they are neighbours in the pattern:
-    /// those keep the pattern's spacing.
-    private static func keepingHalvesApart(_ daysBefore: @escaping (Int, Int) -> Int, program: [Session], slots: [Int], days: Int,
+    /// `daysBefore`, with a day between two neighbours that conflict, unless they are neighbours in the pattern: those keep the pattern's
+    /// spacing.
+    private static func keepingSimilarDaysApart(_ daysBefore: @escaping (Int, Int) -> Int, program: [Session], slots: [Int], days: Int,
                                            context: ModelContext) -> (_ i: Int, _ previous: Int) -> Int {
-        let region = RestPatternSuggestion.regions(context: context)
+        let day = RestPatternSuggestion.days(context: context)
         let place = program.indices.map { program[$0].weekIndex * days + slots[$0] }
         return { i, previous in
             let gap = daysBefore(i, previous)
-            guard place[i] != place[previous] + 1, let half = region(program[i]), region(program[previous]) == half else { return gap }
+            guard place[i] != place[previous] + 1, day(program[i]).conflicts(with: day(program[previous])) else { return gap }
             return max(gap, 2)
         }
     }
 
-    private static func sameHalf(_ a: Session, _ b: Session, context: ModelContext) -> Bool {
-        let region = RestPatternSuggestion.regions(context: context)
-        guard let half = region(a) else { return false }
-        return region(b) == half
+    private static func conflict(_ a: Session, _ b: Session, context: ModelContext) -> Bool {
+        let day = RestPatternSuggestion.days(context: context)
+        return day(a).conflicts(with: day(b))
     }
 
     // MARK: Following the lifter (Flexible)
 
     /// Every other unstarted program session, laid out from `session`'s day with the stored pattern: the ones passed over first (they are
-    /// still next in line), then the ones after it, in program order. Neighbours the pattern did not put together never train the same half
-    /// of the body on two days running.
+    /// still next in line), then the ones after it, in program order. Neighbours the pattern did not put together, when they conflict
+    /// (`Day.conflicts`), never fall on two days running.
     static func planFollow(_ session: Session, context: ModelContext, now: Date = Date(), calendar: Calendar = .current) -> Plan {
         func result(_ moves: [Move], _ r: Refusal?) -> Plan {
             plan(.follow(session), session.meso, moves, refusal: r, context: context, now: now, calendar: calendar)
@@ -102,7 +101,7 @@ extension BlockReschedule {
         let remaining = program.indices.filter { $0 != start && isUnstarted(program[$0]) }
         guard !remaining.isEmpty else { return result([], .nothingLeft) }
         let taken = Set(standing(besides: remaining.map { program[$0] }, context: context).filter { $0.meso?.status != .draft }.map { calendar.startOfDay(for: $0.date) })
-        let daysBefore = keepingHalvesApart(spacing(program, slots: slots, gaps: gaps), program: program, slots: slots, days: gaps.count, context: context)
+        let daysBefore = keepingSimilarDaysApart(spacing(program, slots: slots, gaps: gaps), program: program, slots: slots, days: gaps.count, context: context)
 
         var day = calendar.startOfDay(for: session.date), previous = start
         var moves: [Move] = []
@@ -208,8 +207,8 @@ extension BlockReschedule {
 extension BlockReschedule {
 
     /// What to ask before the first set of `session` is logged in a Flexible block, or nil to log it. It asks when the pattern's rest after
-    /// the last session trained is not over yet (a second session the same day included), or when a session of the same half of the body was
-    /// trained the day before. Sessions the lifter added are neutral: never asked about, and not counted as trained.
+    /// the last session trained is not over yet (a second session the same day included), or when a session that conflicts with it
+    /// (`Day.conflicts`) was trained the day before. Sessions the lifter added are neutral: never asked about, and not counted as trained.
     static func startQuestion(for session: Session, context: ModelContext, now: Date = Date(), calendar: Calendar = .current) -> String? {
         guard ProgramOrder.applies(to: session), let meso = session.meso, meso.status == .active, session.skippedAt == nil,
               session.status != .completed, !session.hasLoggedSet else { return nil }
@@ -225,8 +224,8 @@ extension BlockReschedule {
             before = last
         }
         if before == nil {
-            let region = RestPatternSuggestion.regions(context: context)
-            if let half = region(session) { before = trained.first { daysAgo($0) == 1 && region($0) == half } }
+            let day = RestPatternSuggestion.days(context: context), starting = day(session)
+            before = trained.first { daysAgo($0) == 1 && starting.conflicts(with: day($0)) }
         }
         guard let before else { return nil }
         let days = daysAgo(before)
