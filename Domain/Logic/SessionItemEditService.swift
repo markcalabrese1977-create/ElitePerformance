@@ -2604,6 +2604,15 @@ extension SessionItemEditService {
         var isApplicable: Bool { refusal == nil && !changes.isEmpty }
         var converted: [SameWeekChange] { changes.filter { !$0.keptAsEdited } }
         var keptAsEdited: [SameWeekChange] { changes.filter { $0.keptAsEdited } }
+        /// The converted sessions, and the two exception lists, in the order the preview shows them (`ProgramOrder.listed`).
+        var sessionsListed: [Session] { ProgramOrder.listed(converted.map(\.session)) }
+        var keptAsEditedListed: [SameWeekChange] { inListOrder(keptAsEdited, \.session, \.item) }
+        var unmatchedListed: [SameWeekUnmatched] { inListOrder(unmatched, \.session, \.item) }
+        private func inListOrder<T>(_ rows: [T], _ session: (T) -> Session, _ item: (T) -> SessionItem) -> [T] {
+            let listed = ProgramOrder.listed(rows.map(session))
+            func place(_ row: T) -> (Int, Int) { (listed.firstIndex { $0 === session(row) } ?? listed.count, item(row).order) }
+            return rows.sorted { place($0) < place($1) }
+        }
     }
 
     struct SameWeekResult {
@@ -2702,7 +2711,7 @@ extension SessionItemEditService {
 
     /// Mutates the model (the caller rolls back for a preview, or saves for an apply).
     private static func performSameWeek(meso: MesoBlock, keep: String, context: ModelContext) -> SameWeekOutcome {
-        let targets = meso.sessions.filter { SessionEditSafety.isSafeToModify($0) }.sorted { ($0.date, $0.programIndex ?? 0) < ($1.date, $1.programIndex ?? 0) }
+        let targets = ProgramOrder.listed(meso.sessions.filter { SessionEditSafety.isSafeToModify($0) })
         var before: [PersistentIdentifier: SameWeekSnapshot] = [:]
         let notes: [PersistentIdentifier: [String]] = [:]
         var order: [(Session, SessionItem)] = []
@@ -2726,7 +2735,7 @@ extension SessionItemEditService {
                     return (o, m)
                 }
                 let pick = cands.filter { $0.0.status == .completed }.max(by: { $0.0.date < $1.0.date })
-                    ?? cands.filter { $0.0.status == .planned }.min(by: { $0.0.date < $1.0.date })
+                    ?? ProgramOrder.listed(cands.filter { $0.0.status == .planned }.map(\.0)).first.flatMap { s in cands.first { $0.0 === s } }
                 if let pick { references.append(Reference(dayLabel: s.dayLabel, canonical: canonical, item: pick.1, sig: PrescriptionSig(pick.1))) }
             }
         }
@@ -2794,7 +2803,7 @@ extension SessionItemEditService {
             guard let sample = remaining.first,
                   let source = meso.sessions.filter({ $0.status == .completed && SessionDayLabelMatcher.matches($0.dayLabel, sample.dayLabel) })
                     .max(by: { $0.date < $1.date }) else { continue }
-            let firstRemaining = remaining.sorted { $0.date < $1.date }
+            let firstRemaining = ProgramOrder.listed(remaining)
             // Loads ALREADY WRITTEN on this day's unstarted sessions before anything below runs, per exercise: the week-1 increase the
             // rotation parked on the next A week sits here. The conversion never lowers a load below it.
             func converted(_ i: SessionItem) -> Bool { i.waveRaw == nil && !isDeloadItem(i) && !i.planEdited }

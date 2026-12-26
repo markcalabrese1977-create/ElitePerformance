@@ -159,6 +159,37 @@ final class FlexibleSourceTests: FlexibleOrderTestCase {
 }
 
 @MainActor
+final class FlexibleSameEveryWeekTests: FlexibleOrderTestCase {
+
+    /// Week 2 moved to Dec 30, after weeks 3 and 4.
+    private func moved(_ style: ScheduleStyle) throws -> Block {
+        let b = try make(style, wave: "a")
+        b.first.date = at(12, 30, 12)
+        try b.ctx.save()
+        return b
+    }
+
+    func test_theRemainingSessions_areListedInProgramOrder() throws {
+        for (style, weeks) in [(ScheduleStyle.fixed, [3, 4, 2]), (.flexible, [2, 3, 4])] {
+            let b = try moved(style)
+            let plan = SessionItemEditService.planSameEveryWeek(meso: b.meso, keep: "a", context: b.ctx, now: now)
+            XCTAssertNil(plan.refusal, "\(style)")
+            XCTAssertEqual(plan.sessionsListed.map(\.weekIndex), weeks, "\(style)")
+            XCTAssertEqual(plan.changes.map { $0.session.weekIndex }, weeks, "\(style)")
+        }
+    }
+
+    func test_theReplayedLoad_startsAtTheNextSessionInProgramOrder() throws {
+        let b = try moved(.flexible)
+        let plan = SessionItemEditService.planSameEveryWeek(meso: b.meso, keep: "a", context: b.ctx, now: now)
+        let after = Dictionary(uniqueKeysWithValues: plan.changes.map { ($0.session.weekIndex, $0.after.suggestedLoad) })
+        XCTAssertGreaterThan(after[2] ?? 0, 100)
+        XCTAssertEqual(after[3], after[2], "week 3 takes week 2's")
+        XCTAssertEqual(after[4], after[2])
+    }
+}
+
+@MainActor
 final class FlexibleAddForwardTests: FlexibleOrderTestCase {
 
     private let lift = "incline_db_press"

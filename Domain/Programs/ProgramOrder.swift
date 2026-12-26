@@ -19,6 +19,18 @@ enum ProgramOrder {
         return (a.date, a.programIndex ?? 0, a.insertedDeload == true ? 0 : 1) < (b.date, b.programIndex ?? 0, b.insertedDeload == true ? 0 : 1)
     }
 
+    /// Sessions of one block as a list of what is left shows them, each once. Fixed days: by date. Flexible: in program order, each added
+    /// session put in by its date.
+    static func listed(_ sessions: [Session]) -> [Session] {
+        var seen = Set<PersistentIdentifier>()
+        let byDate = sessions.filter { seen.insert($0.persistentModelID).inserted }
+            .sorted { ($0.date, $0.programIndex ?? 0) < ($1.date, $1.programIndex ?? 0) }
+        guard byDate.first?.meso?.style == .flexible else { return byDate }
+        var out = byDate.filter(applies).sorted(by: precedes)
+        for added in byDate where !applies(to: added) { out.insert(added, at: out.firstIndex { $0.date > added.date } ?? out.endIndex) }
+        return out
+    }
+
     static func precedes(_ a: Session, _ b: Session) -> Bool {
         (a.weekIndex, a.programIndex ?? Int.max, a.plannedDate ?? a.date) < (b.weekIndex, b.programIndex ?? Int.max, b.plannedDate ?? b.date)
     }
