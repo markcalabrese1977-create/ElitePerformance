@@ -1,0 +1,91 @@
+import XCTest
+import SwiftData
+@testable import ElitePerformance
+
+/// A Flexible block is followed in program order, whatever the dates. Blocks as in `StillAheadTestCase`: Upper A done Dec 7, then
+/// unstarted on Dec 14 (`first`), 21 (`second`) and 28 (`next`).
+@MainActor
+class FlexibleOrderTestCase: StillAheadTestCase {
+    /// Finishes `s` on `day` (completion overwrites its date), 8 reps at 100.
+    func finish(_ s: Session, on day: Int, in ctx: ModelContext) throws {
+        done(s.items[0], reps: 8)
+        s.items[0].suggestedLoad = 100; s.items[0].plannedLoadsBySet = [100, 100, 100]
+        s.status = .completed; s.date = at(12, day, 12); s.completedAt = s.date
+        try ctx.save()
+    }
+
+    func empty(_ sessions: Session...) {
+        for s in sessions { s.items[0].suggestedLoad = 0; s.items[0].plannedLoadsBySet = [0, 0, 0] }
+    }
+
+    func target(_ source: Session, in ctx: ModelContext) throws -> Session? {
+        let all = try ctx.fetch(FetchDescriptor<Session>())
+        let item = PlanMemoryEngine.nextTargetItem(for: source.items[0], after: source, in: all)
+        return all.first { s in s.items.contains { $0 === item } }
+    }
+}
+
+@MainActor
+final class FlexibleCarryForwardTests: FlexibleOrderTestCase {
+
+    func test_aLateFinish_carriesToTheNextSessionInProgramOrder() throws {
+        for (style, wrote) in [(ScheduleStyle.fixed, [false, true]), (.flexible, [true, false])] {
+            let b = try make(style)
+            empty(b.second, b.next)
+            try finish(b.first, on: 22, in: b.ctx)                 // after Dec 21's date
+            PlanMemoryEngine(context: b.ctx).carryForwardPlans(from: b.first, now: at(12, 22, 13))
+            XCTAssertEqual([b.second, b.next].map { $0.items[0].suggestedLoad > 0 }, wrote, "\(style)")
+        }
+    }
+
+    func test_aFinishDatedAfterEverySession_stillCarries_onFlexible() throws {
+        let b = try make(.flexible)
+        empty(b.second, b.next)
+        try finish(b.first, on: 30, in: b.ctx)
+        PlanMemoryEngine(context: b.ctx).carryForwardPlans(from: b.first, now: at(12, 30, 13))
+        XCTAssertGreaterThan(b.second.items[0].suggestedLoad, 0)
+        XCTAssertEqual(b.next.items[0].suggestedLoad, 0)
+    }
+
+    func test_theWaveLetterStillApplies() throws {
+        let b = try make(.flexible, wave: "a")
+        b.second.items[0].waveRaw = "b"
+        try finish(b.first, on: 30, in: b.ctx)
+        XCTAssertTrue(try target(b.first, in: b.ctx) === b.next)
+    }
+
+    func test_aSkippedSession_isPassedOver_inBothStyles() throws {
+        for style in ScheduleStyle.allCases {
+            let b = try make(style)
+            b.second.skippedAt = now
+            try finish(b.first, on: 22, in: b.ctx)
+            XCTAssertTrue(try target(b.first, in: b.ctx) === b.next, "\(style)")
+        }
+    }
+
+    func test_aStartedOrDoneSession_isPassedOver_onFlexible() throws {
+        let b = try make(.flexible)
+        try finish(b.second, on: 15, in: b.ctx)                    // week 3 done before week 2
+        try finish(b.first, on: 22, in: b.ctx)
+        XCTAssertTrue(try target(b.first, in: b.ctx) === b.next)
+    }
+
+    func test_anAddedSession_keepsItsDate() throws {
+        let b = try make(.flexible)
+        let early = try added(b, day: 16), later = try added(b, day: 24)
+        try finish(b.first, on: 22, in: b.ctx)
+        XCTAssertTrue(try target(b.first, in: b.ctx) === b.second, "Dec 16's added session is dated before the finish")
+        XCTAssertTrue(try target(early, in: b.ctx) === b.second, "an added source goes by date, as on Fixed days")
+        b.second.skippedAt = now
+        XCTAssertTrue(try target(b.first, in: b.ctx) === later, "Dec 24's comes before Dec 28")
+    }
+
+    func test_theCoachLine_readsTheNextWeek_inProgramOrder() throws {
+        let b = try make(.flexible, wave: "a")
+        b.second.items[0].waveRaw = "b"
+        try finish(b.first, on: 30, in: b.ctx)
+        let all = try b.ctx.fetch(FetchDescriptor<Session>())
+        let landing = PlanMemoryEngine.landing(for: b.first.items[0], in: b.first, target: b.next.items[0], allSessions: all)
+        XCTAssertEqual(landing?.nextWeekLetter, "b")
+    }
+}

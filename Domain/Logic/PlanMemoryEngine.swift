@@ -74,13 +74,11 @@ struct PlanMemoryEngine {
         )
 
         guard let allSessions = try? context.fetch(descriptor),
-              let currentIndex = allSessions.firstIndex(where: { $0.persistentModelID == session.persistentModelID })
+              let currentIndex = allSessions.firstIndex(where: { $0.persistentModelID == session.persistentModelID }),
+              !Self.sessionsAfter(session, in: allSessions).isEmpty
         else {
             return
         }
-
-        let futureSessions = allSessions.suffix(from: currentIndex + 1)
-        guard !futureSessions.isEmpty else { return }
 
         for sourceItem in session.items {
             // A plan with no load at all (a block the lifter wrote, a lift swapped in mid-block) has no baseline for the coach to
@@ -482,9 +480,8 @@ struct PlanMemoryEngine {
               let targetSession = allSessions.first(where: { s in s.items.contains(where: { $0 === targetItem }) }) else { return nil }
         let canonical = ExerciseCatalog.canonicalExerciseId(for: sourceItem.exerciseId)
         let mesoID = session.meso?.persistentModelID
-        let nextSameDay = allSessions
-            .filter { $0 !== session && $0.date > session.date && $0.meso?.persistentModelID == mesoID && SessionDayLabelMatcher.matches($0.dayLabel, session.dayLabel) }
-            .sorted { $0.date < $1.date }.first
+        let nextSameDay = sessionsAfter(session, in: allSessions)
+            .first { $0.meso?.persistentModelID == mesoID && SessionDayLabelMatcher.matches($0.dayLabel, session.dayLabel) }
         var nextLetter: String?
         if let next = nextSameDay, next !== targetSession,
            let item = next.items.first(where: { ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) == canonical }),
@@ -492,6 +489,28 @@ struct PlanMemoryEngine {
             nextLetter = letter
         }
         return CoachingEngine.CarryForwardLanding(date: targetSession.date, nextWeekLetter: nextLetter)
+    }
+
+    /// The sessions a finished session's results can be written to, in the order they are tried.
+    ///
+    /// Fixed days: every session dated after it. A Flexible block goes by program order (`ProgramOrder`): the unstarted, unskipped program
+    /// sessions after it, whatever their dates. A session the lifter added keeps its date: it counts when dated after the finished one.
+    /// The same applies when the finished session is itself an added one, which has no place in the program's order.
+    static func sessionsAfter(_ session: Session, in sessions: [Session]) -> [Session] {
+        let ordered = sessions.sorted { $0.date < $1.date }
+        guard let index = ordered.firstIndex(where: { $0.persistentModelID == session.persistentModelID }) else { return [] }
+        let byDate = Array(ordered.suffix(from: index + 1))
+        guard ProgramOrder.applies(to: session) else { return byDate }
+
+        let block = session.meso?.persistentModelID
+        func inBlock(_ s: Session) -> Bool { s.meso?.persistentModelID == block }
+        var out = ordered
+            .filter { inBlock($0) && ProgramOrder.applies(to: $0) && ProgramOrder.precedes(session, $0) && BlockReschedule.isUnstarted($0) }
+            .sorted(by: ProgramOrder.precedes)
+        for added in byDate where inBlock(added) && added.isAddedByLifter && BlockReschedule.isUnstarted(added) {
+            out.insert(added, at: out.firstIndex { $0.date > added.date } ?? out.endIndex)
+        }
+        return out + byDate.filter { !inBlock($0) }
     }
 
     static func nextTargetItem(
@@ -505,11 +524,7 @@ struct PlanMemoryEngine {
         // (the D5-class risk). canonicalExerciseId is a pure String->String resolver,
         // so no customExercises context is needed here.
         let canonicalId = ExerciseCatalog.canonicalExerciseId(for: sourceItem.exerciseId)
-        let ordered = sessions.sorted { $0.date < $1.date }
-        guard let currentIndex = ordered.firstIndex(where: {
-            $0.persistentModelID == session.persistentModelID
-        }) else { return nil }
-        let future = ordered.suffix(from: currentIndex + 1)
+        let future = sessionsAfter(session, in: sessions)
 
         func matchingItem(in candidate: Session) -> SessionItem? {
             candidate.items.first(where: {
