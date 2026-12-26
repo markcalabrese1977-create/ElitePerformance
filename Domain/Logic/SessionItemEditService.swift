@@ -165,7 +165,7 @@ enum SessionItemEditService {
     // MARK: - Shared target selection
 
     /// Sessions of one day type holding `exercise` (canonical id) that are still "remaining": for
-    /// `.allRemaining`, everything except completed sessions and missed (planned, before today, nothing
+    /// `.allRemaining`, everything except completed sessions and missed (planned, not `StillAhead`, nothing
     /// logged) ones; for `.thisSession`, just that session. Safety is checked separately.
     private static func selectCandidates(
         meso: MesoBlock,
@@ -199,7 +199,7 @@ enum SessionItemEditService {
                 // with nothing logged (missed), are simply left alone. Today's session is remaining
                 // whatever time of day it is dated.
                 if s.status == .completed { continue }
-                if s.status == .planned && s.date < startOfToday && !SessionEditSafety.hasLoggedData(s) { continue }
+                if s.status == .planned && !StillAhead.holds(s, byDate: s.date >= startOfToday) && !SessionEditSafety.hasLoggedData(s) { continue }
                 candidates.append((s, found))
             }
         }
@@ -1133,7 +1133,7 @@ extension SessionItemEditService {
 
     // MARK: Plan (no writes)
 
-    /// Weeks a deload can go in front of: every session planned, untouched, dated today or later, and not a deload.
+    /// Weeks a deload can go in front of: every session planned, untouched, still ahead (`StillAhead`), and not a deload.
     static func eligibleDeloadWeeks(meso: MesoBlock, now: Date = Date()) -> [Int] {
         let startOfToday = Calendar.current.startOfDay(for: now)
         func isDeloadSession(_ s: Session) -> Bool {
@@ -1141,7 +1141,7 @@ extension SessionItemEditService {
         }
         let byWeek = Dictionary(grouping: meso.sessions, by: \.weekIndex)
         return byWeek.keys.sorted().filter { w in
-            byWeek[w]!.allSatisfy { SessionEditSafety.isSafeToModify($0) && $0.date >= startOfToday && !isDeloadSession($0) }
+            byWeek[w]!.allSatisfy { SessionEditSafety.isSafeToModify($0) && StillAhead.holds($0, byDate: $0.date >= startOfToday) && !isDeloadSession($0) }
         }
     }
 
@@ -2041,7 +2041,7 @@ extension SessionItemEditService {
         let startOfToday = Calendar.current.startOfDay(for: now)
         var targets: [MaxLoadTarget] = []
         for session in meso.sessions.sorted(by: { $0.date < $1.date }) {
-            guard session.status == .planned, session.date >= startOfToday,
+            guard session.status == .planned, StillAhead.holds(session, byDate: session.date >= startOfToday),
                   SessionEditSafety.isSafeToModify(session) else { continue }
             for item in session.items where ExerciseCatalog.canonicalExerciseId(for: item.exerciseId) == canonical {
                 let slots = item.plannedLoadsBySet.indices.filter { item.plannedLoadsBySet[$0] > max }

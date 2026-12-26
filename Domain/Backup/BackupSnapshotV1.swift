@@ -152,6 +152,8 @@ struct MesoBlockBackupDTO: Codable {
     var scheduledDeload: Bool? = nil
     /// Added (the block's rest pattern, days between training days). nil in old backups and when unknown.
     var dayGaps: [Int]? = nil
+    /// Added (Fixed days / Flexible). nil in old backups and for Fixed days never chosen.
+    var scheduleStyle: String? = nil
 }
 
 // MARK: - Session

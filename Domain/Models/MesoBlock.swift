@@ -7,6 +7,12 @@ enum MesoStatus: String, Codable, CaseIterable {
     case archived
 }
 
+/// Fixed days: each session belongs to its date. Flexible: the block is followed in program order, whatever the dates say.
+enum ScheduleStyle: String, Codable, CaseIterable {
+    case fixed
+    case flexible
+}
+
 @Model
 final class MesoBlock {
     // Sync-safe identity (optional for migration safety)
@@ -47,6 +53,12 @@ final class MesoBlock {
     /// week's first day. Lower Fri, Upper Mon, Tue, Wed, Thu is [3, 1, 1, 1, 1]. Written when the block is created (`TrainingDayGaps`);
     /// moving a session never changes it. nil = unknown.
     var dayGaps: [Int]? = nil
+
+    /// How the block's sessions are scheduled, as `ScheduleStyle.rawValue`. nil or empty = Fixed days. A value this build does not know
+    /// reads as Fixed days and is kept as it is. Read through `style`.
+    var scheduleStyle: String? = nil
+
+    var style: ScheduleStyle { ScheduleStyle(rawValue: scheduleStyle ?? "") ?? .fixed }
 
     /// Sessions that belong to this meso
     @Relationship(deleteRule: .cascade) var sessions: [Session] = []

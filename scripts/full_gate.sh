@@ -91,6 +91,9 @@ F1218="${GATE_FINISH_1218:-$HOME/Downloads/ElitePerformance_Backup_v1_2026-12-18
 for f in "${GATE_ANGELA_1215:-}" "$HOME/Downloads/Angela_ElitePerformance_Backup_v1_2026-12-15_19-07-31.json" "$HOME/Library/Mobile Documents/com~apple~CloudDocs/Angela_ElitePerformance_Backup_v1_2026-12-15_19-07-31.json"; do
   [ -n "$f" ] && [ -f "$f" ] && { export TEST_RUNNER_EP_ANGELA_1215="$f"; break; }
 done
+# StillAheadAngelaBackupTests: Angela's Dec 25 20:33 backup, seen 3 days later with nothing logged; a Flexible block changes no planned load,
+# note or date. Skips when absent.
+A1225="${GATE_ANGELA_1225:-$HOME/Downloads/ElitePerformance_Backup_v1_2026-12-25_20-33-52.json}"; [ -f "$A1225" ] && export TEST_RUNNER_EP_ANGELA_1225="$A1225"
 export TEST_CAP="${TEST_CAP:-900}"  # a full test run takes 550-590s, past run_bounded.sh's 480s default; a caller's TEST_CAP still wins
 scripts/run_bounded.sh > "$OUT_DIR/full.out" 2>&1 &
 wait $!

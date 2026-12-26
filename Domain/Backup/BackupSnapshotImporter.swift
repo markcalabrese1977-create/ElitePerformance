@@ -154,6 +154,7 @@ enum BackupSnapshotImporter {
             block.previousMesoId = dto.previousMesoId
             block.scheduledDeload = dto.scheduledDeload
             block.dayGaps = dto.dayGaps
+            block.scheduleStyle = dto.scheduleStyle
 
             modelContext.insert(block)
 
