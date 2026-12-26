@@ -32,11 +32,19 @@ extension BlockReschedule {
         // A block waiting to start is no day to step over: reaching it refuses the plan.
         let taken = Set(standing(besides: remaining.map { program[$0] }, context: context).filter { $0.meso?.status != .draft }.map { calendar.startOfDay(for: $0.date) })
 
-        let daysBefore = spacing(program, slots: slots, gaps: gaps)
+        var daysBefore = spacing(program, slots: slots, gaps: gaps), trainedBefore: Int?
         var day = max(calendar.startOfDay(for: next), today), previous: Int?
+        if meso.style == .flexible {
+            daysBefore = keepingHalvesApart(daysBefore, program: program, slots: slots, days: gaps.count, context: context)
+            // The session trained the day before the layout starts is a neighbour too.
+            trainedBefore = program.indices.last { program[$0].hasLoggedSet && calendar.dateComponents([.day], from: calendar.startOfDay(for: program[$0].date), to: day).day == 1 }
+        }
         var moves: [Move] = []
         for i in remaining {
             if let previous { day = calendar.date(byAdding: .day, value: daysBefore(i, previous), to: day) ?? day }
+            else if let trainedBefore, daysBefore(i, trainedBefore) > 1, sameHalf(program[i], program[trainedBefore], context: context) {
+                day = calendar.date(byAdding: .day, value: 1, to: day) ?? day
+            }
             while taken.contains(day) { day = calendar.date(byAdding: .day, value: 1, to: day) ?? day }
             let s = program[i], shift = calendar.dateComponents([.day], from: calendar.startOfDay(for: s.date), to: day).day ?? 0
             moves.append(Move(session: s, oldDate: s.date, newDate: calendar.date(byAdding: .day, value: shift, to: s.date) ?? day))
@@ -51,6 +59,8 @@ extension BlockReschedule {
         let place = program.indices.map { (weeks: program[$0].weekIndex, slot: slots[$0]) }
         let held = Set(program.indices.filter { program[$0].skippedAt == nil }.map { place[$0].weeks * gaps.count + place[$0].slot })
         return { i, previous in
+            // Passed over: it comes after a later one, with the rest the pattern puts before its day.
+            if i < previous { return gaps[(place[i].slot + gaps.count - 1) % gaps.count] }
             var at = place[i].weeks * gaps.count + place[i].slot - 1
             let stop = place[previous].weeks * gaps.count + place[previous].slot
             var days = gaps[at % gaps.count]
@@ -59,19 +69,40 @@ extension BlockReschedule {
         }
     }
 
+    /// `daysBefore`, with a day between two neighbours that train the same half of the body, unless they are neighbours in the pattern:
+    /// those keep the pattern's spacing.
+    private static func keepingHalvesApart(_ daysBefore: @escaping (Int, Int) -> Int, program: [Session], slots: [Int], days: Int,
+                                           context: ModelContext) -> (_ i: Int, _ previous: Int) -> Int {
+        let region = RestPatternSuggestion.regions(context: context)
+        let place = program.indices.map { program[$0].weekIndex * days + slots[$0] }
+        return { i, previous in
+            let gap = daysBefore(i, previous)
+            guard place[i] != place[previous] + 1, let half = region(program[i]), region(program[previous]) == half else { return gap }
+            return max(gap, 2)
+        }
+    }
+
+    private static func sameHalf(_ a: Session, _ b: Session, context: ModelContext) -> Bool {
+        let region = RestPatternSuggestion.regions(context: context)
+        guard let half = region(a) else { return false }
+        return region(b) == half
+    }
+
     // MARK: Following the lifter (Flexible)
 
-    /// Every unstarted program session after `session` in the program, laid out from `session`'s day with the stored pattern.
+    /// Every other unstarted program session, laid out from `session`'s day with the stored pattern: the ones passed over first (they are
+    /// still next in line), then the ones after it, in program order. Neighbours the pattern did not put together never train the same half
+    /// of the body on two days running.
     static func planFollow(_ session: Session, context: ModelContext, now: Date = Date(), calendar: Calendar = .current) -> Plan {
         func result(_ moves: [Move], _ r: Refusal?) -> Plan {
             plan(.follow(session), session.meso, moves, refusal: r, context: context, now: now, calendar: calendar)
         }
         guard let meso = session.meso, let (gaps, program, slots) = storedPattern(of: meso),
               let start = program.firstIndex(where: { $0 === session }) else { return result([], .noPattern) }
-        let remaining = program.indices.filter { $0 > start && isUnstarted(program[$0]) }
+        let remaining = program.indices.filter { $0 != start && isUnstarted(program[$0]) }
         guard !remaining.isEmpty else { return result([], .nothingLeft) }
         let taken = Set(standing(besides: remaining.map { program[$0] }, context: context).filter { $0.meso?.status != .draft }.map { calendar.startOfDay(for: $0.date) })
-        let daysBefore = spacing(program, slots: slots, gaps: gaps)
+        let daysBefore = keepingHalvesApart(spacing(program, slots: slots, gaps: gaps), program: program, slots: slots, days: gaps.count, context: context)
 
         var day = calendar.startOfDay(for: session.date), previous = start
         var moves: [Move] = []

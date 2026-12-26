@@ -946,3 +946,65 @@ final class FlexibleStartQuestionTests: FlexibleRulesTestCase {
         return nil
     }
 }
+
+/// Following a session never puts two lower or two upper days together that the pattern did not.
+@MainActor
+final class FlexibleLayoutRegionTests: FlexibleRulesTestCase {
+
+    private func first(_ x: Session, on day: Int, _ ctx: ModelContext) {
+        BlockReschedule.followFirstSet(of: x, context: ctx, now: at(12, day, 9))
+        x.items[0].actualReps = [8, 0, 0]
+    }
+
+    /// Lower A, Upper A done; Lower B done; then Lower C early, ahead of Upper B: Upper B is still next in line.
+    func test_doingASessionEarly_leavesTheSkippedOverOneNext_withTheOtherHalfRule() throws {
+        let r = try rules()
+        for (n, day) in [(0, 7), (1, 8), (2, 9)] { try train(r.s[n], on: day, r.ctx) }
+        first(r.s[4], on: 10, r.ctx)                                          // Lower C, a day early
+        XCTAssertEqual(days(Array(r.s[3...6])), ["12/11", "12/10", "12/13", "12/14"], "Upper B the day after; Lower A after it")
+    }
+
+    /// Lower B already done early, then Upper A: without the rule, Upper B would land the next day.
+    func test_aFilledSlotBetween_doesNotPutTwoUpperDaysTogether() throws {
+        let r = try rules()
+        try train(r.s[0], on: 6, r.ctx); try train(r.s[2], on: 7, r.ctx)      // Lower A, and Lower B early
+        first(r.s[1], on: 8, r.ctx)                                           // Upper A
+        XCTAssertEqual(d(r.s[3].date), "12/10", "Upper B keeps a day between: the pattern's Lower B is already done")
+        XCTAssertEqual(d(r.s[4].date), "12/11")
+    }
+
+    func test_thePatternsOwnNeighbours_keepThePatternsSpacing() throws {
+        let r = try rules()
+        r.meso.dayGaps = [1, 1, 1, 1, 2]
+        for x in [r.s[3], r.s[8]] { x.items[0].exerciseId = "bulgarian_split_squat" }        // Upper B trains legs: Lower B, Upper B, Lower C all lower
+        try r.ctx.save()
+        first(r.s[0], on: 7, r.ctx)
+        XCTAssertEqual(days(Array(r.s[1...4])), ["12/8", "12/9", "12/10", "12/11"], "the pattern itself puts them together")
+    }
+
+    func test_restoreRestDays_keepsTheHalvesApart_onFlexibleOnly() throws {
+        for (style, expected) in [(ScheduleStyle.flexible, "12/10"), (.fixed, "12/9")] {
+            let r = try rules(style)
+            try train(r.s[0], on: 4, r.ctx); try train(r.s[2], on: 5, r.ctx)      // Lower A and Lower B done: Upper A, Upper B are left
+            let p = BlockReschedule.planRestore(r.meso, context: r.ctx, now: at(12, 8, 9))
+            XCTAssertEqual(Array(new(p).prefix(2)), ["12/8", expected], "\(style)")
+        }
+    }
+
+    func test_restoreRestDays_countsTheSessionTrainedTheDayBefore_onFlexibleOnly() throws {
+        for (style, expected) in [(ScheduleStyle.flexible, "12/9"), (.fixed, "12/8")] {
+            let r = try rules(style)
+            try train(r.s[1], on: 6, r.ctx); try train(r.s[0], on: 7, r.ctx)      // Upper A, then Lower A yesterday
+            r.s[2].date = at(12, 8, 12); try r.ctx.save()                         // Lower B is dated today
+            let p = BlockReschedule.planRestore(r.meso, context: r.ctx, now: at(12, 8, 9))
+            XCTAssertEqual(new(p).first, expected, "\(style)")
+        }
+    }
+
+    func test_fixedDays_areNotLaidOut() throws {
+        let r = try rules(.fixed)
+        let before = days(r.s)
+        first(r.s[1], on: 8, r.ctx)
+        XCTAssertEqual(days(r.s), before)
+    }
+}
