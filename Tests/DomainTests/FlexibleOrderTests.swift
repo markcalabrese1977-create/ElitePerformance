@@ -205,3 +205,117 @@ final class FlexibleInsertDeloadTests: FlexibleOrderTestCase {
         }
     }
 }
+
+/// Angela's Dec 25 20:33 backup, her block set one way or the other, sessions finished through the session screen's own path.
+/// TEST_RUNNER_EP_ANGELA_1225.
+@MainActor
+final class FlexibleOrderAngelaBackupTests: XCTestCase {
+
+    private var keep: [ModelContainer] = []
+
+    private struct Store { let container: ModelContainer, ctx: ModelContext, all: [Session] }
+
+    private func day(_ month: Int, _ day: Int, year: Int) -> Date {
+        Calendar.current.date(from: DateComponents(year: year, month: month, day: day, hour: 18))!
+    }
+
+    private func pin(_ now: Date) { SessionScreenViewModel.clock = { now }; PlaceholderRefresh.clock = { now } }
+
+    private func restore(_ style: ScheduleStyle, launchedAt now: Date) throws -> Store {
+        guard let path = ProcessInfo.processInfo.environment["EP_ANGELA_1225"] else { throw XCTSkip("set TEST_RUNNER_EP_ANGELA_1225") }
+        for k in UserDefaults.standard.dictionaryRepresentation().keys where k.hasSuffix(".completed") { UserDefaults.standard.removeObject(forKey: k) }
+        pin(now)
+        let c = try BackupTestSupport.makeContainer()
+        keep.append(c)
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: c)
+        let ctx = ModelContext(c)
+        try ctx.fetch(FetchDescriptor<MesoBlock>()).filter { $0.status == .active }.forEach { $0.scheduleStyle = style.rawValue }
+        try ctx.save()
+        StartupBackfills.run(using: c)
+        let fresh = ModelContext(c)
+        return Store(container: c, ctx: fresh, all: try fresh.fetch(FetchDescriptor<Session>(sortBy: [SortDescriptor(\Session.date)])))
+    }
+
+    private func session(_ index: Int, _ store: Store) throws -> Session { try XCTUnwrap(store.all.first { $0.programIndex == index }) }
+
+    /// Every planned load of the block's other sessions, by program index and exercise.
+    private func loads(_ store: Store, besides done: Int) -> [String: [Double]] {
+        var out: [String: [Double]] = [:]
+        for s in store.all where s.programIndex != nil && s.programIndex != done {
+            for i in s.items { out["\(s.programIndex!)|\(i.exerciseId)"] = [i.suggestedLoad] + i.plannedLoadsBySet }
+        }
+        return out
+    }
+
+    /// Logs every planned set 10 lb over its planned load (so a carried load is visible) and finishes. Returns what changed elsewhere.
+    private func finish(_ index: Int, at now: Date, _ store: Store) throws -> [String: (before: [Double], after: [Double])] {
+        pin(now)
+        let before = loads(store, besides: index)
+        let vm = SessionScreenViewModel(session: try session(index, store))
+        for ex in vm.exercises {
+            for set in ex.sets where ex.isPlannedRow(set) {
+                let load = Double(set.plannedLoadText).map { $0 > 0 ? LoadFormatter.number($0 + 10) : set.plannedLoadText } ?? set.plannedLoadText
+                vm.updateActualLoad(exerciseID: ex.id, setIndex: set.index, text: load)
+                vm.updateActualReps(exerciseID: ex.id, setIndex: set.index, text: "\(set.plannedReps)")
+                vm.handleSetLogged(exerciseID: ex.id, setIndex: set.index, context: store.ctx)
+            }
+        }
+        XCTAssertTrue(vm.isSessionComplete, "session \(index)")
+        try vm.finish(using: store.ctx, recap: vm.buildRecap(using: store.ctx))
+        XCTAssertEqual(try session(index, store).status, .completed, "session \(index)")
+        let after = loads(store, besides: index)
+        return Dictionary(uniqueKeysWithValues: before.keys.filter { before[$0] != after[$0] }.map { ($0, (before[$0]!, after[$0]!)) })
+    }
+
+    /// The working sessions that changed. Week 10 (46 to 50) is the block's scheduled deload, which the refresh re-sizes from the latest
+    /// working loads after every finish, in both styles: it is not where a finished session's loads are carried.
+    private func targets(_ changes: [String: (before: [Double], after: [Double])]) -> [Int] {
+        Set(changes.keys.compactMap { Int($0.split(separator: "|")[0]) }).filter { $0 < 46 }.sorted()
+    }
+
+    private func report(_ title: String, _ changes: [String: (before: [Double], after: [Double])]) {
+        print("ORDER| \(title): \(changes.count) planned loads changed, in program sessions \(targets(changes))")
+        for k in changes.keys.sorted() { print("ORDER|   \(k): \(changes[k]!.before.first!) -> \(changes[k]!.after.first!)") }
+    }
+
+    private func lateLowerC(finishedOn now: Date, _ style: ScheduleStyle) throws -> [Int] {
+        let sandbox = DefaultsSandbox()
+        defer { sandbox.restore(); SessionScreenViewModel.clock = { Date() }; PlaceholderRefresh.clock = { Date() } }
+        let store = try restore(style, launchedAt: now)
+        let lowerC = try session(25, store)                        // planned Dec 26; the next Lower C is 30 (Jan 1), then 35 (Jan 7)
+        XCTAssertEqual(lowerC.dayLabel, "Lower C"); XCTAssertEqual(lowerC.status, .planned)
+        let changes = try finish(25, at: now, store)
+        report("\(style) Lower C finished \(now.formatted(.iso8601.year().month().day()))", changes)
+        return targets(changes)
+    }
+
+    /// Three days late, after Lower A's planned date (Dec 28) and before the next Lower C: both styles write Jan 1.
+    func test_lowerCFinishedThreeDaysLate_goesToTheNextLowerC() throws {
+        XCTAssertEqual(try lateLowerC(finishedOn: day(12, 29, year: 2026), .flexible), [30])
+        XCTAssertEqual(try lateLowerC(finishedOn: day(12, 29, year: 2026), .fixed), [30])
+    }
+
+    /// A week late, after the next Lower C's own date: Fixed days writes one further out, Flexible still writes the next in order.
+    func test_lowerCFinishedAWeekLate_stillGoesToTheNextLowerC_onFlexible() throws {
+        XCTAssertEqual(try lateLowerC(finishedOn: day(1, 2, year: 2027), .flexible), [30])
+        XCTAssertEqual(try lateLowerC(finishedOn: day(1, 2, year: 2027), .fixed), [35])
+    }
+
+    /// Weeks 5 to 7, finished in an order the calendar never had, on days long past their own dates.
+    func test_outOfCalendarOrder_everyLoadLandsOnTheNextSameDaySession() throws {
+        let sandbox = DefaultsSandbox()
+        defer { sandbox.restore(); SessionScreenViewModel.clock = { Date() }; PlaceholderRefresh.clock = { Date() } }
+        let store = try restore(.flexible, launchedAt: day(1, 8, year: 2027))
+        // Program order is 25 Lower C (wk 5), 26-30 week 6 (Lower A, Upper A, Lower B, Upper B, Lower C), 31-35 week 7.
+        let order = [26, 31, 25, 29, 27, 30, 28, 32]
+        var written: [Int] = []
+        for (n, index) in order.enumerated() {
+            let changes = try finish(index, at: day(1, 8 + n, year: 2027), store)
+            report("finished \(index)", changes)
+            XCTAssertEqual(targets(changes), [index + 5], "after \(index)")
+            written += targets(changes)
+        }
+        XCTAssertEqual(written.count, Set(written).count, "no session written twice")
+        XCTAssertEqual(written.sorted(), order.map { $0 + 5 }.sorted())
+    }
+}
