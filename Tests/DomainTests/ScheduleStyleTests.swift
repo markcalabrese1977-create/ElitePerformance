@@ -298,3 +298,50 @@ final class StillAheadFatigueTests: StillAheadTestCase {
         }
     }
 }
+
+/// Angela's Dec 25 20:33 backup, three days later with nothing logged (Dec 26's Lower C is behind her). TEST_RUNNER_EP_ANGELA_1225.
+@MainActor
+final class StillAheadAngelaBackupTests: XCTestCase {
+
+    /// Every session's dates and every planned exercise's loads and notes, keyed by session and exercise.
+    private func planned(_ c: ModelContainer) throws -> [String: String] {
+        var out: [String: String] = [:]
+        for s in try ModelContext(c).fetch(FetchDescriptor<Session>()) {
+            let key = "\(s.date.formatted(.iso8601.year().month().day())) \(s.dayLabel ?? "-") \(s.id?.uuidString.prefix(4) ?? "?")"
+            out["\(key) date"] = "\(s.date) planned \(s.plannedDate.map { "\($0)" } ?? "-")"
+            for i in s.items {
+                out["\(key) \(i.order).\(i.exerciseId)"] = "load \(i.suggestedLoad) \(i.plannedLoadsBySet) | \(i.coachNote ?? "-") | \(i.prescriptionNotes ?? "-")"
+            }
+        }
+        return out
+    }
+
+    private func launch(_ path: String, _ style: ScheduleStyle) throws -> [String] {
+        let sandbox = DefaultsSandbox()
+        defer { sandbox.restore(); PlaceholderRefresh.clock = { Date() }; SessionScreenViewModel.clock = { Date() } }
+        for k in UserDefaults.standard.dictionaryRepresentation().keys where k.hasSuffix(".completed") { UserDefaults.standard.removeObject(forKey: k) }
+        let now = try XCTUnwrap(Calendar.current.date(byAdding: .day, value: 3, to: XCTUnwrap(FixtureClock.exportedAt(path))))
+        PlaceholderRefresh.clock = { now }; SessionScreenViewModel.clock = { now }
+        let c = try BackupTestSupport.makeContainer()
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: c)
+        let ctx = ModelContext(c)
+        let active = try ctx.fetch(FetchDescriptor<MesoBlock>()).filter { $0.status == .active }
+        XCTAssertEqual(active.count, 1)
+        active.forEach { $0.scheduleStyle = style.rawValue }
+        try ctx.save()
+        let before = try planned(c)
+        StartupBackfills.run(using: c)
+        let after = try planned(c)
+        return Set(before.keys).union(after.keys).sorted().filter { before[$0] != after[$0] }
+            .map { "\($0): \(before[$0] ?? "-")  ->  \(after[$0] ?? "-")" }
+    }
+
+    func test_flexible_protectsTheLoads_whereFixedRewritesThem() throws {
+        guard let path = ProcessInfo.processInfo.environment["EP_ANGELA_1225"] else { throw XCTSkip("set TEST_RUNNER_EP_ANGELA_1225") }
+        let fixed = try launch(path, .fixed), flexible = try launch(path, .flexible)
+        print("STYLE| fixed: \(fixed.count) changes"); fixed.forEach { print("STYLE|   \($0)") }
+        print("STYLE| flexible: \(flexible.count) changes"); flexible.forEach { print("STYLE|   \($0)") }
+        XCTAssertEqual(flexible, [])
+        XCTAssertFalse(fixed.isEmpty, "precondition: the same three days on Fixed days do change the plan")
+    }
+}
