@@ -117,7 +117,8 @@ enum ScheduledBlockService {
         let loadsBefore = d.sessions.flatMap(\.items).map { ($0, $0.suggestedLoad, $0.plannedLoadsBySet) }
 
         // Every store change, in memory, then ONE save. Nothing outside the store (bookkeeping, notice) is written before it succeeds.
-        for s in toSkip { s.skippedAt = now }
+        let draftsBefore = toSkip.flatMap(\.items).map { ($0, $0.setDrafts) }
+        for s in toSkip { s.skippedAt = now; s.clearSetDrafts() }
         for s in toDelete { context.delete(s) }
         for b in activeBlocks { b.status = .archived }
         d.status = .active
@@ -130,6 +131,7 @@ enum ScheduledBlockService {
             try saveContext(context)
         } catch {
             for s in toSkip { s.skippedAt = nil }
+            for (item, drafts) in draftsBefore { item.setDrafts = drafts }
             for b in activeBlocks { b.status = .active }
             d.status = .draft
             for (item, load, plan) in loadsBefore { item.suggestedLoad = load; item.plannedLoadsBySet = plan }

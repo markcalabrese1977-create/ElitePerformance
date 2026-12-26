@@ -1,0 +1,526 @@
+import XCTest
+import SwiftData
+@testable import ElitePerformance
+
+/// A set is logged only when Log is tapped (or Skip). What is typed or switched on before that is a draft: no save writes it as work done,
+/// it survives a reload and a restart, and only the session screen ever reads it.
+@MainActor
+final class DraftInputTests: XCTestCase {
+    private var keep: [ModelContainer] = []
+    private var sandbox: DefaultsSandbox!
+
+    override func setUp() async throws { sandbox = DefaultsSandbox() }
+    override func tearDown() async throws { sandbox.restore() }
+
+    private func day(_ n: Int) -> Date { Calendar.current.date(byAdding: .day, value: n, to: Date())! }
+
+    private func item(_ id: String, order: Int, load: Double = 100) -> SessionItem {
+        let i = SessionItem(order: order, exerciseId: id, targetReps: 8, targetSets: 3, targetRIR: 2, suggestedLoad: load, repMin: 6, repMax: 10)
+        i.plannedRepsBySet = [8, 8, 8]
+        i.plannedLoadsBySet = [load, load, load]
+        i.plannedRIRsBySet = [2, 2, 2]
+        return i
+    }
+
+    private struct World {
+        let container: ModelContainer
+        let ctx: ModelContext
+        let today: Session
+        let next: Session
+        var bench: SessionItem { today.items.first { $0.order == 1 }! }
+        var curl: SessionItem { today.items.first { $0.order == 2 }! }
+    }
+
+    private func make(url: URL? = nil) throws -> World {
+        let config = url.map { ModelConfiguration(url: $0, cloudKitDatabase: .none) }
+            ?? ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none)
+        let c = try ModelContainer(for: AppSchema.makeSchema(), configurations: config)
+        keep.append(c)
+        let ctx = ModelContext(c)
+        let today = Session(date: day(0), status: .planned, weekIndex: 1, dayLabel: "Upper A",
+                            items: [item("bench_press", order: 1), item("barbell_curl", order: 2, load: 50)])
+        let next = Session(date: day(7), status: .planned, weekIndex: 2, dayLabel: "Upper A",
+                           items: [item("bench_press", order: 1), item("barbell_curl", order: 2, load: 50)])
+        ctx.insert(today); ctx.insert(next)
+        try ctx.save()
+        return World(container: c, ctx: ctx, today: today, next: next)
+    }
+
+    /// Types into set `n` of exercise row `e` everything a row can take, without logging it.
+    private func type(_ vm: SessionScreenViewModel, _ e: Int, set n: Int, load: String = "142.5", reps: String = "9", rir: String = "1") {
+        let id = vm.exercises[e].id
+        vm.updateActualLoad(exerciseID: id, setIndex: n, text: load)
+        vm.updateActualReps(exerciseID: id, setIndex: n, text: reps)
+        vm.updateActualRIR(exerciseID: id, setIndex: n, text: rir)
+        vm.updateRestPauseToggle(exerciseID: id, setIndex: n, isOn: true)
+        vm.updateRestPausePattern(exerciseID: id, setIndex: n, text: "9+3")
+        vm.updateDropSetToggle(exerciseID: id, setIndex: n, isOn: true)
+        vm.updateDropSetLoad(exerciseID: id, setIndex: n, dropIndex: 0, text: "95")
+        vm.updateDropSetReps(exerciseID: id, setIndex: n, dropIndex: 0, text: "12")
+    }
+
+    private func log(_ vm: SessionScreenViewModel, _ e: Int, set n: Int, _ ctx: ModelContext) {
+        vm.handleSetLogged(exerciseID: vm.exercises[e].id, setIndex: n, context: ctx)
+    }
+
+    /// Nothing of set `n` is stored as done.
+    private func assertNotLogged(_ item: SessionItem, set n: Int, file: StaticString = #filePath, line: UInt = #line) {
+        let i = n - 1
+        func at<T>(_ a: [T], _ fallback: T) -> T { i < a.count ? a[i] : fallback }
+        XCTAssertEqual(at(item.actualReps, 0), 0, "reps", file: file, line: line)
+        XCTAssertEqual(at(item.actualLoads, 0), 0, "load", file: file, line: line)
+        XCTAssertNil(RIREntry.recorded(item, at: i), "RIR", file: file, line: line)
+        XCTAssertFalse(at(item.usedRestPauseFlags, false), "rest-pause", file: file, line: line)
+        XCTAssertEqual(at(item.restPausePatternsBySet, ""), "", "pattern", file: file, line: line)
+        XCTAssertEqual(at(item.dropSetPatternsBySet, ""), "", "drops", file: file, line: line)
+    }
+
+    /// The row still shows what was typed, unlogged.
+    private func assertTyped(_ vm: SessionScreenViewModel, _ e: Int, set n: Int, load: String = "142.5", file: StaticString = #filePath, line: UInt = #line) {
+        guard let s = vm.exercises[e].sets.first(where: { $0.index == n }) else { return XCTFail("no row \(n)", file: file, line: line) }
+        XCTAssertEqual(s.status, .notStarted, file: file, line: line)
+        XCTAssertEqual(s.actualLoadText, load, file: file, line: line)
+        XCTAssertEqual(s.actualRepsText, "9", file: file, line: line)
+        XCTAssertEqual(s.actualRIR, 1, file: file, line: line)
+        XCTAssertTrue(s.usedRestPause, file: file, line: line)
+        XCTAssertEqual(s.restPausePattern, "9+3", file: file, line: line)
+        XCTAssertTrue(s.usedDropSet, file: file, line: line)
+        XCTAssertEqual(s.dropSets.map(\.repsText), ["12"], file: file, line: line)
+    }
+
+    // MARK: a. Every caller of the whole-screen save
+
+    func test_a_reducedToggle_doesNotLogATypedSet() throws {
+        let w = try make()
+        let vm = SessionScreenViewModel(session: w.today)
+        type(vm, 0, set: 1)
+        vm.setReduced(true, using: w.ctx)
+        assertNotLogged(w.bench, set: 1)
+        vm.setReduced(false, using: w.ctx)
+        assertNotLogged(w.bench, set: 1)
+        XCTAssertFalse(w.today.hasLoggedSet)
+        XCTAssertEqual(w.today.status, .planned)
+        assertTyped(SessionScreenViewModel(session: w.today), 0, set: 1)
+    }
+
+    func test_a_addSet_doesNotLogATypedSet() throws {
+        let w = try make()
+        let vm = SessionScreenViewModel(session: w.today)
+        type(vm, 0, set: 1)
+        vm.addSet(toExerciseID: vm.exercises[0].id, context: w.ctx)
+        XCTAssertEqual(w.bench.targetSets, 4)
+        assertNotLogged(w.bench, set: 1)
+        assertTyped(SessionScreenViewModel(session: w.today), 0, set: 1)
+    }
+
+    func test_a_pumpRating_doesNotLogATypedSet() throws {
+        let w = try make()
+        let vm = SessionScreenViewModel(session: w.today)
+        log(vm, 1, set: 1, w.ctx)
+        type(vm, 0, set: 1)
+        vm.setPumpRating(exerciseID: vm.exercises[1].id, setIndex: 1, rating: .good, context: w.ctx)
+        assertNotLogged(w.bench, set: 1)
+        assertTyped(SessionScreenViewModel(session: w.today), 0, set: 1)
+    }
+
+    func test_a_swap_doesNotLogATypedSet() throws {
+        let w = try make()
+        let vm = SessionScreenViewModel(session: w.today)
+        type(vm, 0, set: 1)
+        let other = try XCTUnwrap(ExerciseCatalog.all.first { $0.id == "leg_extension" })
+        vm.swapExercise(at: 1, with: other, context: w.ctx)
+        vm.persist(using: w.ctx)          // what the swap sheet does next
+        assertNotLogged(w.bench, set: 1)
+        assertTyped(SessionScreenViewModel(session: w.today), 0, set: 1)
+    }
+
+    func test_a_sessionNote_doesNotLogATypedSet() throws {
+        let w = try make()
+        let vm = SessionScreenViewModel(session: w.today)
+        type(vm, 0, set: 1)
+        vm.setSessionNote(exerciseID: vm.exercises[0].id, text: "elbow", context: w.ctx)
+        assertNotLogged(w.bench, set: 1)
+        assertTyped(SessionScreenViewModel(session: w.today), 0, set: 1)
+    }
+
+    func test_a_skip_doesNotLogATypedSet() throws {
+        let w = try make()
+        let vm = SessionScreenViewModel(session: w.today)
+        type(vm, 0, set: 1)
+        vm.skipSet(exerciseID: vm.exercises[1].id, setIndex: 1, context: w.ctx)
+        assertNotLogged(w.bench, set: 1)
+        assertTyped(SessionScreenViewModel(session: w.today), 0, set: 1)
+    }
+
+    func test_a_logOfOneSet_doesNotLogAnyOtherTypedSet() throws {
+        let w = try make()
+        let vm = SessionScreenViewModel(session: w.today)
+        type(vm, 0, set: 2)
+        type(vm, 1, set: 1, load: "55")
+        log(vm, 0, set: 1, w.ctx)
+        XCTAssertEqual(w.bench.actualReps[0], 8, "the tapped set")
+        assertNotLogged(w.bench, set: 2)
+        assertNotLogged(w.curl, set: 1)
+        let again = SessionScreenViewModel(session: w.today)
+        assertTyped(again, 0, set: 2)
+        assertTyped(again, 1, set: 1, load: "55")
+    }
+
+    func test_a_finishedSessionSavedAgain_doesNotLogATypedExtraSet() throws {
+        let w = try make()
+        let vm = SessionScreenViewModel(session: w.today)
+        for e in 0..<2 { for n in 1...3 { log(vm, e, set: n, w.ctx) } }
+        try vm.finish(using: w.ctx)
+        type(vm, 0, set: 4)
+        vm.setSessionNote(exerciseID: vm.exercises[0].id, text: "late", context: w.ctx)
+        assertNotLogged(w.bench, set: 4)
+    }
+
+    // MARK: b. Drafts survive a reload and a restart
+
+    func test_b_typedValues_surviveAReload() throws {
+        let w = try make()
+        let vm = SessionScreenViewModel(session: w.today)
+        type(vm, 0, set: 1)
+        vm.refreshFromSession()
+        assertTyped(vm, 0, set: 1)
+    }
+
+    func test_b_typedValues_surviveARestart() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("t.store")
+        let w = try make(url: url)
+        type(SessionScreenViewModel(session: w.today), 0, set: 2)       // no other save: the edits store themselves
+        let c = try ModelContainer(for: AppSchema.makeSchema(), configurations: ModelConfiguration(url: url, cloudKitDatabase: .none))
+        keep.append(c)
+        let todayID = w.today.id
+        let reopened = try XCTUnwrap(ModelContext(c).fetch(FetchDescriptor<Session>()).first { $0.id == todayID })
+        assertTyped(SessionScreenViewModel(session: reopened), 0, set: 2)
+        XCTAssertFalse(reopened.hasLoggedSet)
+    }
+
+    func test_b_onlyWhatWasTyped_isHeld_theRestFollowsThePlan() throws {
+        let w = try make()
+        let vm = SessionScreenViewModel(session: w.today)
+        vm.updateActualReps(exerciseID: vm.exercises[0].id, setIndex: 1, text: "9")
+        w.bench.plannedLoadsBySet = [110, 110, 110]; w.bench.suggestedLoad = 110
+        let again = SessionScreenViewModel(session: w.today)
+        XCTAssertEqual(again.exercises[0].sets[0].actualRepsText, "9")
+        XCTAssertEqual(again.exercises[0].sets[0].actualLoadText, "110.0".replacingOccurrences(of: ".0", with: ""))
+    }
+
+    func test_b_anEmptiedLoadField_staysEmpty() throws {
+        let w = try make()
+        let vm = SessionScreenViewModel(session: w.today)
+        vm.updateActualLoad(exerciseID: vm.exercises[0].id, setIndex: 1, text: "")
+        XCTAssertEqual(SessionScreenViewModel(session: w.today).exercises[0].sets[0].actualLoadText, "")
+    }
+
+    func test_b_aUnitSwitch_showsTheTypedLoadInTheNewUnit() throws {
+        let w = try make()
+        let profile = UserProfile()
+        w.ctx.insert(profile); try w.ctx.save()
+        let vm = SessionScreenViewModel(session: w.today)
+        vm.updateActualLoad(exerciseID: vm.exercises[0].id, setIndex: 1, text: "220")
+        profile.loadUnit = .kg; try w.ctx.save()
+        vm.refreshFromSession()
+        XCTAssertEqual(vm.exercises[0].sets[0].actualLoadText, LoadFormatter(unit: .kg).oneDecimal(220))
+        XCTAssertEqual(vm.exercises[0].sets[0].actualLoad, 220)
+    }
+
+    func test_b_aTypedRowPastTheFourth_isShownAgain() throws {
+        let w = try make()
+        let vm = SessionScreenViewModel(session: w.today)
+        vm.addSet(toExerciseID: vm.exercises[0].id, context: w.ctx)     // rows 1-4 were there; the new one is row 5
+        type(vm, 0, set: 5)
+        assertTyped(SessionScreenViewModel(session: w.today), 0, set: 5)
+    }
+
+    func test_b_switchesAnEarlierBuildStoredUnlogged_stayOnScreenAsDrafts() throws {
+        let w = try make()
+        w.bench.usedRestPauseFlags = [true, false, false]
+        w.bench.restPausePatternsBySet = ["9+3", "", ""]
+        try w.ctx.save()
+        let vm = SessionScreenViewModel(session: w.today)
+        vm.persist(using: w.ctx)
+        let again = SessionScreenViewModel(session: w.today)
+        XCTAssertTrue(again.exercises[0].sets[0].usedRestPause)
+        XCTAssertEqual(again.exercises[0].sets[0].restPausePattern, "9+3")
+    }
+
+    // MARK: Clearing, and no other reader
+
+    func test_logging_storesTheSetOnce_andClearsItsDraft() throws {
+        let w = try make()
+        let vm = SessionScreenViewModel(session: w.today)
+        type(vm, 0, set: 1)
+        type(vm, 0, set: 2)
+        log(vm, 0, set: 1, w.ctx)
+        XCTAssertEqual(w.bench.actualReps.filter { $0 > 0 }, [9])
+        XCTAssertEqual(w.bench.actualLoads[0], 142.5)
+        XCTAssertEqual(RIREntry.recorded(w.bench, at: 0), 1)
+        XCTAssertEqual(Set(SetDraft.decode(w.bench.setDrafts).keys), [2])
+    }
+
+    func test_skippingASet_clearsItsDraft() throws {
+        let w = try make()
+        let vm = SessionScreenViewModel(session: w.today)
+        type(vm, 0, set: 1)
+        vm.skipSet(exerciseID: vm.exercises[0].id, setIndex: 1, context: w.ctx)
+        XCTAssertNil(w.bench.setDrafts)
+    }
+
+    func test_finish_clearsEveryDraft_andCarriesNoneForward() throws {
+        let w = try make()
+        let vm = SessionScreenViewModel(session: w.today)
+        for e in 0..<2 { for n in 1...3 { log(vm, e, set: n, w.ctx) } }
+        type(vm, 0, set: 4, load: "300")
+        XCTAssertNotNil(w.bench.setDrafts)
+        try vm.finish(using: w.ctx)
+        XCTAssertNil(w.bench.setDrafts)
+        vm.setSessionNote(exerciseID: vm.exercises[0].id, text: "after", context: w.ctx)
+        XCTAssertNil(w.bench.setDrafts, "a later save does not put it back")
+        assertNotLogged(w.bench, set: 4)
+        let nextBench = try XCTUnwrap(w.next.items.first { $0.order == 1 })
+        XCTAssertFalse(nextBench.plannedLoadsBySet.contains(300))
+        XCTAssertNotEqual(nextBench.suggestedLoad, 300)
+    }
+
+    func test_skippingTheSession_clearsEveryDraft() throws {
+        let w = try make()
+        type(SessionScreenViewModel(session: w.today), 0, set: 1)
+        try SessionItemEditService.skip(w.today, in: w.ctx)
+        XCTAssertNil(w.bench.setDrafts)
+    }
+
+    func test_todaysSkipSession_clearsEveryDraft() throws {
+        let w = try make()
+        type(SessionScreenViewModel(session: w.today), 0, set: 1)
+        try SessionItemEditService.skipUnlogged(w.today, in: w.ctx)
+        XCTAssertNil(w.bench.setDrafts)
+    }
+
+    func test_swappingTheExercise_clearsItsDrafts_andKeepsTheOthers() throws {
+        let w = try make()
+        let vm = SessionScreenViewModel(session: w.today)
+        type(vm, 0, set: 1)
+        type(vm, 1, set: 1)
+        let other = try XCTUnwrap(ExerciseCatalog.all.first { $0.id == "leg_extension" })
+        vm.swapExercise(at: 0, with: other, context: w.ctx)
+        vm.persist(using: w.ctx)
+        XCTAssertNil(w.bench.setDrafts)
+        XCTAssertNotNil(w.curl.setDrafts)
+        XCTAssertFalse(vm.exercises[0].sets[0].usedRestPause)
+    }
+
+    func test_typing_leavesEverythingElseOnTheItemAsItWas() throws {
+        let w = try make()
+        let before = w.bench.writeFingerprint()
+        let stamp = w.bench.updatedAt
+        type(SessionScreenViewModel(session: w.today), 0, set: 1)
+        XCTAssertEqual(w.bench.writeFingerprint(), before)
+        XCTAssertEqual(w.bench.updatedAt, stamp)
+        XCTAssertNil(w.today.startedAt)
+    }
+
+    func test_replacingTheExercise_inTheProgram_clearsItsDraft() throws {
+        let w = try make()
+        let meso = MesoBlock(name: "Block", startDate: day(0), status: .active)
+        w.ctx.insert(meso)
+        w.today.meso = meso; w.next.meso = meso
+        try w.ctx.save()
+        type(SessionScreenViewModel(session: w.today), 0, set: 1)
+        let plan = SessionItemEditService.planReplace(meso: meso, dayLabel: "Upper A", from: "bench_press", to: "machine_chest_press",
+                                                      scope: .allRemaining, context: w.ctx, now: day(0))
+        XCTAssertFalse(plan.targets.isEmpty)
+        try SessionItemEditService.apply(plan, in: w.ctx)
+        XCTAssertNil(w.bench.setDrafts)
+    }
+
+    func test_aScheduledBlockTakingOver_clearsTheDraftsOfTheSessionsItSkips() throws {
+        let ctx = ModelContext(try BackupTestSupport.makeContainer())
+        var friday = Calendar.current.startOfDay(for: day(1))          // this program starts on a Friday
+        while Calendar.current.component(.weekday, from: friday) != 6 { friday = Calendar.current.date(byAdding: .day, value: 1, to: friday)! }
+        let start = Calendar.current.date(byAdding: .day, value: 14, to: friday)!
+        try PreparedProgramSeeder.apply(startDate: friday, deloadFirst: false, context: ctx)
+        try PreparedProgramSeeder.schedule(startDate: start, deloadFirst: false, context: ctx)
+        let active = try XCTUnwrap(try ctx.fetch(FetchDescriptor<MesoBlock>()).first { $0.status == .active })
+        let first = try XCTUnwrap(active.sessions.sorted { $0.date < $1.date }.first)
+        let item = try XCTUnwrap(first.items.first)
+        item.setDrafts = SetDraft.encode([1: SetDraft(repsText: "9", reps: 9)])
+        try ctx.save()
+        XCTAssertEqual(ScheduledBlockService.activateIfDue(context: ctx, now: start).outcome, .activated)
+        XCTAssertNotNil(first.skippedAt)
+        XCTAssertNil(item.setDrafts)
+        ScheduledBlockService.dismissNotice()
+    }
+
+    func test_backupExport_holdsNoDraft() throws {
+        let w = try make()
+        type(SessionScreenViewModel(session: w.today), 0, set: 1, load: "142.25")
+        let export = try BackupTestSupport.exportJSON(w.ctx)
+        let text = String(decoding: try JSONSerialization.data(withJSONObject: export), as: UTF8.self)
+        XCTAssertFalse(text.contains("setDrafts"))
+        XCTAssertFalse(text.contains("142.25"))
+        XCTAssertFalse(text.contains("9+3"))
+    }
+
+    func test_aFieldWritingBackWhatItShows_recordsNoDraft() throws {
+        let w = try make()
+        let vm = SessionScreenViewModel(session: w.today)
+        let id = vm.exercises[0].id, row = vm.exercises[0].sets[0]
+        vm.updateActualLoad(exerciseID: id, setIndex: 1, text: row.actualLoadText)
+        vm.updateActualReps(exerciseID: id, setIndex: 1, text: row.actualRepsText)
+        XCTAssertNil(w.bench.setDrafts)
+    }
+
+    // MARK: A new set count or new set roles
+
+    /// Both lifts of today's session with something typed on set 1, in one block with next week's session.
+    private func typedInABlock() throws -> (World, MesoBlock) {
+        let w = try make()
+        let meso = MesoBlock(name: "Block", startDate: day(0), status: .active)
+        w.ctx.insert(meso)
+        w.today.meso = meso; w.next.meso = meso
+        try w.ctx.save()
+        for s in [w.today, w.next] {
+            let vm = SessionScreenViewModel(session: s)
+            type(vm, 0, set: 1); type(vm, 1, set: 1)
+        }
+        XCTAssertNotNil(w.bench.setDrafts)
+        return (w, meso)
+    }
+
+    private func items(_ w: World, _ s: Session) -> (bench: SessionItem, curl: SessionItem) {
+        (s.items.first { $0.order == 1 }!, s.items.first { $0.order == 2 }!)
+    }
+
+    func test_layout_theProgramTabSetStepper_clearsOnlyThatLiftsDrafts() throws {
+        let (w, _) = try typedInABlock()
+        PlanStepperEdits.setSets(w.bench, to: 3)          // the count it has
+        XCTAssertNotNil(w.bench.setDrafts, "no change, nothing cleared")
+        PlanStepperEdits.setSets(w.bench, to: 4)
+        XCTAssertNil(w.bench.setDrafts)
+        XCTAssertNotNil(w.curl.setDrafts)
+    }
+
+    func test_layout_aCountChangeOnALiftWithATopSet_clearsItsDrafts() throws {
+        let (w, _) = try typedInABlock()
+        w.bench.plannedLoadsBySet = [100, 100, 100, 120]
+        w.bench.plannedRepsBySet = [8, 8, 8, 4]; w.bench.plannedRIRsBySet = [2, 2, 2, 1]
+        w.bench.setRolesBySet = SessionItem.roles(backOffs: 3, tops: 1)
+        PlanStepperEdits.setSets(w.bench, to: 2)          // the top row moves from set 4 to set 3
+        XCTAssertNil(w.bench.setDrafts)
+    }
+
+    func test_layout_aNewTopSet_andRemovingIt_clearDrafts_withTheSameCount() throws {
+        let (w, _) = try typedInABlock()
+        let drafts = w.bench.setDrafts
+        w.bench.setRoles(SessionItem.roles(backOffs: 3, tops: 1))
+        XCTAssertNil(w.bench.setDrafts, "a top set added")
+        w.bench.setDrafts = drafts
+        w.bench.setRoles(SessionItem.roles(backOffs: 3, tops: 1))
+        XCTAssertNotNil(w.bench.setDrafts, "the same roles")
+        w.bench.setRoles(nil)
+        XCTAssertNil(w.bench.setDrafts, "the top set removed")
+    }
+
+    func test_layout_changePrescription_addingATopSet_clearsDrafts_andItsUndoClearsAgain() throws {
+        let (w, meso) = try typedInABlock()
+        let change = PrescriptionChange(topSet: .set(TopSetSpec(count: 1, repMin: 4, repMax: 4, rir: 1)))
+        let plan = SessionItemEditService.planChangePrescription(meso: meso, dayLabel: "Upper A", exerciseId: "bench_press",
+                                                                 change: change, now: day(0))
+        let undo = SessionItemEditService.capturePrescriptionUndo(for: plan)
+        _ = try SessionItemEditService.applyChange(plan, in: w.ctx)
+        for s in [w.today, w.next] {
+            XCTAssertNil(items(w, s).bench.setDrafts)
+            XCTAssertNotNil(items(w, s).curl.setDrafts)
+        }
+        type(SessionScreenViewModel(session: w.today), 0, set: 1)          // typed on the new layout
+        _ = try SessionItemEditService.undoPrescriptionChange(undo, in: w.ctx)
+        XCTAssertNil(w.bench.setDrafts, "the top set is gone again")
+        XCTAssertNotNil(w.curl.setDrafts)
+    }
+
+    func test_layout_aChangePrescriptionThatFailsToSave_keepsTheDrafts() throws {
+        let (w, meso) = try typedInABlock()
+        let plan = SessionItemEditService.planChangePrescription(meso: meso, dayLabel: "Upper A", exerciseId: "bench_press",
+                                                                 change: PrescriptionChange(setDelta: 1), now: day(0))
+        let before = w.bench.setDrafts
+        var hooks = SessionItemEditService.ApplyHooks(); hooks.forceSaveFailure = true
+        XCTAssertThrowsError(try SessionItemEditService.applyChange(plan, in: w.ctx, hooks: hooks))
+        XCTAssertEqual(w.bench.targetSets, 3)
+        XCTAssertEqual(w.bench.setDrafts, before)
+    }
+
+    func test_layout_applyingAPlanForward_clearsDraftsWhereTheCountChanges() throws {
+        let (w, _) = try typedInABlock()
+        PlanStepperEdits.setSets(w.bench, to: 4)
+        w.bench.planEdited = false
+        _ = ProgramPlanPropagationService.applyToBlock(from: w.today, in: w.ctx)
+        let later = items(w, w.next)
+        XCTAssertEqual(later.bench.targetSets, 4)
+        XCTAssertNil(later.bench.setDrafts)
+        XCTAssertNotNil(later.curl.setDrafts)
+    }
+
+    func test_layout_addSetOnTheSessionScreen_keepsATopSetsDraftOnTheTopRow() throws {
+        let w = try make()
+        w.bench.plannedLoadsBySet = [100, 100, 100, 120]
+        w.bench.plannedRepsBySet = [8, 8, 8, 4]; w.bench.plannedRIRsBySet = [2, 2, 2, 1]
+        w.bench.setRolesBySet = SessionItem.roles(backOffs: 3, tops: 1)
+        try w.ctx.save()
+        let vm = SessionScreenViewModel(session: w.today)
+        type(vm, 0, set: 4)
+        vm.addSet(toExerciseID: vm.exercises[0].id, context: w.ctx)
+        let reloaded = SessionScreenViewModel(session: w.today)
+        XCTAssertEqual(reloaded.exercises[0].sets.first(where: \.isTop)?.index, 5)
+        assertTyped(reloaded, 0, set: 5)
+    }
+
+    // MARK: Both schedule styles
+
+    /// Flexible moves a session to today on its first LOGGED set. A typed set, saved by another control, neither moves it nor counts as
+    /// that first set; Fixed never moves it.
+    func test_flexibleAndFixed_typingDoesNotStartTheSession_loggingDoes() throws {
+        for style in [ScheduleStyle.fixed, .flexible] {
+            let w = try make()
+            let meso = MesoBlock(name: "Block", startDate: day(0), status: .active)
+            meso.scheduleStyle = style.rawValue
+            w.ctx.insert(meso)
+            w.today.meso = meso; w.next.meso = meso
+            w.today.date = day(2); w.next.date = day(9)
+            w.today.programIndex = 1; w.next.programIndex = 2
+            try w.ctx.save()
+            let planned = w.today.date
+
+            let vm = SessionScreenViewModel(session: w.today)
+            type(vm, 0, set: 1)
+            vm.setReduced(true, using: w.ctx)
+            vm.setReduced(false, using: w.ctx)
+            XCTAssertEqual(w.today.date, planned, "\(style): typing moves nothing")
+            XCTAssertNil(w.today.startedAt, "\(style)")
+            XCTAssertFalse(w.today.hasLoggedSet, "\(style)")
+
+            log(vm, 0, set: 1, w.ctx)
+            XCTAssertEqual(Calendar.current.isDateInToday(w.today.date), style == .flexible, "\(style): the first logged set")
+            XCTAssertEqual(w.bench.actualReps.first, 9, "\(style)")
+            XCTAssertNil(SetDraft.decode(w.bench.setDrafts)[1], "\(style)")
+        }
+    }
+
+    // MARK: c. A note being typed
+
+    func test_c_aNoteStillBeingTyped_isStoredWhenTheAppLeaves() throws {
+        let w = try make()
+        let vm = SessionScreenViewModel(session: w.today)
+        type(vm, 0, set: 1)
+        vm.noteTyped(exerciseID: vm.exercises[1].id, text: "Knee felt off")
+        XCTAssertNil(w.curl.sessionNote, "not stored while typing")
+        vm.commitTypedNotes(context: w.ctx)
+        XCTAssertEqual(w.curl.sessionNote, "Knee felt off")
+        assertNotLogged(w.bench, set: 1)
+    }
+}

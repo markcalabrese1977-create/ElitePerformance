@@ -259,6 +259,9 @@ struct SessionView: View {
                         onNoteTapped: { [exerciseId = exercise.exerciseId, exerciseName = exercise.name] in
                             activeSheet = .note(exerciseId: exerciseId, exerciseName: exerciseName)
                         },
+                        onSessionNoteTyped: { [exerciseId = exercise.id] text in
+                            viewModel.noteTyped(exerciseID: exerciseId, text: text)
+                        },
                         onSessionNoteChanged: { text in
                             viewModel.setSessionNote(exerciseID: exercise.id, text: text, context: modelContext)
                         },
@@ -323,6 +326,8 @@ struct SessionView: View {
         .onChange(of: scenePhase) { newPhase in
             if newPhase == .active {
                 viewModel.refreshFromSession()
+            } else {
+                viewModel.commitTypedNotes(context: modelContext)
             }
         }
         // A unit switch (Settings) re-reads the screen: every load text is shown in the new unit.
@@ -667,6 +672,7 @@ private struct SessionExerciseCardView: View {
     let onSwapTapped: () -> Void
     let onHistoryTapped: () -> Void
     let onNoteTapped: () -> Void
+    let onSessionNoteTyped: (_ text: String) -> Void
     let onSessionNoteChanged: (_ text: String) -> Void
     let onAddSetTapped: () -> Void
     let onBodyweightSettingsTapped: () -> Void
@@ -1011,7 +1017,7 @@ private struct SessionExerciseCardView: View {
                 }
             }
 
-            SessionNoteField(text: exercise.sessionNote, onCommit: onSessionNoteChanged)
+            SessionNoteField(text: exercise.sessionNote, onTyping: onSessionNoteTyped, onCommit: onSessionNoteChanged)
 
             if !exercise.coachMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 Text(exercise.coachMessage)
@@ -1894,6 +1900,7 @@ final class SessionScreenViewModel: ObservableObject {
             set.actualLoad = loadToStore
             set.status = .completed
             set.editSnapshot = nil          // an edit in progress ends here: this IS the save
+            set.draft = SetDraft()
             exercise.sets[setIdx] = set
 
             // 2) Sync fresh data into matching SessionItem before coaching
@@ -2037,95 +2044,101 @@ final class SessionScreenViewModel: ObservableObject {
     }
 
     func updateActualLoad(exerciseID: UUID, setIndex: Int, text: String) {
-        guard let exerciseIdx = exercises.firstIndex(where: { $0.id == exerciseID }) else { return }
-        guard let setIdx = exercises[exerciseIdx].sets.firstIndex(where: { $0.index == setIndex }) else { return }
+        editInput(exerciseID, setIndex) { set in
+            let changed = set.actualLoadText != text     // a field writing back what it shows is not typing
+            set.actualLoadText = text
 
-        exercises[exerciseIdx].sets[setIdx].actualLoadText = text
-
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
-            exercises[exerciseIdx].sets[setIdx].actualLoad = nil
-        } else if let value = LoadInput.storedLb(from: trimmed, unit: loadUnit,
-                                                 currentStoredLb: exercises[exerciseIdx].sets[setIdx].actualLoad) {
-            // nil = unreadable, or the text a stored load already displays as: no write (no drift).
-            exercises[exerciseIdx].sets[setIdx].actualLoad = max(0, value)
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                set.actualLoad = nil
+            } else if let value = LoadInput.storedLb(from: trimmed, unit: loadUnit, currentStoredLb: set.actualLoad) {
+                // nil = unreadable, or the text a stored load already displays as: no write (no drift).
+                set.actualLoad = max(0, value)
+            }
+            if set.isOpen, changed { set.draft.loadText = text; set.draft.load = set.actualLoad }
         }
     }
 
     func updateActualReps(exerciseID: UUID, setIndex: Int, text: String) {
-        guard let exerciseIdx = exercises.firstIndex(where: { $0.id == exerciseID }) else { return }
-        guard let setIdx = exercises[exerciseIdx].sets.firstIndex(where: { $0.index == setIndex }) else { return }
+        editInput(exerciseID, setIndex) { set in
+            let changed = set.actualRepsText != text
+            set.actualRepsText = text
 
-        exercises[exerciseIdx].sets[setIdx].actualRepsText = text
-
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
-            exercises[exerciseIdx].sets[setIdx].actualReps = nil
-        } else if let value = Int(trimmed) {
-            exercises[exerciseIdx].sets[setIdx].actualReps = value
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                set.actualReps = nil
+            } else if let value = Int(trimmed) {
+                set.actualReps = value
+            }
+            if set.isOpen, changed { set.draft.repsText = text; set.draft.reps = set.actualReps }
         }
     }
 
     func updateActualRIR(exerciseID: UUID, setIndex: Int, text: String) {
-        guard let exerciseIdx = exercises.firstIndex(where: { $0.id == exerciseID }) else { return }
-        guard let setIdx = exercises[exerciseIdx].sets.firstIndex(where: { $0.index == setIndex }) else { return }
-
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
-            exercises[exerciseIdx].sets[setIdx].actualRIR = nil
-        } else if let value = Int(trimmed) {
-            exercises[exerciseIdx].sets[setIdx].actualRIR = value
+        editInput(exerciseID, setIndex) { set in
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                set.actualRIR = nil
+            } else if let value = Int(trimmed) {
+                set.actualRIR = value
+            }
+            if set.isOpen { set.draft.rir = set.actualRIR }
         }
     }
 
     func updateRestPauseToggle(exerciseID: UUID, setIndex: Int, isOn: Bool) {
-        guard let exerciseIdx = exercises.firstIndex(where: { $0.id == exerciseID }) else { return }
-        guard let setIdx = exercises[exerciseIdx].sets.firstIndex(where: { $0.index == setIndex }) else { return }
-
-        exercises[exerciseIdx].sets[setIdx].usedRestPause = isOn
-        if !isOn {
-            exercises[exerciseIdx].sets[setIdx].restPausePattern = ""
+        editInput(exerciseID, setIndex) { set in
+            set.usedRestPause = isOn
+            if !isOn { set.restPausePattern = "" }
+            if set.isOpen { set.draft.restPause = isOn ? true : nil; if !isOn { set.draft.restPausePattern = nil } }
         }
     }
 
     func updateRestPausePattern(exerciseID: UUID, setIndex: Int, text: String) {
-        guard let exerciseIdx = exercises.firstIndex(where: { $0.id == exerciseID }) else { return }
-        guard let setIdx = exercises[exerciseIdx].sets.firstIndex(where: { $0.index == setIndex }) else { return }
-
-        exercises[exerciseIdx].sets[setIdx].restPausePattern = text
+        editInput(exerciseID, setIndex) { set in
+            set.restPausePattern = text
+            if set.isOpen { set.draft.restPausePattern = text.isEmpty ? nil : text }
+        }
     }
-    
-    func updateDropSetToggle(exerciseID: UUID, setIndex: Int, isOn: Bool) {
-        guard let exerciseIdx = exercises.firstIndex(where: { $0.id == exerciseID }) else { return }
-        guard let setIdx = exercises[exerciseIdx].sets.firstIndex(where: { $0.index == setIndex }) else { return }
 
-        exercises[exerciseIdx].sets[setIdx].usedDropSet = isOn
-        if isOn && exercises[exerciseIdx].sets[setIdx].dropSets.isEmpty {
-            exercises[exerciseIdx].sets[setIdx].dropSets = [DropSetEntry()]
-        } else if !isOn {
-            exercises[exerciseIdx].sets[setIdx].dropSets = []
+    private static func draftDrops(_ set: UISessionSet) -> [SetDraft.Drop]? {
+        set.dropSets.isEmpty ? nil : set.dropSets.map { .init(load: $0.loadText, reps: $0.repsText) }
+    }
+
+    func updateDropSetToggle(exerciseID: UUID, setIndex: Int, isOn: Bool) {
+        editInput(exerciseID, setIndex) { set in
+            set.usedDropSet = isOn
+            if isOn && set.dropSets.isEmpty {
+                set.dropSets = [DropSetEntry()]
+            } else if !isOn {
+                set.dropSets = []
+            }
+            if set.isOpen { set.draft.dropSet = isOn ? true : nil; set.draft.drops = Self.draftDrops(set) }
         }
     }
 
     func updateDropSetLoad(exerciseID: UUID, setIndex: Int, dropIndex: Int, text: String) {
-        guard let exerciseIdx = exercises.firstIndex(where: { $0.id == exerciseID }) else { return }
-        guard let setIdx = exercises[exerciseIdx].sets.firstIndex(where: { $0.index == setIndex }) else { return }
-        guard dropIndex < exercises[exerciseIdx].sets[setIdx].dropSets.count else { return }
-        exercises[exerciseIdx].sets[setIdx].dropSets[dropIndex].loadText = text
+        editInput(exerciseID, setIndex) { set in
+            guard dropIndex < set.dropSets.count, set.dropSets[dropIndex].loadText != text else { return }
+            set.dropSets[dropIndex].loadText = text
+            if set.isOpen { set.draft.drops = Self.draftDrops(set) }
+        }
     }
 
     func updateDropSetReps(exerciseID: UUID, setIndex: Int, dropIndex: Int, text: String) {
-        guard let exerciseIdx = exercises.firstIndex(where: { $0.id == exerciseID }) else { return }
-        guard let setIdx = exercises[exerciseIdx].sets.firstIndex(where: { $0.index == setIndex }) else { return }
-        guard dropIndex < exercises[exerciseIdx].sets[setIdx].dropSets.count else { return }
-        exercises[exerciseIdx].sets[setIdx].dropSets[dropIndex].repsText = text
+        editInput(exerciseID, setIndex) { set in
+            guard dropIndex < set.dropSets.count, set.dropSets[dropIndex].repsText != text else { return }
+            set.dropSets[dropIndex].repsText = text
+            if set.isOpen { set.draft.drops = Self.draftDrops(set) }
+        }
     }
 
     func addDropSet(exerciseID: UUID, setIndex: Int) {
-        guard let exerciseIdx = exercises.firstIndex(where: { $0.id == exerciseID }) else { return }
-        guard let setIdx = exercises[exerciseIdx].sets.firstIndex(where: { $0.index == setIndex }) else { return }
-        guard exercises[exerciseIdx].sets[setIdx].dropSets.count < 3 else { return }
-        exercises[exerciseIdx].sets[setIdx].dropSets.append(DropSetEntry())
+        editInput(exerciseID, setIndex) { set in
+            guard set.dropSets.count < 3 else { return }
+            set.dropSets.append(DropSetEntry())
+            if set.isOpen { set.draft.drops = Self.draftDrops(set) }
+        }
     }
     
     func skipSet(exerciseID: UUID, setIndex: Int, reason: SetFeedback = .none, context: ModelContext) {
@@ -2143,6 +2156,7 @@ final class SessionScreenViewModel: ObservableObject {
             }()
 
         exercises[exerciseIdx].sets[setIdx].status = status
+        exercises[exerciseIdx].sets[setIdx].draft = SetDraft()
         exercises[exerciseIdx].sets[setIdx].actualLoad = nil
         exercises[exerciseIdx].sets[setIdx].actualReps = nil
         exercises[exerciseIdx].sets[setIdx].actualRIR = nil
@@ -2157,8 +2171,23 @@ final class SessionScreenViewModel: ObservableObject {
         persist(using: context)
     }
     
+    /// A note still being typed (the field has the cursor), by exercise row. Not published: a keystroke redraws nothing.
+    private var typedNotes: [UUID: String] = [:]
+
+    func noteTyped(exerciseID: UUID, text: String) { typedNotes[exerciseID] = text }
+
+    /// The app is leaving the foreground: a note still being typed is stored, as if the field had been left.
+    func commitTypedNotes(context: ModelContext) {
+        for (exerciseID, text) in typedNotes {
+            guard let exercise = exercises.first(where: { $0.id == exerciseID }), exercise.sessionNote != text else { continue }
+            setSessionNote(exerciseID: exerciseID, text: text, context: context)
+        }
+        typedNotes = [:]
+    }
+
     /// The exercise's note for this session: kept on the row and saved with the rest of the item.
     func setSessionNote(exerciseID: UUID, text: String, context: ModelContext) {
+        typedNotes[exerciseID] = nil
         guard let exerciseIdx = exercises.firstIndex(where: { $0.id == exerciseID }) else { return }
         exercises[exerciseIdx].sessionNote = text
         persist(using: context)
@@ -2275,6 +2304,11 @@ final class SessionScreenViewModel: ObservableObject {
             exercise.sets[i].actualReps = nil
             exercise.sets[i].actualRIR = nil
             exercise.sets[i].status = .notStarted
+            exercise.sets[i].draft = SetDraft()
+            exercise.sets[i].usedRestPause = false
+            exercise.sets[i].restPausePattern = ""
+            exercise.sets[i].usedDropSet = false
+            exercise.sets[i].dropSets = []
 
             // a swap to a bodyweight lift never waits for a load
             exercise.sets[i].requiresLoadEntry = exercise.sets[i].requiresLoadEntry && !ExerciseCatalog.isBodyweight(exerciseId: catalogExercise.id)
@@ -2326,6 +2360,7 @@ final class SessionScreenViewModel: ObservableObject {
             item.exerciseNameSnapshot = catalogExercise.name
             item.prescriptionNotes = nil
             item.intensifierNotes = nil
+            item.setDrafts = nil
         }
     }
 
@@ -2587,6 +2622,30 @@ final class SessionScreenViewModel: ObservableObject {
         }
     }
     
+    // MARK: - Drafts (typed, not logged)
+
+    /// The item's drafts are exactly those of its unlogged rows.
+    private func storeDrafts(of exercise: UISessionExercise, on item: SessionItem) {
+        var drafts: [Int: SetDraft] = [:]
+        for set in exercise.sets where set.isOpen && !set.draft.isEmpty { drafts[set.index] = set.draft }
+        let data = SetDraft.encode(drafts)
+        if item.setDrafts != data { item.setDrafts = data }
+    }
+
+    /// One edit of an input or switch. On an unlogged set it is noted as a draft and stored at once, so it survives a restart;
+    /// nothing else in the store changes.
+    private func editInput(_ exerciseID: UUID, _ setIndex: Int, _ edit: (inout UISessionSet) -> Void) {
+        guard let exerciseIdx = exercises.firstIndex(where: { $0.id == exerciseID }),
+              let setIdx = exercises[exerciseIdx].sets.firstIndex(where: { $0.index == setIndex }) else { return }
+        var set = exercises[exerciseIdx].sets[setIdx]
+        edit(&set)
+        if set.isOpen && !set.draft.isEmpty { set.draft.unit = loadUnit.rawValue }
+        exercises[exerciseIdx].sets[setIdx] = set
+        guard set.isOpen, let item = Self.sessionItem(for: exercises[exerciseIdx], in: session) else { return }
+        storeDrafts(of: exercises[exerciseIdx], on: item)
+        try? session.modelContext?.save()
+    }
+
     // MARK: - Persist UI → SwiftData
 
     /// Push current UI state into the underlying `Session` / `SessionItem`s.
@@ -2655,25 +2714,26 @@ final class SessionScreenViewModel: ObservableObject {
                     item.plannedRIRsBySet[idx]  = uiSet.plannedRIR ?? item.targetRIR
                 }
 
-                // Actuals (only persist meaningful values)
-                if let reps = uiSet.actualReps, reps > 0 {
-                    item.actualReps[idx] = reps
-                    // Persist load even if 0 when reps exist (BW/no-load work)
-                    item.actualLoads[idx] = uiSet.actualLoad ?? 0
+                // Actuals and switches are written for a LOGGED set alone. A set that is only typed into is a draft (`storeDrafts`),
+                // so no save (this one runs for the whole screen) can turn it into work done.
+                if uiSet.isLogged {
+                    if let reps = uiSet.actualReps, reps > 0 {
+                        item.actualReps[idx] = reps
+                        // Persist load even if 0 when reps exist (BW/no-load work)
+                        item.actualLoads[idx] = uiSet.actualLoad ?? 0
+                    }
+                    if let rir = uiSet.actualRIR, rir >= 0 {
+                        RIREntry.setRecorded(item, at: idx, to: rir)
+                    }
+                    item.usedRestPauseFlags[idx] = uiSet.usedRestPause
                 }
-                if let rir = uiSet.actualRIR, rir >= 0 {
-                    RIREntry.setRecorded(item, at: idx, to: rir)
-                }
-
-                // RP tracking (persist regardless of whether actuals exist)
-                item.usedRestPauseFlags[idx] = uiSet.usedRestPause
 
                 // Skip encoding takes priority; otherwise store the RP pattern text
                 // Skip encoding takes priority; otherwise store the RP pattern text
                                 if uiSet.status.isAnySkip {
                                     item.restPausePatternsBySet[idx] = "SKIP"
                                     item.setFeedbackBySet[idx] = uiSet.status.feedbackValue.rawValue
-                                } else {
+                                } else if uiSet.isLogged {
                                     item.restPausePatternsBySet[idx] = uiSet.restPausePattern
                                     item.pumpRatingsBySet[idx] = uiSet.pumpRating.rawValue
                                     // Drop set tracking
@@ -2689,6 +2749,7 @@ final class SessionScreenViewModel: ObservableObject {
             item.coachNote = uiExercise.coachMessage.isEmpty ? nil : uiExercise.coachMessage
             let trimmedNote = uiExercise.sessionNote.trimmingCharacters(in: .whitespacesAndNewlines)
             item.sessionNote = trimmedNote.isEmpty ? nil : trimmedNote
+            storeDrafts(of: uiExercise, on: item)
         }
 
         // Update overall session status
@@ -3002,6 +3063,11 @@ final class SessionScreenViewModel: ObservableObject {
         }
         session.status = .completed
         markReadinessFinished()       // the last answer before this point is the answer
+        // What was typed and never logged (an extra row) is dropped, on screen too, so a later save cannot put it back.
+        for e in exercises.indices {
+            for s in exercises[e].sets.indices { exercises[e].sets[s].draft = SetDraft() }
+        }
+        session.clearSetDrafts()
 
         // Carry-forward, with the session's final answers. The first finish may adopt a baseline and regulate volume; finishing again
         // never does. A session that was completed already had this pass at its last save (`persist`), as before.
@@ -3114,7 +3180,9 @@ extension SessionScreenViewModel {
             let baseRIR = item.targetRIR
 
             // We currently support up to 4 sets in the logger UI
-            let setCount = max(4, targetSets + item.topCount)   // keeps “3-to-grow, 1-to-know” UI baseline; top rows ride at the tail
+            let drafts = SetDraft.decode(item.setDrafts)
+            // Keeps “3-to-grow, 1-to-know” UI baseline; top rows ride at the tail. A typed-in row is always shown again.
+            let setCount = max(4, targetSets + item.topCount, drafts.keys.max() ?? 0)
             var uiSets: [UISessionSet] = []
             uiSets.reserveCapacity(setCount)
 
@@ -3230,8 +3298,7 @@ extension SessionScreenViewModel {
                                     }
                                 }()
 
-                uiSets.append(
-                                    UISessionSet(
+                var uiSet = UISessionSet(
                                         index: setIndex,
                                         exerciseId: item.exerciseId,
                                         plannedLoad: plannedLoad,
@@ -3250,7 +3317,18 @@ extension SessionScreenViewModel {
                                         unit: unit,
                                         emptyLoadWhenUnplanned: isPlannedWorkingSet && !ExerciseCatalog.isBodyweight(exerciseId: item.exerciseId)
                                     )
-                                )
+                if uiSet.isOpen {
+                    // Switches an earlier build stored on a set it never logged are drafts too.
+                    if uiSet.usedRestPause { uiSet.draft.restPause = true }
+                    if !uiSet.restPausePattern.isEmpty { uiSet.draft.restPausePattern = uiSet.restPausePattern }
+                    if uiSet.usedDropSet {
+                        uiSet.draft.dropSet = true
+                        uiSet.draft.drops = uiSet.dropSets.map { .init(load: $0.loadText, reps: $0.repsText) }
+                        uiSet.draft.unit = unit.rawValue
+                    }
+                    if let stored = drafts[setIndex] { uiSet.apply(stored) }
+                }
+                uiSets.append(uiSet)
             }
 
             let detail: String
@@ -3562,6 +3640,10 @@ struct UISessionSet: Identifiable {
         var dropSets: [DropSetEntry]
     }
     var editSnapshot: EditSnapshot?
+    /// What the lifter typed or switched on while this set was not logged (empty once it is).
+    var draft = SetDraft()
+    var isLogged: Bool { status == .completed }
+    var isOpen: Bool { !isLogged && !status.isAnySkip }
     var isEditing: Bool { editSnapshot != nil }
 
     mutating func beginEdit() {
@@ -3656,6 +3738,33 @@ struct UISessionSet: Identifiable {
         }
     }
     
+    /// Puts a stored draft back on an unlogged row, in the unit now shown.
+    mutating func apply(_ stored: SetDraft) {
+        draft = stored
+        let typedUnit = stored.unit.flatMap(LoadUnit.init(rawValue:)) ?? unit
+        if let text = stored.loadText {
+            actualLoadText = typedUnit == unit || text.isEmpty ? text : (stored.load.map { LoadFormatter(unit: unit).oneDecimal($0) } ?? text)
+            actualLoad = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : stored.load
+        }
+        if let text = stored.repsText { actualRepsText = text; actualReps = stored.reps }
+        if let rir = stored.rir { actualRIR = rir }
+        if let on = stored.restPause { usedRestPause = on }
+        if let pattern = stored.restPausePattern { restPausePattern = pattern }
+        if let on = stored.dropSet { usedDropSet = on }
+        if let drops = stored.drops {
+            dropSets = drops.map { drop in
+                let entry = DropSetEntry(loadText: drop.load, repsText: drop.reps)
+                guard typedUnit != unit else { return entry }
+                return DropSetEntry.parse(from: entry.serialized(unit: typedUnit), unit: unit).first ?? entry
+            }
+        }
+        // The draft now reads in the unit shown, so a later edit of another field does not mislabel these texts.
+        guard typedUnit != unit else { return }
+        if draft.loadText != nil { draft.loadText = actualLoadText }
+        if draft.drops != nil { draft.drops = dropSets.map { .init(load: $0.loadText, reps: $0.repsText) } }
+        draft.unit = unit.rawValue
+    }
+
     var plannedDescription: String {
         if plannedLoad == 0 && plannedReps == 0 {
             return "—"
@@ -4314,6 +4423,7 @@ private struct ChipFlowLayout: Layout {
 /// Not carried to later sessions (that is the exercise note's job).
 private struct SessionNoteField: View {
     let text: String
+    let onTyping: (String) -> Void
     let onCommit: (String) -> Void
     @State private var draft: String = ""
     @State private var open = false
@@ -4329,6 +4439,7 @@ private struct SessionNoteField: View {
                     .onAppear { if open && text.isEmpty { focused = true } }
                     .padding(8)
                     .background(RoundedRectangle(cornerRadius: 8).fill(Color(.secondarySystemBackground)))
+                    .onChange(of: draft) { _, typed in onTyping(typed) }
                     .onChange(of: focused) { _, isFocused in
                         if !isFocused { onCommit(draft); if draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { open = false } }
                     }

@@ -265,6 +265,7 @@ enum SessionItemEditService {
 
             item.exerciseId = plan.toExerciseId
             item.exerciseNameSnapshot = toName
+            item.setDrafts = nil      // typed for the old lift
 
             let sets = max(0, item.targetSets)
             // A top set (its role, range and RIR) survives a replace; its load restarts at 0 for the new lift.
@@ -398,6 +399,7 @@ enum SessionItemEditService {
         let logs: [SetLog]
         let isPR: Bool, isCompleted: Bool, planEdited: Bool
         let loadOverrideReasonRaw: String?, nextSuggestedLoad: Double?
+        let drafts: Data?
         let coachNote: String?, prescriptionNotes: String?, intensifierNotes: String?
         // Prescription fields (written by changePrescription), and identity fields it must not touch.
         let targetSets: Int, targetReps: Int, targetRIR: Int
@@ -422,6 +424,7 @@ enum SessionItemEditService {
             restPauseFlags = i.usedRestPauseFlags; restPausePatterns = i.restPausePatternsBySet
             dropSetPatterns = i.dropSetPatternsBySet; setFeedback = i.setFeedbackBySet; pumpRatings = i.pumpRatingsBySet
             logs = i.logs
+            drafts = i.setDrafts
             isPR = i.isPR; isCompleted = i.isCompleted; planEdited = i.planEdited
             loadOverrideReasonRaw = i.loadOverrideReasonRaw; nextSuggestedLoad = i.nextSuggestedLoad
             coachNote = i.coachNote; prescriptionNotes = i.prescriptionNotes; intensifierNotes = i.intensifierNotes
@@ -434,6 +437,7 @@ enum SessionItemEditService {
             item.usedRestPauseFlags = restPauseFlags; item.restPausePatternsBySet = restPausePatterns
             item.dropSetPatternsBySet = dropSetPatterns; item.setFeedbackBySet = setFeedback; item.pumpRatingsBySet = pumpRatings
             item.logs = logs
+            item.setDrafts = drafts
             item.isPR = isPR; item.isCompleted = isCompleted; item.planEdited = planEdited
             item.loadOverrideReasonRaw = loadOverrideReasonRaw; item.nextSuggestedLoad = nextSuggestedLoad
             item.coachNote = coachNote; item.prescriptionNotes = prescriptionNotes; item.intensifierNotes = intensifierNotes
@@ -942,7 +946,7 @@ extension SessionItemEditService {
         guard let spec = target.after.top else {
             // Removed: the top rows, roles and spec go; the back-offs are as above.
             item.plannedLoadsBySet = loads; item.plannedRepsBySet = reps; item.plannedRIRsBySet = rirs
-            item.setRolesBySet = nil
+            item.setRoles(nil)
             item.topRepMin = nil; item.topRepMax = nil; item.topRIR = nil
             return
         }
@@ -954,7 +958,7 @@ extension SessionItemEditService {
         item.plannedLoadsBySet = loads + topLoads
         item.plannedRepsBySet = reps + topReps
         item.plannedRIRsBySet = rirs + topRIRs
-        item.setRolesBySet = SessionItem.roles(backOffs: sets, tops: n)
+        item.setRoles(SessionItem.roles(backOffs: sets, tops: n))
         item.topRepMin = spec.repMin; item.topRepMax = spec.repMax; item.topRIR = spec.rir
     }
 
@@ -2360,6 +2364,7 @@ extension SessionItemEditService {
             }
 
             func restore() {
+                item.clearSetDraftsIfLayoutChanges(toSets: targetSets, roles: roles)
                 item.targetSets = targetSets; item.targetReps = targetReps; item.targetRIR = targetRIR
                 item.setMin = setMin; item.setMax = setMax; item.repMin = repMin; item.repMax = repMax
                 item.targetRIRMin = rirMin; item.targetRIRMax = rirMax
@@ -2456,6 +2461,7 @@ extension SessionItemEditService {
     static func skip(_ session: Session, now: Date = Date(), in context: ModelContext) throws {
         guard session.status == .planned, SessionEditSafety.isSafeToModify(session) else { return }
         session.skippedAt = now
+        session.clearSetDrafts()
         handForward(session, in: context)
         try context.save()
     }
@@ -2491,6 +2497,7 @@ extension SessionItemEditService {
         session.completedAt = nil
         session.startedAt = nil
         session.skippedAt = now
+        session.clearSetDrafts()
         handForward(session, in: context)
         do { try context.save() } catch { context.rollback(); throw error }
     }
@@ -2558,6 +2565,7 @@ extension SessionItemEditService {
         }
 
         func restore(_ i: SessionItem) {
+            i.clearSetDraftsIfLayoutChanges(toSets: targetSets, roles: setRolesBySet)
             i.waveRaw = waveRaw; i.priorityRaw = priorityRaw
             i.targetSets = targetSets; i.targetReps = targetReps; i.targetRIR = targetRIR; i.prescribedSets = prescribedSets
             i.suggestedLoad = suggestedLoad
@@ -2797,7 +2805,7 @@ extension SessionItemEditService {
                 item.intensifierRaw = ref.intensifierRaw; item.priorityRaw = ref.priorityRaw ?? item.priorityRaw
                 if ref.hasTopSet {
                     item.plannedRepsBySet = ref.plannedRepsBySet; item.plannedRIRsBySet = ref.plannedRIRsBySet
-                    item.setRolesBySet = ref.setRolesBySet
+                    item.setRoles(ref.setRolesBySet)
                     item.topRepMin = ref.topRepMin; item.topRepMax = ref.topRepMax; item.topRIR = ref.topRIR
                     item.plannedLoadsBySet = resized(item.plannedLoadsBySet, to: ref.plannedRepsBySet.count, fallback: item.suggestedLoad)
                 } else {

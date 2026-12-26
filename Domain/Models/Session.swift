@@ -391,6 +391,11 @@ final class SessionItem {
     /// migration, and absent in old backups.
     var sessionNote: String?
 
+    /// Typed values and switches on sets that are not logged (`SetDraft`, keyed by set index). Read and written by the session screen alone;
+    /// nothing that judges, plans, reports or exports reads it, and it is not in backups. Cleared when the set is logged or skipped, and on
+    /// the whole item when the session is finished or skipped or the exercise is swapped. Optional: additive, lightweight migration.
+    var setDrafts: Data?
+
     // Simple inline logging (what you’re using now)
     var actualReps: [Int] = []
     var actualLoads: [Double] = []
@@ -553,8 +558,22 @@ extension SessionItem {
 
     /// A prescription edit: both the session's set count and the prescribed count move.
     func setPrescribedSets(_ n: Int) {
+        clearSetDraftsIfLayoutChanges(toSets: n, roles: setRolesBySet)
         targetSets = n
         prescribedSets = n
+    }
+
+    /// A change of which rows are top sets (or of having one at all).
+    func setRoles(_ roles: [String]?) {
+        clearSetDraftsIfLayoutChanges(toSets: targetSets, roles: roles)
+        setRolesBySet = roles
+    }
+
+    /// Drafts are kept by set number, so a new set count or new set roles would put them on other sets: they are cleared. Call before
+    /// writing. (Add Set on the session screen does not come through here: that screen moves each draft with its own row.)
+    func clearSetDraftsIfLayoutChanges(toSets sets: Int, roles: [String]?) {
+        let tops = (roles ?? []).enumerated().filter { $0.element == Self.topRole }.map(\.offset)
+        if setDrafts != nil, sets != targetSets || tops != topRowIndices { setDrafts = nil }
     }
 
     /// What a write to an item can change: the plan, the logged sets and the notes. Taken before a write, compared after it.
@@ -650,6 +669,55 @@ extension SessionItem {
     /// Role array for `targetSets` back-off rows followed by `topCount` top rows.
     static func roles(backOffs: Int, tops: Int) -> [String] {
         Array(repeating: "", count: max(0, backOffs)) + Array(repeating: topRole, count: max(0, tops))
+    }
+}
+
+// MARK: - Set drafts
+
+/// What the lifter typed or switched on for a set that has not been logged. It is not evidence of anything: only the session screen reads or
+/// writes it (`SessionItem.setDrafts`), it is not backed up or exported, and it goes when the set is logged or skipped. Every field is nil
+/// until the lifter touches it, so an untouched field still follows the plan.
+struct SetDraft: Codable, Equatable {
+    /// The unit the load texts below were typed in.
+    var unit: String?
+    /// The Load field's text, and the load (lb) it stood for. "" = the lifter emptied the field.
+    var loadText: String?
+    var load: Double?
+    var repsText: String?
+    var reps: Int?
+    var rir: Int?
+    var restPause: Bool?
+    var restPausePattern: String?
+    var dropSet: Bool?
+    var drops: [Drop]?
+
+    struct Drop: Codable, Equatable {
+        var load: String
+        var reps: String
+    }
+
+    var isEmpty: Bool {
+        loadText == nil && repsText == nil && rir == nil && restPause == nil && restPausePattern == nil && dropSet == nil && drops == nil
+    }
+
+    /// The stored form: drafts keyed by set index (1-based). nil when there is none.
+    static func encode(_ drafts: [Int: SetDraft]) -> Data? {
+        guard !drafts.isEmpty else { return nil }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        return try? encoder.encode(Dictionary(uniqueKeysWithValues: drafts.map { ("\($0.key)", $0.value) }))
+    }
+
+    static func decode(_ data: Data?) -> [Int: SetDraft] {
+        guard let data, let stored = try? JSONDecoder().decode([String: SetDraft].self, from: data) else { return [:] }
+        return Dictionary(uniqueKeysWithValues: stored.compactMap { key, value in Int(key).map { ($0, value) } })
+    }
+}
+
+extension Session {
+    /// Finished or skipped: what was typed and never logged is dropped.
+    func clearSetDrafts() {
+        for item in items where item.setDrafts != nil { item.setDrafts = nil }
     }
 }
 
