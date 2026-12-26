@@ -1133,7 +1133,7 @@ extension SessionItemEditService {
 
     // MARK: Plan (no writes)
 
-    /// Weeks a deload can go in front of: every session planned, untouched, dated today or later, and not a deload.
+    /// Weeks a deload can go in front of: every session planned, untouched, still ahead (`StillAhead`), and not a deload.
     static func eligibleDeloadWeeks(meso: MesoBlock, now: Date = Date()) -> [Int] {
         let startOfToday = Calendar.current.startOfDay(for: now)
         func isDeloadSession(_ s: Session) -> Bool {
@@ -1141,7 +1141,7 @@ extension SessionItemEditService {
         }
         let byWeek = Dictionary(grouping: meso.sessions, by: \.weekIndex)
         return byWeek.keys.sorted().filter { w in
-            byWeek[w]!.allSatisfy { SessionEditSafety.isSafeToModify($0) && $0.date >= startOfToday && !isDeloadSession($0) }
+            byWeek[w]!.allSatisfy { SessionEditSafety.isSafeToModify($0) && StillAhead.holds($0, byDate: $0.date >= startOfToday) && !isDeloadSession($0) }
         }
     }
 

@@ -253,3 +253,30 @@ final class StillAheadCopyForwardTests: StillAheadTestCase {
         XCTAssertEqual([b.first, b.second, b.next].map { $0.items[0].targetRIR }, [1, 1, 1])
     }
 }
+
+@MainActor
+final class StillAheadInsertDeloadTests: StillAheadTestCase {
+
+    private func weeks(_ b: Block) -> [Int] { SessionItemEditService.eligibleDeloadWeeks(meso: b.meso, now: now) }
+
+    func test_aDeload_canGoInFrontOfAPastDatedWeek_onlyWhenFlexible() throws {
+        XCTAssertEqual(weeks(try make(.fixed)), [4])
+        let b = try make(.flexible)
+        XCTAssertEqual(weeks(b), [2, 3, 4])
+        let plan = SessionItemEditService.planInsertDeloadWeek(meso: b.meso, context: b.ctx, now: now)
+        XCTAssertNil(plan.refusal); XCTAssertEqual(plan.weekIndex, 2)
+        _ = try SessionItemEditService.insertDeloadWeek(plan, in: b.ctx)
+        XCTAssertEqual([b.first, b.second, b.next].map(\.weekIndex), [3, 4, 5])
+        XCTAssertEqual(b.meso.sessions.filter { $0.insertedDeload == true }.map(\.weekIndex), [2])
+    }
+
+    func test_aWeekHoldingAPastSkippedOrAddedSession_isNotEligibleInEitherStyle() throws {
+        for style in ScheduleStyle.allCases {
+            let b = try make(style)
+            b.first.skippedAt = now                       // week 2
+            _ = try added(b, day: 15)                     // week 2
+            b.second.skippedAt = now                      // week 3
+            XCTAssertEqual(weeks(b), [4], "\(style)")
+        }
+    }
+}
