@@ -208,7 +208,13 @@ enum PlaceholderRefresh {
                     changes.append(Change(session: target, item: item, oldLoad: currentLoad(item), newLoad: currentLoad(item),
                                           reason: .staleNoteCleared(why: "the sentence is shown beside the load field, not stored in the note"),
                                           note: nil, noteOnly: true, noteField: .clearNoHistory))
-                    if !eligible(item, ctx: ctx) { continue }
+                    if !eligible(item, ctx: ctx) && !isFixedLoad(item, ctx: ctx) { continue }
+                }
+                if isFixedLoad(item, ctx: ctx) {
+                    if let change = fixedLoadFill(item, in: target, meso: meso, sessions: all, completed: completed, today: today, ctx: ctx) {
+                        changes.append(change)
+                    }
+                    continue
                 }
                 guard eligible(item, ctx: ctx) else { continue }
                 let letter = letterKey(item)
@@ -376,11 +382,57 @@ enum PlaceholderRefresh {
 
     // MARK: - Pieces
 
+    private static func isFixedLoad(_ item: SessionItem, ctx: Context) -> Bool {
+        UserProfile.isProgressionExempt(exerciseId: item.exerciseId, profile: ctx.profile)
+    }
+
+    /// A fixed-load lift's BLANK plan gets the load last used; a plan that has a load is carry-forward's. From the day's previous
+    /// session when it is done (none while it is still to come), else from the latest session that trained the lift. No estimate and
+    /// no step: a session logged at a temporarily reduced load is passed over, and a pain mark leaves the plan blank.
+    private static func fixedLoadFill(_ item: SessionItem, in target: Session, meso: MesoBlock, sessions all: [Session],
+                                      completed: [Session], today: Date, ctx: Context) -> Change? {
+        guard !item.planEdited, item.targetSets > 0, letterKey(item) != "deload", isZeroTarget(item),
+              !ExerciseCatalog.isBodyweight(exerciseId: item.exerciseId, customExercises: ctx.customExercises) else { return nil }
+        let canonical = ExerciseCatalog.canonicalExerciseId(for: item.exerciseId)
+        func lift(_ s: Session) -> SessionItem? {
+            s.items.first { ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) == canonical && letterKey($0) != "deload" }
+        }
+        func usable(_ i: SessionItem) -> Double? {
+            guard i.loadOverrideReason?.suppressesEarnedProgression != true,
+                  let held = CoachingEngine.heldLoad(for: i), held > 0 else { return nil }
+            return held
+        }
+        let previous = ProgramOrder.sessions(before: target, in: all).last { s in
+            s.meso?.persistentModelID == meso.persistentModelID && SessionDayLabelMatcher.matches(s.dayLabel, target.dayLabel)
+                && lift(s) != nil && (s.skippedAt == nil || lift(s).map(hasPain) == true)
+        }
+        var source: (session: Session, item: SessionItem)?
+        if let previous, let i = lift(previous) {
+            if hasPain(i) { return nil }
+            if previous.status != .completed, previous.status == .inProgress || StillAhead.holds(previous, byDate: previous.date >= today) {
+                return nil                                          // still to come: it fills this one when it is finished
+            }
+            if previous.status == .completed, previous.countsAsPerformance, usable(i) != nil { source = (previous, i) }
+        }
+        if source == nil {
+            for s in completed.sorted(by: { ($0.completedAt ?? $0.date) > ($1.completedAt ?? $1.date) }) {
+                guard let i = lift(s), !CoachingEngine.workingSetIndices(for: i).isEmpty else { continue }
+                if hasPain(i) { return nil }
+                if usable(i) != nil { source = (s, i); break }
+            }
+        }
+        guard let source, let load = usable(source.item) else { return nil }
+        return Change(session: target, item: item, oldLoad: currentLoad(item), newLoad: load,
+                      reason: .heldLoad(from: source.session.date, performed: CoachingEngine.plannedWorkingSetIndices(for: source.item).count,
+                                        planned: max(1, source.item.targetSets)),
+                      note: "Held at \(compact(load, ctx)) from \(dayText(source.session.date)): the load you used.")
+    }
+
     private static func eligible(_ item: SessionItem, ctx: Context) -> Bool {
         !item.planEdited && item.targetSets > 0
             && letterKey(item) != "deload"
             && !ExerciseCatalog.isBodyweight(exerciseId: item.exerciseId, customExercises: ctx.customExercises)
-            && !UserProfile.isProgressionExempt(exerciseId: item.exerciseId, profile: ctx.profile)
+            && !isFixedLoad(item, ctx: ctx)
     }
 
     private static func letterKey(_ item: SessionItem) -> String {

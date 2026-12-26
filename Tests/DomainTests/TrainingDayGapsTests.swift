@@ -240,9 +240,29 @@ final class TrainingDayGapsBackfillTests: SkipSessionTestCase {
             XCTAssertEqual(blocks.compactMap { $0["dayGaps"] as? [Int] }, [expected], "\(file): the active block only")
             for i in blocks.indices { blocks[i].removeValue(forKey: "dayGaps") }
             after["mesoBlocks"] = blocks
+            after["sessions"] = try withoutFixedLoadFills(after, before, container)
             XCTAssertEqual(after as NSDictionary, before as NSDictionary, "\(file): the new field is the only change")
             StartupBackfills.run(using: container)
             XCTAssertEqual(try exported(container) as NSDictionary, once as NSDictionary, "\(file): a second launch changes nothing")
+        }
+    }
+
+    /// A launch also fills a fixed-load lift's blank planned load (its own tests cover that): those rows are set back before comparing.
+    private func withoutFixedLoadFills(_ after: [String: Any], _ before: [String: Any], _ container: ModelContainer) throws -> [[String: Any]] {
+        let exempt = Set(try ModelContext(container).fetch(FetchDescriptor<UserProfile>()).first?.exemptExerciseIds ?? [])
+        func items(_ export: [String: Any]) -> [[String: Any]] {
+            (export["sessions"] as? [[String: Any]] ?? []).flatMap { $0["items"] as? [[String: Any]] ?? [] }
+        }
+        let old = Dictionary(uniqueKeysWithValues: items(before).compactMap { i in (i["id"] as? String).map { ($0, i) } })
+        return try XCTUnwrap(after["sessions"] as? [[String: Any]]).map { session in
+            var session = session
+            session["items"] = (session["items"] as? [[String: Any]] ?? []).map { item -> [String: Any] in
+                guard let id = item["id"] as? String, let was = old[id], exempt.contains(item["exerciseId"] as? String ?? ""),
+                      (was["plannedLoadsBySet"] as? [Double] ?? []).allSatisfy({ $0 == 0 }), (was["suggestedLoad"] as? Double ?? 0) == 0
+                else { return item }
+                return was
+            }
+            return session
         }
     }
 

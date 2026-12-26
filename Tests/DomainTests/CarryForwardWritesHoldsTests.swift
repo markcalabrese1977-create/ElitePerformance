@@ -240,6 +240,15 @@ final class CarryForwardWritesHoldsTests: XCTestCase {
         XCTAssertEqual(tgt.suggestedLoad, 60, accuracy: 0.001)
     }
 
+    /// A lift planned with no load: the lifted load becomes its plan, as for any other lift, and the next session takes it.
+    func test_fixedLoad_blankSource_adoptsTheLiftedLoad() throws {
+        let src = source(pushdown, load: 0, reps: [12, 12, 12], loads: [10, 10, 10])
+        let tgt = target(pushdown, seed: 0)
+        try run(src, tgt, context: try fixedLoadContext(pushdown))
+        XCTAssertEqual(src.suggestedLoad, 10, accuracy: 0.001)
+        XCTAssertEqual(tgt.plannedLoadsBySet, [10, 10, 10])
+    }
+
     func test_fixedLoad_topSet_plansTheTopLoadUsed() throws {
         let ctx = try fixedLoadContext(pushdown)
         let src = source(pushdown, load: 60, reps: [12, 12, 10, 8], loads: [60, 60, 60, 80], targetSets: 3)

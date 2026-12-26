@@ -341,7 +341,10 @@ final class StillAheadAngelaBackupTests: XCTestCase {
         let fixed = try launch(path, .fixed), flexible = try launch(path, .flexible)
         print("STYLE| fixed: \(fixed.count) changes"); fixed.forEach { print("STYLE|   \($0)") }
         print("STYLE| flexible: \(flexible.count) changes"); flexible.forEach { print("STYLE|   \($0)") }
-        XCTAssertEqual(flexible, [])
+        // The one change in either style: the blank Weighted Dead Bug plan (a fixed-load lift) is filled from the load last used.
+        XCTAssertEqual(flexible.count, 1, "\(flexible)")
+        XCTAssertTrue(flexible.first?.contains("custom_515d6349-cf9d-4d4a-bef8-9a2c8243c942: load 0.0 [0.0, 0.0, 0.0]") == true, "\(flexible)")
+        XCTAssertTrue(flexible.first?.contains("->  load 10.0 [10.0, 10.0, 10.0]") == true, "\(flexible)")
         XCTAssertFalse(fixed.isEmpty, "precondition: the same three days on Fixed days do change the plan")
     }
 }
