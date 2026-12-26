@@ -333,7 +333,9 @@ enum SessionItemEditService {
             byLetter[t.waveRaw?.trimmingCharacters(in: .whitespaces).lowercased() ?? "", default: []].append(t)
         }
         var problems: [String] = []
-        for (letter, group) in byLetter {
+        for (letter, targets) in byLetter {
+            // A skipped session takes no carried load, so it is not a link in the chain.
+            let group = targets.filter { $0.session.skippedAt == nil }
             // The order carry-forward follows: by date, or by program order on a Flexible block.
             let listed = ProgramOrder.listed(group.map(\.session))
             let chain = meso.style == .flexible
@@ -2824,7 +2826,8 @@ extension SessionItemEditService {
             for (item, wave) in waveBackup { item.waveRaw = wave }
             // The decision lands on the NEXT planned session of the day (increase: +step, hold: the same load), never below a load already
             // written on that day's sessions; every later unstarted session takes that load unless it is lower-than-written or hand-edited.
-            let first = firstRemaining[0]
+            // A skipped session takes no carried load, so the decision is read off the next one that is not.
+            let first = firstRemaining.first { $0.skippedAt == nil } ?? firstRemaining[0]
             for firstItem in first.items where converted(firstItem) {
                 let canonical = ExerciseCatalog.canonicalExerciseId(for: firstItem.exerciseId)
                 let floor = written[canonical] ?? 0
@@ -2833,7 +2836,7 @@ extension SessionItemEditService {
                     PlanMemoryEngine.applyPropagatedLoad(floor, top: top, to: firstItem)
                 }
                 let decided = max(plannedLoad(firstItem), floor)
-                for later in firstRemaining.dropFirst() {
+                for later in firstRemaining where later !== first {
                     guard let dst = later.items.first(where: { ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) == canonical }),
                           converted(dst), plannedLoad(dst) + 0.001 < decided else { continue }
                     PlanMemoryEngine.applyPropagatedLoad(decided, top: top, to: dst)

@@ -496,10 +496,11 @@ struct PlanMemoryEngine {
     /// Fixed days: every session dated after it. A Flexible block goes by program order (`ProgramOrder`): the unstarted, unskipped program
     /// sessions after it, whatever their dates. A session the lifter added keeps its date: it counts when dated after the finished one.
     /// The same applies when the finished session is itself an added one, which has no place in the program's order.
+    /// A skipped session is never one of them, in either style: nobody will train what is written there.
     static func sessionsAfter(_ session: Session, in sessions: [Session]) -> [Session] {
         let ordered = sessions.sorted { $0.date < $1.date }
         guard let index = ordered.firstIndex(where: { $0.persistentModelID == session.persistentModelID }) else { return [] }
-        let byDate = Array(ordered.suffix(from: index + 1))
+        let byDate = ordered.suffix(from: index + 1).filter { $0.skippedAt == nil }
         guard ProgramOrder.applies(to: session) else { return byDate }
 
         let block = session.meso?.persistentModelID

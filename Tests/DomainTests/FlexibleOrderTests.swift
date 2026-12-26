@@ -205,6 +205,53 @@ final class FlexibleReplaceTests: FlexibleOrderTestCase {
     }
 }
 
+/// Both styles: carry-forward writes nothing onto a skipped session, also one dated after the finished session.
+@MainActor
+final class SkippedTargetTests: FlexibleOrderTestCase {
+
+    /// Week 2 done on Dec 15; week 3 (Dec 21, still to come) skipped.
+    private func skippedAhead(_ style: ScheduleStyle, wave: String? = nil) throws -> Block {
+        let b = try make(style, wave: wave)
+        b.second.skippedAt = now
+        empty(b.second, b.next)
+        try finish(b.first, on: 15, in: b.ctx)
+        return b
+    }
+
+    func test_carryForward_passesOverASkippedSessionDatedAfterTheFinish() throws {
+        for style in ScheduleStyle.allCases {
+            let b = try skippedAhead(style)
+            PlanMemoryEngine(context: b.ctx).carryForwardPlans(from: b.first, now: at(12, 15, 13))
+            XCTAssertEqual(b.second.items[0].suggestedLoad, 0, "\(style)")
+            XCTAssertGreaterThan(b.next.items[0].suggestedLoad, 0, "\(style)")
+        }
+    }
+
+    func test_replaceAccepts_aChainWithASkippedSessionInIt() throws {
+        for style in ScheduleStyle.allCases {
+            let b = try make(style)
+            b.second.skippedAt = now
+            try b.ctx.save()
+            let plan = SessionItemEditService.planReplace(meso: b.meso, dayLabel: b.first.dayLabel, from: b.first.items[0].exerciseId,
+                                                          to: "incline_db_press", scope: .allRemaining, context: b.ctx, now: at(12, 8, 9))
+            XCTAssertEqual(plan.targets.count, 3, "\(style): the skipped session is still replaced")
+            XCTAssertNoThrow(try SessionItemEditService.apply(plan, in: b.ctx), "\(style)")
+        }
+    }
+
+    func test_sameEveryWeek_readsTheDecisionOffTheFirstSessionNotSkipped() throws {
+        for style in ScheduleStyle.allCases {
+            let b = try make(style, wave: "a")
+            b.first.skippedAt = now                                // week 2, the first of what is left
+            try b.ctx.save()
+            let plan = SessionItemEditService.planSameEveryWeek(meso: b.meso, keep: "a", context: b.ctx, now: now)
+            let after = Dictionary(uniqueKeysWithValues: plan.changes.map { ($0.session.weekIndex, $0.after.suggestedLoad) })
+            XCTAssertGreaterThan(after[3] ?? 0, 100, "\(style)")
+            XCTAssertEqual(after[4], after[3], "\(style)")
+        }
+    }
+}
+
 @MainActor
 final class FlexibleAddForwardTests: FlexibleOrderTestCase {
 
