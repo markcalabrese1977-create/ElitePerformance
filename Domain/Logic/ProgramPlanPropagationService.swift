@@ -128,8 +128,7 @@ struct ProgramPlanPropagationService {
                         defer { dst.stampIfChanged(since: fingerprint) }
                         dst.order           = src.order
                         dst.targetReps      = src.targetReps
-                        dst.targetSets      = src.effectivePrescribedSets
-                        dst.prescribedSets  = src.effectivePrescribedSets
+                        dst.setPrescribedSets(src.effectivePrescribedSets)
                         dst.targetRIR       = src.targetRIR
                         dst.suggestedLoad   = src.suggestedLoad
                         dst.plannedRepsBySet  = src.plannedRepsBySet
@@ -249,8 +248,7 @@ extension ProgramPlanPropagationService {
                 let fingerprint = dst.writeFingerprint()
                 defer { dst.stampIfChanged(since: fingerprint) }
                 dst.targetReps = src.targetReps
-                dst.targetSets = src.effectivePrescribedSets
-                dst.prescribedSets = src.effectivePrescribedSets
+                dst.setPrescribedSets(src.effectivePrescribedSets)
                 dst.targetRIR = src.targetRIR
                 dst.suggestedLoad = src.suggestedLoad
                 dst.waveRaw = src.waveRaw; dst.priorityRaw = src.priorityRaw

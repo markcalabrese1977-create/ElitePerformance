@@ -558,8 +558,22 @@ extension SessionItem {
 
     /// A prescription edit: both the session's set count and the prescribed count move.
     func setPrescribedSets(_ n: Int) {
+        clearSetDraftsIfLayoutChanges(toSets: n, roles: setRolesBySet)
         targetSets = n
         prescribedSets = n
+    }
+
+    /// A change of which rows are top sets (or of having one at all).
+    func setRoles(_ roles: [String]?) {
+        clearSetDraftsIfLayoutChanges(toSets: targetSets, roles: roles)
+        setRolesBySet = roles
+    }
+
+    /// Drafts are kept by set number, so a new set count or new set roles would put them on other sets: they are cleared. Call before
+    /// writing. (Add Set on the session screen does not come through here: that screen moves each draft with its own row.)
+    func clearSetDraftsIfLayoutChanges(toSets sets: Int, roles: [String]?) {
+        let tops = (roles ?? []).enumerated().filter { $0.element == Self.topRole }.map(\.offset)
+        if setDrafts != nil, sets != targetSets || tops != topRowIndices { setDrafts = nil }
     }
 
     /// What a write to an item can change: the plan, the logged sets and the notes. Taken before a write, compared after it.

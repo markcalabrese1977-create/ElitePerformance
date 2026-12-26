@@ -376,6 +376,110 @@ final class DraftInputTests: XCTestCase {
         XCTAssertNil(w.bench.setDrafts)
     }
 
+    // MARK: A new set count or new set roles
+
+    /// Both lifts of today's session with something typed on set 1, in one block with next week's session.
+    private func typedInABlock() throws -> (World, MesoBlock) {
+        let w = try make()
+        let meso = MesoBlock(name: "Block", startDate: day(0), status: .active)
+        w.ctx.insert(meso)
+        w.today.meso = meso; w.next.meso = meso
+        try w.ctx.save()
+        for s in [w.today, w.next] {
+            let vm = SessionScreenViewModel(session: s)
+            type(vm, 0, set: 1); type(vm, 1, set: 1)
+        }
+        XCTAssertNotNil(w.bench.setDrafts)
+        return (w, meso)
+    }
+
+    private func items(_ w: World, _ s: Session) -> (bench: SessionItem, curl: SessionItem) {
+        (s.items.first { $0.order == 1 }!, s.items.first { $0.order == 2 }!)
+    }
+
+    func test_layout_theProgramTabSetStepper_clearsOnlyThatLiftsDrafts() throws {
+        let (w, _) = try typedInABlock()
+        PlanStepperEdits.setSets(w.bench, to: 3)          // the count it has
+        XCTAssertNotNil(w.bench.setDrafts, "no change, nothing cleared")
+        PlanStepperEdits.setSets(w.bench, to: 4)
+        XCTAssertNil(w.bench.setDrafts)
+        XCTAssertNotNil(w.curl.setDrafts)
+    }
+
+    func test_layout_aCountChangeOnALiftWithATopSet_clearsItsDrafts() throws {
+        let (w, _) = try typedInABlock()
+        w.bench.plannedLoadsBySet = [100, 100, 100, 120]
+        w.bench.plannedRepsBySet = [8, 8, 8, 4]; w.bench.plannedRIRsBySet = [2, 2, 2, 1]
+        w.bench.setRolesBySet = SessionItem.roles(backOffs: 3, tops: 1)
+        PlanStepperEdits.setSets(w.bench, to: 2)          // the top row moves from set 4 to set 3
+        XCTAssertNil(w.bench.setDrafts)
+    }
+
+    func test_layout_aNewTopSet_andRemovingIt_clearDrafts_withTheSameCount() throws {
+        let (w, _) = try typedInABlock()
+        let drafts = w.bench.setDrafts
+        w.bench.setRoles(SessionItem.roles(backOffs: 3, tops: 1))
+        XCTAssertNil(w.bench.setDrafts, "a top set added")
+        w.bench.setDrafts = drafts
+        w.bench.setRoles(SessionItem.roles(backOffs: 3, tops: 1))
+        XCTAssertNotNil(w.bench.setDrafts, "the same roles")
+        w.bench.setRoles(nil)
+        XCTAssertNil(w.bench.setDrafts, "the top set removed")
+    }
+
+    func test_layout_changePrescription_addingATopSet_clearsDrafts_andItsUndoClearsAgain() throws {
+        let (w, meso) = try typedInABlock()
+        let change = PrescriptionChange(topSet: .set(TopSetSpec(count: 1, repMin: 4, repMax: 4, rir: 1)))
+        let plan = SessionItemEditService.planChangePrescription(meso: meso, dayLabel: "Upper A", exerciseId: "bench_press",
+                                                                 change: change, now: day(0))
+        let undo = SessionItemEditService.capturePrescriptionUndo(for: plan)
+        _ = try SessionItemEditService.applyChange(plan, in: w.ctx)
+        for s in [w.today, w.next] {
+            XCTAssertNil(items(w, s).bench.setDrafts)
+            XCTAssertNotNil(items(w, s).curl.setDrafts)
+        }
+        type(SessionScreenViewModel(session: w.today), 0, set: 1)          // typed on the new layout
+        _ = try SessionItemEditService.undoPrescriptionChange(undo, in: w.ctx)
+        XCTAssertNil(w.bench.setDrafts, "the top set is gone again")
+        XCTAssertNotNil(w.curl.setDrafts)
+    }
+
+    func test_layout_aChangePrescriptionThatFailsToSave_keepsTheDrafts() throws {
+        let (w, meso) = try typedInABlock()
+        let plan = SessionItemEditService.planChangePrescription(meso: meso, dayLabel: "Upper A", exerciseId: "bench_press",
+                                                                 change: PrescriptionChange(setDelta: 1), now: day(0))
+        let before = w.bench.setDrafts
+        var hooks = SessionItemEditService.ApplyHooks(); hooks.forceSaveFailure = true
+        XCTAssertThrowsError(try SessionItemEditService.applyChange(plan, in: w.ctx, hooks: hooks))
+        XCTAssertEqual(w.bench.targetSets, 3)
+        XCTAssertEqual(w.bench.setDrafts, before)
+    }
+
+    func test_layout_applyingAPlanForward_clearsDraftsWhereTheCountChanges() throws {
+        let (w, _) = try typedInABlock()
+        PlanStepperEdits.setSets(w.bench, to: 4)
+        w.bench.planEdited = false
+        _ = ProgramPlanPropagationService.applyToBlock(from: w.today, in: w.ctx)
+        let later = items(w, w.next)
+        XCTAssertEqual(later.bench.targetSets, 4)
+        XCTAssertNil(later.bench.setDrafts)
+        XCTAssertNotNil(later.curl.setDrafts)
+    }
+
+    func test_layout_addSetOnTheSessionScreen_keepsATopSetsDraftOnTheTopRow() throws {
+        let w = try make()
+        w.bench.plannedLoadsBySet = [100, 100, 100, 120]
+        w.bench.plannedRepsBySet = [8, 8, 8, 4]; w.bench.plannedRIRsBySet = [2, 2, 2, 1]
+        w.bench.setRolesBySet = SessionItem.roles(backOffs: 3, tops: 1)
+        try w.ctx.save()
+        let vm = SessionScreenViewModel(session: w.today)
+        type(vm, 0, set: 4)
+        vm.addSet(toExerciseID: vm.exercises[0].id, context: w.ctx)
+        let reloaded = SessionScreenViewModel(session: w.today)
+        XCTAssertEqual(reloaded.exercises[0].sets.first(where: \.isTop)?.index, 5)
+        assertTyped(reloaded, 0, set: 5)
+    }
+
     // MARK: Both schedule styles
 
     /// Flexible moves a session to today on its first LOGGED set. A typed set, saved by another control, neither moves it nor counts as

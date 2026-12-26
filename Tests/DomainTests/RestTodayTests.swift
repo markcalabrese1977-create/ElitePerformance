@@ -783,6 +783,33 @@ final class SameEveryWeekTests: XCTestCase {
         XCTAssertNotNil(Service.sameWeekUndoRecord(for: b, in: undoDir))
     }
 
+    /// Typed, not logged (`SessionItem.setDrafts`): a preview and a failed apply leave it; the conversion and its undo clear it only on
+    /// the lifts whose set count they change.
+    func test_drafts_areClearedOnlyWhereTheConversionChangesTheSetCount() throws {
+        let c = try ctx(); let (b, s) = try block(c)
+        let open = [2, 3, 4].flatMap { [s["\($0)Push"]!.items[0], s["\($0)Legs"]!.items[0]] }
+        let typed = SetDraft.encode([1: SetDraft(repsText: "9", reps: 9)])
+        func type() throws { open.forEach { $0.setDrafts = typed }; try c.save() }
+        try type()
+        let counts = open.map(\.targetSets)
+
+        let plan = Service.planSameEveryWeek(meso: b, keep: "a", context: c)
+        XCTAssertEqual(open.map(\.setDrafts), open.map { _ in typed }, "the preview")
+        var hooks = Service.ApplyHooks(); hooks.forceSaveFailure = true
+        XCTAssertThrowsError(try Service.applySameEveryWeek(plan, backupTaken: true, in: c, undoDirectory: undoDir, hooks: hooks))
+        XCTAssertEqual(open.map(\.setDrafts), open.map { _ in typed }, "a failed apply")
+
+        _ = try Service.applySameEveryWeek(plan, backupTaken: true, in: c, undoDirectory: undoDir)
+        let changed = zip(open, counts).map { $0.targetSets != $1 }
+        XCTAssertTrue(changed.contains(true) && changed.contains(false), "the fixture has both")
+        XCTAssertEqual(open.map { $0.setDrafts == nil }, changed)
+
+        try type()
+        _ = try Service.undoSameEveryWeek(meso: b, in: c, undoDirectory: undoDir)
+        XCTAssertEqual(open.map(\.targetSets), counts)
+        XCTAssertEqual(open.map { $0.setDrafts == nil }, changed, "the undo")
+    }
+
     func test_afterTheConversion_carryForwardChainsByDayLabel() throws {
         let c = try ctx(); let (b, s) = try block(c)
         try Service.applySameEveryWeek(Service.planSameEveryWeek(meso: b, keep: "a", context: c), backupTaken: true, in: c, undoDirectory: undoDir)

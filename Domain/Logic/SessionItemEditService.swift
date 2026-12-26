@@ -946,7 +946,7 @@ extension SessionItemEditService {
         guard let spec = target.after.top else {
             // Removed: the top rows, roles and spec go; the back-offs are as above.
             item.plannedLoadsBySet = loads; item.plannedRepsBySet = reps; item.plannedRIRsBySet = rirs
-            item.setRolesBySet = nil
+            item.setRoles(nil)
             item.topRepMin = nil; item.topRepMax = nil; item.topRIR = nil
             return
         }
@@ -958,7 +958,7 @@ extension SessionItemEditService {
         item.plannedLoadsBySet = loads + topLoads
         item.plannedRepsBySet = reps + topReps
         item.plannedRIRsBySet = rirs + topRIRs
-        item.setRolesBySet = SessionItem.roles(backOffs: sets, tops: n)
+        item.setRoles(SessionItem.roles(backOffs: sets, tops: n))
         item.topRepMin = spec.repMin; item.topRepMax = spec.repMax; item.topRIR = spec.rir
     }
 
@@ -2364,6 +2364,7 @@ extension SessionItemEditService {
             }
 
             func restore() {
+                item.clearSetDraftsIfLayoutChanges(toSets: targetSets, roles: roles)
                 item.targetSets = targetSets; item.targetReps = targetReps; item.targetRIR = targetRIR
                 item.setMin = setMin; item.setMax = setMax; item.repMin = repMin; item.repMax = repMax
                 item.targetRIRMin = rirMin; item.targetRIRMax = rirMax
@@ -2564,6 +2565,7 @@ extension SessionItemEditService {
         }
 
         func restore(_ i: SessionItem) {
+            i.clearSetDraftsIfLayoutChanges(toSets: targetSets, roles: setRolesBySet)
             i.waveRaw = waveRaw; i.priorityRaw = priorityRaw
             i.targetSets = targetSets; i.targetReps = targetReps; i.targetRIR = targetRIR; i.prescribedSets = prescribedSets
             i.suggestedLoad = suggestedLoad
@@ -2803,7 +2805,7 @@ extension SessionItemEditService {
                 item.intensifierRaw = ref.intensifierRaw; item.priorityRaw = ref.priorityRaw ?? item.priorityRaw
                 if ref.hasTopSet {
                     item.plannedRepsBySet = ref.plannedRepsBySet; item.plannedRIRsBySet = ref.plannedRIRsBySet
-                    item.setRolesBySet = ref.setRolesBySet
+                    item.setRoles(ref.setRolesBySet)
                     item.topRepMin = ref.topRepMin; item.topRepMax = ref.topRepMax; item.topRIR = ref.topRIR
                     item.plannedLoadsBySet = resized(item.plannedLoadsBySet, to: ref.plannedRepsBySet.count, fallback: item.suggestedLoad)
                 } else {
