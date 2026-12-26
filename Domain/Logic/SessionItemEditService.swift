@@ -2214,7 +2214,7 @@ extension SessionItemEditService {
         return UserProfile.clampedLoad(rounded, exerciseId: item.exerciseId, profile: profile, customExercises: custom)
     }
 
-    /// Plan (no writes): the active block's planned, untouched sessions dated today or later. Fixed-load lifts keep the
+    /// Plan (no writes): the active block's planned, untouched sessions still ahead (`StillAhead`). Fixed-load lifts keep the
     /// load the lifter set. `meso` nil: nothing to do.
     static func planRoundToUnit(
         meso: MesoBlock?, unit: LoadUnit, increment: Double, profile: UserProfile?,
@@ -2225,7 +2225,7 @@ extension SessionItemEditService {
         let startOfToday = Calendar.current.startOfDay(for: now)
         var targets: [RoundTarget] = []
         for session in meso.sessions.sorted(by: { $0.date < $1.date }) {
-            guard session.status == .planned, session.date >= startOfToday,
+            guard session.status == .planned, StillAhead.holds(session, byDate: session.date >= startOfToday),
                   SessionEditSafety.isSafeToModify(session) else { continue }
             for item in session.items {
                 if UserProfile.isProgressionExempt(exerciseId: item.exerciseId, profile: profile) { continue }

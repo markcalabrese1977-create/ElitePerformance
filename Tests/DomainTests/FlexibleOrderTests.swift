@@ -166,3 +166,27 @@ final class FlexibleAddForwardTests: FlexibleOrderTestCase {
         }
     }
 }
+
+@MainActor
+final class FlexibleUnitRoundingTests: FlexibleOrderTestCase {
+
+    private func rounded(_ b: Block) -> [Int] {
+        SessionItemEditService.planRoundToUnit(meso: b.meso, unit: .kg, increment: 2.5, profile: nil, now: now)
+            .targets.map { cal.component(.day, from: $0.date) }.sorted()
+    }
+
+    func test_roundingAfterAUnitSwitch_reachesPastDatedUnstartedSessions_onlyWhenFlexible() throws {
+        for (style, days) in [(ScheduleStyle.fixed, [28]), (.flexible, [21, 28])] {
+            XCTAssertEqual(rounded(try make(style)), days, "\(style): Dec 14 has no load to round")
+        }
+    }
+
+    func test_pastSkippedAndAddedSessions_areLeftAloneInBothStyles() throws {
+        for style in ScheduleStyle.allCases {
+            let b = try make(style)
+            b.second.skippedAt = now
+            _ = try added(b)
+            XCTAssertEqual(rounded(b), [28], "\(style)")
+        }
+    }
+}
