@@ -11,6 +11,26 @@ enum ProgramOrder {
     /// True when `session`'s block is followed in program order and the session has a place in it.
     static func applies(to session: Session) -> Bool { session.meso?.style == .flexible && !session.isAddedByLifter }
 
+    /// The order the sessions of one block are numbered and checked in when weeks are inserted or removed. Fixed days: by date. Flexible:
+    /// by week and place in the program, so a date the lifter moved never changes a session's place. An inserted session shares its source's
+    /// program index but sits in the earlier week, so it comes first in both.
+    static func numbering(_ a: Session, _ b: Session) -> Bool {
+        if a.meso?.style == .flexible { return precedes(a, b) }
+        return (a.date, a.programIndex ?? 0, a.insertedDeload == true ? 0 : 1) < (b.date, b.programIndex ?? 0, b.insertedDeload == true ? 0 : 1)
+    }
+
+    /// Sessions of one block as a list of what is left shows them, each once. Fixed days: by date. Flexible: in program order, each added
+    /// session put in by its date.
+    static func listed(_ sessions: [Session]) -> [Session] {
+        var seen = Set<PersistentIdentifier>()
+        let byDate = sessions.filter { seen.insert($0.persistentModelID).inserted }
+            .sorted { ($0.date, $0.programIndex ?? 0) < ($1.date, $1.programIndex ?? 0) }
+        guard byDate.first?.meso?.style == .flexible else { return byDate }
+        var out = byDate.filter(applies).sorted(by: precedes)
+        for added in byDate where !applies(to: added) { out.insert(added, at: out.firstIndex { $0.date > added.date } ?? out.endIndex) }
+        return out
+    }
+
     static func precedes(_ a: Session, _ b: Session) -> Bool {
         (a.weekIndex, a.programIndex ?? Int.max, a.plannedDate ?? a.date) < (b.weekIndex, b.programIndex ?? Int.max, b.plannedDate ?? b.date)
     }
@@ -29,5 +49,16 @@ enum ProgramOrder {
             out.insert(added, at: out.firstIndex { $0.date > added.date } ?? out.endIndex)
         }
         return out
+    }
+
+    /// The sessions whose work can be a source for `target`'s load, the nearest first. Fixed days, or an added target: the sessions dated
+    /// before it. Followed in program order: the block's sessions ahead of it in the program, then other blocks' dated before it.
+    static func sources(before target: Session, in sessions: [Session]) -> [Session] {
+        let newestFirst = sessions.filter { $0.date < target.date }.sorted { $0.date > $1.date }
+        guard applies(to: target) else { return newestFirst }
+        let block = target.meso?.persistentModelID
+        return Array(self.sessions(before: target, in: sessions.sorted { $0.date < $1.date })
+            .filter { $0.meso?.persistentModelID == block }.reversed())
+            + newestFirst.filter { $0.meso?.persistentModelID != block }
     }
 }

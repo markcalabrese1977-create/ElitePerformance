@@ -333,8 +333,14 @@ enum SessionItemEditService {
             byLetter[t.waveRaw?.trimmingCharacters(in: .whitespaces).lowercased() ?? "", default: []].append(t)
         }
         var problems: [String] = []
-        for (letter, group) in byLetter {
-            let chain = group.sorted { $0.date < $1.date }
+        for (letter, targets) in byLetter {
+            // A skipped session takes no carried load, so it is not a link in the chain.
+            let group = targets.filter { $0.session.skippedAt == nil }
+            // The order carry-forward follows: by date, or by program order on a Flexible block.
+            let listed = ProgramOrder.listed(group.map(\.session))
+            let chain = meso.style == .flexible
+                ? group.sorted { a, b in (listed.firstIndex { $0 === a.session } ?? 0) < (listed.firstIndex { $0 === b.session } ?? 0) }
+                : group.sorted { $0.date < $1.date }
             for (current, next) in zip(chain, chain.dropFirst()) {
                 let resolved = PlanMemoryEngine.nextTargetItem(for: current.item, after: current.session, in: all)
                 if resolved !== next.item {
@@ -1363,15 +1369,12 @@ extension SessionItemEditService {
         }
         if let total = totalWeeksBefore { meso.totalWeeks = total + 1 }
 
-        // 3. programIndex follows date order across the new and moved sessions.
+        // 3. programIndex follows date order across the new and moved sessions (a Flexible block: its own program order).
         let affected = (created + live.shifted.map(\.session))
         var renumbered = false
         if let base = (live.shifted.map(\.session) + live.deloadSessions.map(\.source)).compactMap(\.programIndex).min(),
            affected.allSatisfy({ $0.programIndex != nil }) {
-            let order = affected.sorted {
-                ($0.date, $0.programIndex ?? 0, $0.insertedDeload == true ? 0 : 1)
-                    < ($1.date, $1.programIndex ?? 0, $1.insertedDeload == true ? 0 : 1)
-            }
+            let order = affected.sorted(by: ProgramOrder.numbering)
             for (offset, s) in order.enumerated() { s.programIndex = base + offset }
             renumbered = true
         }
@@ -1424,8 +1427,8 @@ extension SessionItemEditService {
             problems.append("date collision on \(isoDay(c.date)): \(c.moved.dayLabel ?? "?") vs \(c.occupant.dayLabel ?? "?")")
         }
         if renumbered {
-            let indices = affected.sorted { ($0.date, $0.programIndex ?? 0) < ($1.date, $1.programIndex ?? 0) }.compactMap(\.programIndex)
-            check("programIndex contiguous in date order", Array(indices.first.map { $0..<($0 + indices.count) } ?? 0..<0), indices)
+            let indices = affected.sorted(by: ProgramOrder.numbering).compactMap(\.programIndex)
+            check("programIndex contiguous in order", Array(indices.first.map { $0..<($0 + indices.count) } ?? 0..<0), indices)
         }
         // Chains: every existing result still flows to the same target, and never into a deload item.
         let insertedItems = Set(created.flatMap(\.items).map(ObjectIdentifier.init))
@@ -1658,10 +1661,10 @@ extension SessionItemEditService {
         }
         if let total = totalWeeksBefore { meso.totalWeeks = max(1, total - 1) }
 
-        // 3. programIndex follows date order across the moved sessions.
+        // 3. programIndex follows date order across the moved sessions (a Flexible block: its own program order).
         var renumbered = false
         if let base, canRenumber {
-            let order = live.shifted.map(\.session).sorted { ($0.date, $0.programIndex ?? 0) < ($1.date, $1.programIndex ?? 0) }
+            let order = live.shifted.map(\.session).sorted(by: ProgramOrder.numbering)
             for (offset, s) in order.enumerated() { s.programIndex = base + offset }
             renumbered = true
         }
@@ -1691,8 +1694,8 @@ extension SessionItemEditService {
             problems.append("date collision on \(isoDay(c.date)): \(c.moved.dayLabel ?? "?") vs \(c.occupant.dayLabel ?? "?")")
         }
         if renumbered {
-            let indices = live.shifted.map(\.session).sorted { ($0.date, $0.programIndex ?? 0) < ($1.date, $1.programIndex ?? 0) }.compactMap(\.programIndex)
-            check("programIndex contiguous in date order", Array(indices.first.map { $0..<($0 + indices.count) } ?? 0..<0), indices)
+            let indices = live.shifted.map(\.session).sorted(by: ProgramOrder.numbering).compactMap(\.programIndex)
+            check("programIndex contiguous in order", Array(indices.first.map { $0..<($0 + indices.count) } ?? 0..<0), indices)
         }
         for (idx, (b, a)) in zip(chainsBefore, chainTargets(after)).enumerated() where b != a {
             let src = chainSources[idx]
@@ -2607,6 +2610,15 @@ extension SessionItemEditService {
         var isApplicable: Bool { refusal == nil && !changes.isEmpty }
         var converted: [SameWeekChange] { changes.filter { !$0.keptAsEdited } }
         var keptAsEdited: [SameWeekChange] { changes.filter { $0.keptAsEdited } }
+        /// The converted sessions, and the two exception lists, in the order the preview shows them (`ProgramOrder.listed`).
+        var sessionsListed: [Session] { ProgramOrder.listed(converted.map(\.session)) }
+        var keptAsEditedListed: [SameWeekChange] { inListOrder(keptAsEdited, \.session, \.item) }
+        var unmatchedListed: [SameWeekUnmatched] { inListOrder(unmatched, \.session, \.item) }
+        private func inListOrder<T>(_ rows: [T], _ session: (T) -> Session, _ item: (T) -> SessionItem) -> [T] {
+            let listed = ProgramOrder.listed(rows.map(session))
+            func place(_ row: T) -> (Int, Int) { (listed.firstIndex { $0 === session(row) } ?? listed.count, item(row).order) }
+            return rows.sorted { place($0) < place($1) }
+        }
     }
 
     struct SameWeekResult {
@@ -2705,7 +2717,7 @@ extension SessionItemEditService {
 
     /// Mutates the model (the caller rolls back for a preview, or saves for an apply).
     private static func performSameWeek(meso: MesoBlock, keep: String, context: ModelContext) -> SameWeekOutcome {
-        let targets = meso.sessions.filter { SessionEditSafety.isSafeToModify($0) }.sorted { ($0.date, $0.programIndex ?? 0) < ($1.date, $1.programIndex ?? 0) }
+        let targets = ProgramOrder.listed(meso.sessions.filter { SessionEditSafety.isSafeToModify($0) })
         var before: [PersistentIdentifier: SameWeekSnapshot] = [:]
         let notes: [PersistentIdentifier: [String]] = [:]
         var order: [(Session, SessionItem)] = []
@@ -2729,7 +2741,7 @@ extension SessionItemEditService {
                     return (o, m)
                 }
                 let pick = cands.filter { $0.0.status == .completed }.max(by: { $0.0.date < $1.0.date })
-                    ?? cands.filter { $0.0.status == .planned }.min(by: { $0.0.date < $1.0.date })
+                    ?? ProgramOrder.listed(cands.filter { $0.0.status == .planned }.map(\.0)).first.flatMap { s in cands.first { $0.0 === s } }
                 if let pick { references.append(Reference(dayLabel: s.dayLabel, canonical: canonical, item: pick.1, sig: PrescriptionSig(pick.1))) }
             }
         }
@@ -2797,7 +2809,7 @@ extension SessionItemEditService {
             guard let sample = remaining.first,
                   let source = meso.sessions.filter({ $0.status == .completed && SessionDayLabelMatcher.matches($0.dayLabel, sample.dayLabel) })
                     .max(by: { $0.date < $1.date }) else { continue }
-            let firstRemaining = remaining.sorted { $0.date < $1.date }
+            let firstRemaining = ProgramOrder.listed(remaining)
             // Loads ALREADY WRITTEN on this day's unstarted sessions before anything below runs, per exercise: the week-1 increase the
             // rotation parked on the next A week sits here. The conversion never lowers a load below it.
             func converted(_ i: SessionItem) -> Bool { i.waveRaw == nil && !isDeloadItem(i) && !i.planEdited }
@@ -2814,7 +2826,8 @@ extension SessionItemEditService {
             for (item, wave) in waveBackup { item.waveRaw = wave }
             // The decision lands on the NEXT planned session of the day (increase: +step, hold: the same load), never below a load already
             // written on that day's sessions; every later unstarted session takes that load unless it is lower-than-written or hand-edited.
-            let first = firstRemaining[0]
+            // A skipped session takes no carried load, so the decision is read off the next one that is not.
+            let first = firstRemaining.first { $0.skippedAt == nil } ?? firstRemaining[0]
             for firstItem in first.items where converted(firstItem) {
                 let canonical = ExerciseCatalog.canonicalExerciseId(for: firstItem.exerciseId)
                 let floor = written[canonical] ?? 0
@@ -2823,7 +2836,7 @@ extension SessionItemEditService {
                     PlanMemoryEngine.applyPropagatedLoad(floor, top: top, to: firstItem)
                 }
                 let decided = max(plannedLoad(firstItem), floor)
-                for later in firstRemaining.dropFirst() {
+                for later in firstRemaining where later !== first {
                     guard let dst = later.items.first(where: { ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) == canonical }),
                           converted(dst), plannedLoad(dst) + 0.001 < decided else { continue }
                     PlanMemoryEngine.applyPropagatedLoad(decided, top: top, to: dst)

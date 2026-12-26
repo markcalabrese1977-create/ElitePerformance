@@ -128,6 +128,131 @@ final class FlexiblePredecessorTests: FlexibleOrderTestCase {
 }
 
 @MainActor
+final class FlexibleSourceTests: FlexibleOrderTestCase {
+
+    private func written(_ b: Block, week: Int) -> Double? {
+        PlaceholderRefresh.plan(in: b.ctx, now: now).first { !$0.noteOnly && $0.session.weekIndex == week }?.newLoad
+    }
+
+    private func performed(_ s: Session, on day: Int, load: Double, _ ctx: ModelContext) throws {
+        done(s.items[0], reps: 8, load: load)
+        s.status = .completed; s.date = at(12, day, 12); s.completedAt = s.date
+        try ctx.save()
+    }
+
+    func test_anOverdueSessionsWork_isASourceThoughDatedAfterTheTarget() throws {
+        for style in ScheduleStyle.allCases {
+            let b = try make(style)
+            try performed(b.first, on: 30, load: 120, b.ctx)       // week 2, done after week 4's date
+            b.second.skippedAt = now                               // week 3 missed, so week 4 goes to the source lookups
+            if style == .flexible { XCTAssertEqual(written(b, week: 4), 120) }
+            else { XCTAssertNotEqual(written(b, week: 4), 120, "Fixed days reads only what is dated before the target") }
+        }
+    }
+
+    func test_aLaterProgramSessionDoneEarly_isNotASource() throws {
+        let b = try make(.flexible)
+        try performed(b.next, on: 13, load: 130, b.ctx)            // week 4, done before weeks 2 and 3
+        b.first.skippedAt = now                                    // week 2 missed, so week 3 goes to the source lookups
+        XCTAssertEqual(written(b, week: 3), 110, "week 1's, the one before it in the program")
+    }
+}
+
+@MainActor
+final class FlexibleSameEveryWeekTests: FlexibleOrderTestCase {
+
+    /// Week 2 moved to Dec 30, after weeks 3 and 4.
+    private func moved(_ style: ScheduleStyle) throws -> Block {
+        let b = try make(style, wave: "a")
+        b.first.date = at(12, 30, 12)
+        try b.ctx.save()
+        return b
+    }
+
+    func test_theRemainingSessions_areListedInProgramOrder() throws {
+        for (style, weeks) in [(ScheduleStyle.fixed, [3, 4, 2]), (.flexible, [2, 3, 4])] {
+            let b = try moved(style)
+            let plan = SessionItemEditService.planSameEveryWeek(meso: b.meso, keep: "a", context: b.ctx, now: now)
+            XCTAssertNil(plan.refusal, "\(style)")
+            XCTAssertEqual(plan.sessionsListed.map(\.weekIndex), weeks, "\(style)")
+            XCTAssertEqual(plan.changes.map { $0.session.weekIndex }, weeks, "\(style)")
+        }
+    }
+
+    func test_theReplayedLoad_startsAtTheNextSessionInProgramOrder() throws {
+        let b = try moved(.flexible)
+        let plan = SessionItemEditService.planSameEveryWeek(meso: b.meso, keep: "a", context: b.ctx, now: now)
+        let after = Dictionary(uniqueKeysWithValues: plan.changes.map { ($0.session.weekIndex, $0.after.suggestedLoad) })
+        XCTAssertGreaterThan(after[2] ?? 0, 100)
+        XCTAssertEqual(after[3], after[2], "week 3 takes week 2's")
+        XCTAssertEqual(after[4], after[2])
+    }
+}
+
+@MainActor
+final class FlexibleReplaceTests: FlexibleOrderTestCase {
+
+    /// Week 3 moved to Dec 30, past week 4's date: carry-forward goes 2, 3, 4 and the dates say 2, 4, 3.
+    func test_replaceAccepts_aCarryChainInProgramOrder() throws {
+        let b = try make(.flexible)
+        b.second.date = at(12, 30, 12)
+        try b.ctx.save()
+        let plan = SessionItemEditService.planReplace(meso: b.meso, dayLabel: b.first.dayLabel, from: b.first.items[0].exerciseId,
+                                                      to: "incline_db_press", scope: .allRemaining, context: b.ctx, now: now)
+        XCTAssertEqual(plan.targets.count, 3)
+        XCTAssertNoThrow(try SessionItemEditService.apply(plan, in: b.ctx))
+        XCTAssertEqual([b.first, b.second, b.next].map { $0.items[0].exerciseId }, Array(repeating: "incline_db_press", count: 3))
+    }
+}
+
+/// Both styles: carry-forward writes nothing onto a skipped session, also one dated after the finished session.
+@MainActor
+final class SkippedTargetTests: FlexibleOrderTestCase {
+
+    /// Week 2 done on Dec 15; week 3 (Dec 21, still to come) skipped.
+    private func skippedAhead(_ style: ScheduleStyle, wave: String? = nil) throws -> Block {
+        let b = try make(style, wave: wave)
+        b.second.skippedAt = now
+        empty(b.second, b.next)
+        try finish(b.first, on: 15, in: b.ctx)
+        return b
+    }
+
+    func test_carryForward_passesOverASkippedSessionDatedAfterTheFinish() throws {
+        for style in ScheduleStyle.allCases {
+            let b = try skippedAhead(style)
+            PlanMemoryEngine(context: b.ctx).carryForwardPlans(from: b.first, now: at(12, 15, 13))
+            XCTAssertEqual(b.second.items[0].suggestedLoad, 0, "\(style)")
+            XCTAssertGreaterThan(b.next.items[0].suggestedLoad, 0, "\(style)")
+        }
+    }
+
+    func test_replaceAccepts_aChainWithASkippedSessionInIt() throws {
+        for style in ScheduleStyle.allCases {
+            let b = try make(style)
+            b.second.skippedAt = now
+            try b.ctx.save()
+            let plan = SessionItemEditService.planReplace(meso: b.meso, dayLabel: b.first.dayLabel, from: b.first.items[0].exerciseId,
+                                                          to: "incline_db_press", scope: .allRemaining, context: b.ctx, now: at(12, 8, 9))
+            XCTAssertEqual(plan.targets.count, 3, "\(style): the skipped session is still replaced")
+            XCTAssertNoThrow(try SessionItemEditService.apply(plan, in: b.ctx), "\(style)")
+        }
+    }
+
+    func test_sameEveryWeek_readsTheDecisionOffTheFirstSessionNotSkipped() throws {
+        for style in ScheduleStyle.allCases {
+            let b = try make(style, wave: "a")
+            b.first.skippedAt = now                                // week 2, the first of what is left
+            try b.ctx.save()
+            let plan = SessionItemEditService.planSameEveryWeek(meso: b.meso, keep: "a", context: b.ctx, now: now)
+            let after = Dictionary(uniqueKeysWithValues: plan.changes.map { ($0.session.weekIndex, $0.after.suggestedLoad) })
+            XCTAssertGreaterThan(after[3] ?? 0, 100, "\(style)")
+            XCTAssertEqual(after[4], after[3], "\(style)")
+        }
+    }
+}
+
+@MainActor
 final class FlexibleAddForwardTests: FlexibleOrderTestCase {
 
     private let lift = "incline_db_press"
@@ -193,6 +318,23 @@ final class FlexibleUnitRoundingTests: FlexibleOrderTestCase {
 
 @MainActor
 final class FlexibleInsertDeloadTests: FlexibleOrderTestCase {
+
+    /// Week 3 moved to Dec 30, past week 4's date: the date order no longer is the program order.
+    func test_insertingAndRemovingADeload_keepProgramOrder() throws {
+        for (style, inserted) in [(ScheduleStyle.fixed, [3, 5, 4]), (.flexible, [3, 4, 5])] {
+            let b = try make(style)
+            b.second.date = at(12, 30, 12)
+            try b.ctx.save()
+            try SessionItemEditService.insertDeloadWeek(
+                SessionItemEditService.planInsertDeloadWeek(meso: b.meso, context: b.ctx, now: now, week: 3), in: b.ctx)
+            let deload = try XCTUnwrap(b.meso.sessions.first { $0.insertedDeload == true })
+            XCTAssertEqual([deload, b.second, b.next].map(\.programIndex), inserted.map { $0 }, "\(style)")
+
+            try SessionItemEditService.removeInsertedDeloadWeek(
+                SessionItemEditService.planRemoveInsertedDeloadWeek(meso: b.meso, context: b.ctx, now: now), in: b.ctx)
+            XCTAssertEqual([b.second, b.next].map(\.programIndex), style == .flexible ? [3, 4] : [4, 3], "\(style)")
+        }
+    }
 
     func test_onlyWeeksFromTheNextUnstartedSessionOnward_areOffered() throws {
         for (style, weeks) in [(ScheduleStyle.fixed, [4]), (.flexible, [4])] {

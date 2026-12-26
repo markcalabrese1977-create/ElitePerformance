@@ -305,12 +305,11 @@ struct SameEveryWeekFlow: View {
                         } footer: { Text(SameWeekText.footer) }
 
                         let grouped = Dictionary(grouping: plan.converted, by: { $0.session.persistentModelID })
-                        let sessions = plan.converted.map(\.session).reduce(into: [Session]()) { acc, s in if !acc.contains(where: { $0 === s }) { acc.append(s) } }
-                            .sorted { $0.date < $1.date }
+                        let sessions = plan.sessionsListed
                         if !plan.keptAsEdited.isEmpty {
                             Section {
                                 DisclosureGroup("Kept as you edited (\(plan.keptAsEdited.count))") {
-                                    ForEach(plan.keptAsEdited.sorted { ($0.session.date, $0.item.order) < ($1.session.date, $1.item.order) }, id: \.itemID) { c in
+                                    ForEach(plan.keptAsEditedListed, id: \.itemID) { c in
                                         Text(SameWeekText.keptLine(c, unit: unit)).font(.caption)
                                     }
                                 }
@@ -319,7 +318,7 @@ struct SameEveryWeekFlow: View {
                         if !plan.unmatched.isEmpty {
                             Section {
                                 DisclosureGroup(SameWeekText.unmatchedHeading(plan)) {
-                                    ForEach(plan.unmatched.sorted { ($0.session.date, $0.item.order) < ($1.session.date, $1.item.order) }, id: \.itemID) { u in
+                                    ForEach(plan.unmatchedListed, id: \.itemID) { u in
                                         Text(SameWeekText.unmatchedLine(u)).font(.caption)
                                     }
                                 }
