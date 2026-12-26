@@ -1134,14 +1134,18 @@ extension SessionItemEditService {
     // MARK: Plan (no writes)
 
     /// Weeks a deload can go in front of: every session planned, untouched, still ahead (`StillAhead`), and not a deload.
+    /// A Flexible block also leaves out a week with a later week already trained: the insert would be refused there, and
+    /// program order starts at the next unstarted session.
     static func eligibleDeloadWeeks(meso: MesoBlock, now: Date = Date()) -> [Int] {
         let startOfToday = Calendar.current.startOfDay(for: now)
         func isDeloadSession(_ s: Session) -> Bool {
             s.insertedDeload == true || s.items.contains { $0.waveRaw?.lowercased() == deloadWaveRaw }
         }
         let byWeek = Dictionary(grouping: meso.sessions, by: \.weekIndex)
+        let lastTrainedWeek = meso.style == .flexible ? meso.sessions.filter { $0.status != .planned }.map(\.weekIndex).max() : nil
         return byWeek.keys.sorted().filter { w in
-            byWeek[w]!.allSatisfy { SessionEditSafety.isSafeToModify($0) && StillAhead.holds($0, byDate: $0.date >= startOfToday) && !isDeloadSession($0) }
+            w >= (lastTrainedWeek ?? w)
+                && byWeek[w]!.allSatisfy { SessionEditSafety.isSafeToModify($0) && StillAhead.holds($0, byDate: $0.date >= startOfToday) && !isDeloadSession($0) }
         }
     }
 

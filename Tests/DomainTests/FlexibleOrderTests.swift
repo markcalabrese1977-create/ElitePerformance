@@ -190,3 +190,18 @@ final class FlexibleUnitRoundingTests: FlexibleOrderTestCase {
         }
     }
 }
+
+@MainActor
+final class FlexibleInsertDeloadTests: FlexibleOrderTestCase {
+
+    func test_onlyWeeksFromTheNextUnstartedSessionOnward_areOffered() throws {
+        for (style, weeks) in [(ScheduleStyle.fixed, [4]), (.flexible, [4])] {
+            let b = try make(style)
+            try finish(b.second, on: 21, in: b.ctx)                // week 3 done, week 2 not
+            XCTAssertEqual(SessionItemEditService.eligibleDeloadWeeks(meso: b.meso, now: now), weeks, "\(style)")
+            let plan = SessionItemEditService.planInsertDeloadWeek(meso: b.meso, context: b.ctx, now: now)
+            XCTAssertNil(plan.refusal, "\(style): the first week offered is one the insert takes")
+            XCTAssertEqual(plan.weekIndex, 4, "\(style)")
+        }
+    }
+}
