@@ -517,6 +517,64 @@ final class FlexibleOrderAngelaBackupTests: XCTestCase {
         XCTAssertEqual(try lateLowerC(finishedOn: day(1, 2, year: 2027), .fixed), [35])
     }
 
+    // MARK: The Flexible rules on her block
+
+    /// Upper B was trained Dec 25 and Lower C is next. A lower day the day after a lower day asks; her own next session does not.
+    func test_rules_herBlock_asksOnlyWhereThePatternOrTheHalfSays() throws {
+        let sandbox = DefaultsSandbox()
+        defer { sandbox.restore(); SessionScreenViewModel.clock = { Date() }; PlaceholderRefresh.clock = { Date() } }
+        let now = day(12, 26, year: 2026)
+        let store = try restore(.flexible, launchedAt: now)
+        func ask(_ index: Int, on date: Date) throws -> String? {
+            BlockReschedule.startQuestion(for: try session(index, store), context: store.ctx, now: date)
+        }
+        XCTAssertNil(try ask(25, on: now), "Lower C the day after Upper B")
+        XCTAssertEqual(try ask(27, on: now), "Upper B was yesterday. Start anyway?", "Upper A the day after Upper B")
+
+        pin(now)
+        let vm = SessionScreenViewModel(session: try session(25, store))
+        vm.handleSetLogged(exerciseID: try XCTUnwrap(vm.exercises.first).id, setIndex: 1, context: store.ctx)
+        XCTAssertEqual(try ask(26, on: day(12, 27, year: 2026)), "Lower C was yesterday. Start anyway?", "a rest day follows Lower C")
+        XCTAssertNil(try ask(26, on: day(12, 28, year: 2026)))
+    }
+
+    /// Any session of the next two weeks done early: no two lower or two upper days land together afterwards, the passed-over ones included.
+    func test_rules_herBlock_whicheverSessionIsDoneEarly_theHalvesStayApart() throws {
+        let sandbox = DefaultsSandbox()
+        defer { sandbox.restore(); SessionScreenViewModel.clock = { Date() }; PlaceholderRefresh.clock = { Date() } }
+        let now = day(12, 26, year: 2026), cal = Calendar.current
+        for early in 25...35 {
+            let store = try restore(.flexible, launchedAt: now)
+            pin(now)
+            let started = try session(early, store)
+            BlockReschedule.followFirstSet(of: started, context: store.ctx, now: now)
+            let region = RestPatternSuggestion.regions(context: store.ctx)
+            let line = [started] + (25...50).filter { $0 != early }.compactMap { n in store.all.first { $0.programIndex == n } }
+            for (a, b) in zip(line, line.dropFirst()) {
+                let gap = try XCTUnwrap(cal.dateComponents([.day], from: cal.startOfDay(for: a.date), to: cal.startOfDay(for: b.date)).day)
+                XCTAssertGreaterThan(gap, 0, "\(early) early: \(a.programIndex!) then \(b.programIndex!)")
+                if gap == 1 { XCTAssertNotEqual(region(a), region(b), "\(early) early: \(a.dayLabel!) and \(b.dayLabel!) at \(a.programIndex!), \(b.programIndex!)") }
+            }
+        }
+    }
+
+    /// Repeating "Athletic" onto the day of her next Lower C: it takes the day, Lower C stays next and its plan is untouched.
+    func test_rules_herBlock_anAddedSessionTakesAPlannedDay() throws {
+        let sandbox = DefaultsSandbox()
+        defer { sandbox.restore(); SessionScreenViewModel.clock = { Date() }; PlaceholderRefresh.clock = { Date() } }
+        let now = day(12, 26, year: 2026)
+        let store = try restore(.flexible, launchedAt: now)
+        let lowerC = try session(25, store)
+        let planned = loads(store, besides: -1), date = lowerC.date
+        let option = try XCTUnwrap(AddedSessionRepeat.options(in: store.all).first { $0.name == "Athletic" })
+        let added = try AddedSessionRepeat.create(option, on: lowerC.date, week: lowerC.weekIndex, meso: lowerC.meso, in: store.ctx)
+        let all = try store.ctx.fetch(FetchDescriptor<Session>(sortBy: [SortDescriptor(\Session.date)]))
+        XCTAssertTrue(TodaySessions.today(all, now: now) === added)
+        XCTAssertEqual(TodaySessions.upcoming(all, now: now).first?.programIndex, 25)
+        XCTAssertEqual(lowerC.date, date); XCTAssertEqual(loads(store, besides: -1), planned)
+        XCTAssertNil(BlockReschedule.startQuestion(for: added, context: store.ctx, now: now), "added sessions are neutral")
+    }
+
     /// Weeks 5 to 7, finished in an order the calendar never had, on days long past their own dates.
     func test_outOfCalendarOrder_everyLoadLandsOnTheNextSameDaySession() throws {
         let sandbox = DefaultsSandbox()
