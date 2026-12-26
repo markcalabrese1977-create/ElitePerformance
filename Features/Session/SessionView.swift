@@ -1882,6 +1882,9 @@ final class SessionScreenViewModel: ObservableObject {
                 return set.plannedLoad
             }()
 
+            // Flexible: the first set moves this session to today, and the ones after it with it. Before the set is stored.
+            BlockReschedule.followFirstSet(of: session, context: context, now: Self.clock())
+
             // The session starts when its first working set is logged; stamped once, never overwritten. The same clock as `completedAt`.
             session.stampStartIfNeeded(Self.clock())
 

@@ -450,3 +450,72 @@ final class FlexibleProgramTabTests: StillAheadTestCase {
         XCTAssertEqual(MesoRemaining.of(try make(.flexible).meso, now: now, calendar: cal).remainingSessions, 3)
     }
 }
+
+@MainActor
+final class FlexibleFirstSetTests: StillAheadTestCase {
+
+    /// One session a week, the stored pattern two days apart: after Dec 14's (done on the 22nd) come the 24th and the 26th.
+    private func block(_ style: ScheduleStyle = .flexible, gaps: [Int]? = [2]) throws -> Block {
+        let b = try make(style)
+        b.meso.dayGaps = gaps
+        try b.ctx.save()
+        return b
+    }
+
+    private func log(_ s: Session, set: Int = 1, in b: Block) throws {
+        let vm = SessionScreenViewModel(session: s)
+        let ex = try XCTUnwrap(vm.exercises.first)
+        vm.updateActualLoad(exerciseID: ex.id, setIndex: set, text: "100")
+        vm.updateActualReps(exerciseID: ex.id, setIndex: set, text: "8")
+        vm.handleSetLogged(exerciseID: ex.id, setIndex: set, context: b.ctx)
+        XCTAssertGreaterThan(s.items[0].actualReps.count >= set ? s.items[0].actualReps[set - 1] : 0, 0, "the set is logged")
+    }
+
+    private func days(_ b: Block) -> [Int] { [b.first, b.second, b.next].map { cal.component(.day, from: $0.date) } }
+
+    func test_theFirstSet_movesTheSessionToToday_andLaysTheLaterOnesFromThere() throws {
+        let b = try block()
+        _ = SessionScreenViewModel(session: b.first)
+        XCTAssertEqual(days(b), [14, 21, 28], "opening moves nothing")
+        try log(b.first, in: b)
+        XCTAssertEqual(days(b), [22, 24, 26])
+        XCTAssertEqual(cal.component(.day, from: try XCTUnwrap(b.second.plannedDate)), 24)
+        XCTAssertEqual(cal.component(.day, from: b.done.date), 7)
+    }
+
+    func test_fixed_movesNothing() throws {
+        let b = try block(.fixed)
+        try log(b.first, in: b)
+        XCTAssertEqual(days(b), [14, 21, 28])
+    }
+
+    func test_onlyTheFirstSetMovesDates() throws {
+        let b = try block()
+        try log(b.first, in: b)
+        b.second.date = at(12, 30, 12); try b.ctx.save()
+        try log(b.first, set: 2, in: b)
+        XCTAssertEqual(days(b), [22, 30, 26])
+    }
+
+    func test_anAddedSessionsFirstSet_movesNothing() throws {
+        let b = try block()
+        try log(try added(b), in: b)
+        XCTAssertEqual(days(b), [14, 21, 28])
+    }
+
+    func test_aLayoutThatFails_stillLogs_andIsTriedAgainAtTheNextFirstSet() throws {
+        let b = try block(gaps: nil)
+        try log(b.first, in: b)
+        XCTAssertEqual(days(b), [22, 21, 28], "logged and dated today; no pattern, so the rest stay")
+        b.meso.dayGaps = [2]; try b.ctx.save()
+        pin(at(12, 23, 9))
+        try log(b.second, in: b)
+        XCTAssertEqual(days(b), [22, 23, 25])
+    }
+
+    func test_aLayoutWhoseSaveFails_putsTheDatesBack() throws {
+        let b = try block()
+        BlockReschedule.followFirstSet(of: b.first, context: b.ctx, now: now, calendar: cal, hooks: .init(forceSaveFailure: true))
+        XCTAssertEqual(days(b), [22, 21, 28])
+    }
+}
