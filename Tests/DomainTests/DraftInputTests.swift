@@ -366,4 +366,17 @@ final class DraftInputTests: XCTestCase {
         XCTAssertFalse(text.contains("142.25"))
         XCTAssertFalse(text.contains("9+3"))
     }
+
+    // MARK: c. A note being typed
+
+    func test_c_aNoteStillBeingTyped_isStoredWhenTheAppLeaves() throws {
+        let w = try make()
+        let vm = SessionScreenViewModel(session: w.today)
+        type(vm, 0, set: 1)
+        vm.noteTyped(exerciseID: vm.exercises[1].id, text: "Knee felt off")
+        XCTAssertNil(w.curl.sessionNote, "not stored while typing")
+        vm.commitTypedNotes(context: w.ctx)
+        XCTAssertEqual(w.curl.sessionNote, "Knee felt off")
+        assertNotLogged(w.bench, set: 1)
+    }
 }

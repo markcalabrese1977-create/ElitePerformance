@@ -259,6 +259,9 @@ struct SessionView: View {
                         onNoteTapped: { [exerciseId = exercise.exerciseId, exerciseName = exercise.name] in
                             activeSheet = .note(exerciseId: exerciseId, exerciseName: exerciseName)
                         },
+                        onSessionNoteTyped: { [exerciseId = exercise.id] text in
+                            viewModel.noteTyped(exerciseID: exerciseId, text: text)
+                        },
                         onSessionNoteChanged: { text in
                             viewModel.setSessionNote(exerciseID: exercise.id, text: text, context: modelContext)
                         },
@@ -323,6 +326,8 @@ struct SessionView: View {
         .onChange(of: scenePhase) { newPhase in
             if newPhase == .active {
                 viewModel.refreshFromSession()
+            } else {
+                viewModel.commitTypedNotes(context: modelContext)
             }
         }
         // A unit switch (Settings) re-reads the screen: every load text is shown in the new unit.
@@ -667,6 +672,7 @@ private struct SessionExerciseCardView: View {
     let onSwapTapped: () -> Void
     let onHistoryTapped: () -> Void
     let onNoteTapped: () -> Void
+    let onSessionNoteTyped: (_ text: String) -> Void
     let onSessionNoteChanged: (_ text: String) -> Void
     let onAddSetTapped: () -> Void
     let onBodyweightSettingsTapped: () -> Void
@@ -1011,7 +1017,7 @@ private struct SessionExerciseCardView: View {
                 }
             }
 
-            SessionNoteField(text: exercise.sessionNote, onCommit: onSessionNoteChanged)
+            SessionNoteField(text: exercise.sessionNote, onTyping: onSessionNoteTyped, onCommit: onSessionNoteChanged)
 
             if !exercise.coachMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 Text(exercise.coachMessage)
@@ -2165,8 +2171,23 @@ final class SessionScreenViewModel: ObservableObject {
         persist(using: context)
     }
     
+    /// A note still being typed (the field has the cursor), by exercise row. Not published: a keystroke redraws nothing.
+    private var typedNotes: [UUID: String] = [:]
+
+    func noteTyped(exerciseID: UUID, text: String) { typedNotes[exerciseID] = text }
+
+    /// The app is leaving the foreground: a note still being typed is stored, as if the field had been left.
+    func commitTypedNotes(context: ModelContext) {
+        for (exerciseID, text) in typedNotes {
+            guard let exercise = exercises.first(where: { $0.id == exerciseID }), exercise.sessionNote != text else { continue }
+            setSessionNote(exerciseID: exerciseID, text: text, context: context)
+        }
+        typedNotes = [:]
+    }
+
     /// The exercise's note for this session: kept on the row and saved with the rest of the item.
     func setSessionNote(exerciseID: UUID, text: String, context: ModelContext) {
+        typedNotes[exerciseID] = nil
         guard let exerciseIdx = exercises.firstIndex(where: { $0.id == exerciseID }) else { return }
         exercises[exerciseIdx].sessionNote = text
         persist(using: context)
@@ -4402,6 +4423,7 @@ private struct ChipFlowLayout: Layout {
 /// Not carried to later sessions (that is the exercise note's job).
 private struct SessionNoteField: View {
     let text: String
+    let onTyping: (String) -> Void
     let onCommit: (String) -> Void
     @State private var draft: String = ""
     @State private var open = false
@@ -4417,6 +4439,7 @@ private struct SessionNoteField: View {
                     .onAppear { if open && text.isEmpty { focused = true } }
                     .padding(8)
                     .background(RoundedRectangle(cornerRadius: 8).fill(Color(.secondarySystemBackground)))
+                    .onChange(of: draft) { _, typed in onTyping(typed) }
                     .onChange(of: focused) { _, isFocused in
                         if !isFocused { onCommit(draft); if draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { open = false } }
                     }
