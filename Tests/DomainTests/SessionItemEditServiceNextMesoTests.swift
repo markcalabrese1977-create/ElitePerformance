@@ -142,7 +142,7 @@ final class SessionItemEditServiceNextMesoTests: XCTestCase {
             XCTAssertEqual(weekday(s.date), weekday(o.date), s.dayLabel ?? "")
         }
         let defaultStart = try XCTUnwrap(Service.defaultNextMesoStart(for: block))
-        XCTAssertEqual(defaultStart, Calendar.current.startOfDay(for: old.last!.date.addingTimeInterval(86400)))
+        XCTAssertEqual(defaultStart, Calendar.current.startOfDay(for: old.last!.date.addingTimeInterval(2 * 86400)), "after the rest day that follows the last session")
         XCTAssertGreaterThanOrEqual(try XCTUnwrap(result.sessions.first).date, defaultStart)
         XCTAssertEqual(weekday(try XCTUnwrap(result.sessions.first).date), weekday(old.first!.date))
         XCTAssertEqual(result.sessionsToDelete.count, 72, "everything is planned and in the future")
@@ -323,6 +323,9 @@ final class SessionItemEditServiceNextMesoTests: XCTestCase {
         let old = sessions(block)
         let moved = try XCTUnwrap(old.first { $0.weekIndex == 4 && $0.dayLabel == old[0].dayLabel })
         moved.date = Calendar.current.date(byAdding: .day, value: 1, to: moved.date)!       // one Tuesday instead of Monday
+        // With its rest pattern stored, the block starts on the chosen day.
+        XCTAssertEqual(nextPlan(block, ctx, start: date(2026, 12, 15)).sessions.prefix(4).map(\.date), [15, 17, 19, 22].map { date(2026, 12, $0) })
+        block.dayGaps = nil
         try ctx.save()
         let result = nextPlan(block, ctx, start: date(2026, 12, 15))                          // a Tuesday
         let first = try XCTUnwrap(result.sessions.first)

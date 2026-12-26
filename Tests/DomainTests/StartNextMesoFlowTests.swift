@@ -46,7 +46,7 @@ final class StartNextMesoFlowTests: XCTestCase {
         let last = try XCTUnwrap(block.sessions.map(\.date).max())
         let model = Model(meso: block, context: ctx, now: before)
         XCTAssertEqual(model.name, "10-Week DUP Meso (next)")
-        XCTAssertEqual(model.startDate, cal.startOfDay(for: cal.date(byAdding: .day, value: 1, to: last)!), "the day after the last session")
+        XCTAssertEqual(model.startDate, cal.startOfDay(for: cal.date(byAdding: .day, value: 2, to: last)!), "after the rest day that follows the last session")
         // Once that day has passed the default is today, never a refused past date.
         let late = date(2027, 2, 3).addingTimeInterval(3600 * 15)
         XCTAssertEqual(Model.defaultStart(for: block, now: late), cal.startOfDay(for: late))

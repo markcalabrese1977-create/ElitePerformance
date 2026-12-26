@@ -367,6 +367,64 @@ final class RestPatternEditorTests: BlockRescheduleTestCase {
     }
 }
 
+// MARK: - Start next meso with the pattern
+
+@MainActor
+final class NextMesoPatternTests: BlockRescheduleTestCase {
+    typealias Service = SessionItemEditService
+
+    /// Three finished weeks of a five-day block whose days have wandered over the weekdays.
+    func finished(_ ctx: ModelContext, gaps: [Int]?) throws -> (MesoBlock, [Session]) {
+        let (b, s) = program(ctx, weeks: 3); b.dayGaps = gaps
+        for (n, x) in s.enumerated() { x.date = at(11, 16 + n); x.status = .completed; done(x.items[0], reps: 8) }      // Nov 16 to 30, a session a day
+        try ctx.save()
+        return (b, s)
+    }
+    func plan(_ b: MesoBlock, _ ctx: ModelContext, start: Date?) -> Service.NextMesoPlan {
+        Service.planNextMeso(meso: b, name: "Next", startDate: start, endOldMesoNow: false, context: ctx, now: at(12, 1, 9))
+    }
+
+    func test_theNewBlock_isLaidOutWithThePattern_fromTheChosenDate_andKeepsIt() throws {
+        let ctx = try context(); let (b, _) = try finished(ctx, gaps: [1, 1, 1, 1, 2])
+        let p = plan(b, ctx, start: at(12, 3))
+        XCTAssertEqual(p.refusals, []); XCTAssertEqual(p.collisions.count, 0)
+        XCTAssertEqual(p.sessions.map { d($0.date) }, ["12/3", "12/4", "12/5", "12/6", "12/7", "12/9", "12/10", "12/11", "12/12", "12/13", "12/15", "12/16", "12/17", "12/18", "12/19"])
+        XCTAssertEqual(p.sessions.map { $0.dayLabel! }, (0..<15).map { "Day \($0 % 5)" }); XCTAssertEqual(p.sessions.map(\.weekIndex), (0..<15).map { $0 / 5 + 1 })
+        XCTAssertEqual(StartNextMesoModel.layoutText(p), "The first session is on this date, and the block keeps this one's rest pattern. Five days in a row, then 1 rest day.")
+        let new = try Service.startNextMeso(p, in: ctx).meso
+        XCTAssertEqual(new.dayGaps, [1, 1, 1, 1, 2]); XCTAssertEqual(b.dayGaps, [1, 1, 1, 1, 2])
+        XCTAssertEqual(new.sessions.sorted { $0.date < $1.date }.map { d($0.date) }, p.sessions.map { d($0.date) })
+        XCTAssertFalse(BlockReschedule.planRestore(new, context: ctx, now: at(12, 1, 9)).isApplicable, "Restore rest days finds nothing to move")
+    }
+
+    func test_withoutAStoredPattern_eachDayKeepsItsUsualWeekday() throws {
+        let ctx = try context(); let (b, s) = program(ctx, weeks: 3)
+        for x in s { x.date = cal.date(byAdding: .day, value: -28, to: x.date)!; x.status = .completed }                 // Fri, Mon-Thu, to Thu Dec 3
+        b.dayGaps = nil; try ctx.save()
+        let now = at(12, 4, 9), p = Service.planNextMeso(meso: b, name: "Next", startDate: at(12, 6), endOldMesoNow: false, context: ctx, now: now)
+        XCTAssertEqual(p.refusals, []); XCTAssertNil(p.pattern)
+        XCTAssertEqual(p.sessions.prefix(6).map { d($0.date) }, ["12/11", "12/14", "12/15", "12/16", "12/17", "12/18"], "from the first Friday")
+        XCTAssertEqual(StartNextMesoModel.layoutText(p), "Each day type keeps its usual weekday, and weeks start on your first day.")
+        XCTAssertEqual(try XCTUnwrap(Service.defaultNextMesoStart(for: b)), at(12, 4), "the day after the last session")
+        // A pattern the sessions don't fit is no pattern.
+        b.dayGaps = [1, 1, 5]; XCTAssertNil(Service.planNextMeso(meso: b, name: "Next", startDate: at(12, 6), endOldMesoNow: false, context: ctx, now: now).pattern)
+    }
+
+    func test_theDefaultStart_leavesTheRestAfterTheLastDay() throws {
+        let ctx = try context(); let (b, s) = try finished(ctx, gaps: [1, 1, 1, 1, 3])
+        XCTAssertEqual(Service.defaultNextMesoStart(for: b).map(d), "12/3", "Day 4 on Nov 30, two rest days")
+        session(ctx, b, at(12, 5), week: 3, label: "Athletic", item(), status: .completed)
+        XCTAssertEqual(Service.defaultNextMesoStart(for: b).map(d), "12/6", "never on or before a day that's taken")
+        b.dayGaps = nil; ctx.delete(s[14]); XCTAssertEqual(Service.defaultNextMesoStart(for: b).map(d), "12/6")
+    }
+
+    func test_aDayTheOldBlockWasMissing_leavesItsPlaceEmpty() throws {
+        let ctx = try context(); let (b, s) = try finished(ctx, gaps: [1, 1, 1, 1, 2])
+        ctx.delete(s[7]); try ctx.save()                                                                              // Day 2 of week 2
+        XCTAssertEqual(plan(b, ctx, start: at(12, 3)).sessions.map { d($0.date) }, ["12/3", "12/4", "12/5", "12/6", "12/7", "12/9", "12/10", "12/12", "12/13", "12/15", "12/16", "12/17", "12/18", "12/19"])
+    }
+}
+
 /// Showing a real screen and finding what it says.
 extension BlockRescheduleTestCase {
 
@@ -504,6 +562,32 @@ final class RestoreRestDaysRealBackupTests: BlockRescheduleTestCase {
             XCTAssertGreaterThan(cal.dateComponents([.day], from: cal.startOfDay(for: a.date), to: cal.startOfDay(for: b.date)).day!, 1,
                                  "\(a.dayLabel!) \(d(a.date)), \(b.dayLabel!) \(d(b.date))", file: file, line: line)
         }
+    }
+
+    func test_angela_startNextMeso_afterThePatternChange_keepsTheSpacing() throws {
+        let (ctx, block) = try launched(angela)
+        try BlockReschedule.apply(BlockReschedule.planRestore(block, gaps: [1, 1, 1, 1, 2], context: ctx, now: now), in: ctx)
+        XCTAssertEqual(block.sessions.map(\.date).max().map(d), "1/25"); XCTAssertEqual(StartNextMesoModel.defaultStart(for: block, now: now), cal.date(from: DateComponents(year: 2027, month: 1, day: 27)))
+        for start in [at(12, 26), StartNextMesoModel.defaultStart(for: block, now: now)] {
+            let p = SessionItemEditService.planNextMeso(meso: block, name: "Next", startDate: start, endOldMesoNow: true, context: ctx, now: now)
+            XCTAssertEqual(p.refusals, []); XCTAssertEqual(p.collisions.count, 0); XCTAssertEqual(p.sessions.count, 50)
+            XCTAssertEqual(p.sessions.first?.date, start)
+            XCTAssertEqual(p.sessions.map { $0.dayLabel! }, (0..<50).map { ["Lower A", "Upper A", "Lower B", "Upper B", "Lower C"][$0 % 5] })
+            XCTAssertEqual(zip(p.sessions, p.sessions.dropFirst()).map { cal.dateComponents([.day], from: $0.date, to: $1.date).day! }, (0..<49).map { $0 % 5 == 4 ? 2 : 1 })
+        }
+        let p = SessionItemEditService.planNextMeso(meso: block, name: "Next", startDate: StartNextMesoModel.defaultStart(for: block, now: now), endOldMesoNow: true, context: ctx, now: now)
+        let new = try SessionItemEditService.startNextMeso(p, in: ctx).meso
+        XCTAssertEqual(new.sessions.count, 50); XCTAssertEqual(new.dayGaps, [1, 1, 1, 1, 2]); assertNoTwoOfAKind(new)
+    }
+
+    /// His pattern is a whole week, so from his default start each day stays on its weekday, as without a stored pattern.
+    func test_mark_startNextMeso_hasTheSameDatesAsWithoutAPattern() throws {
+        let (ctx, block) = try launched(mark)
+        let start = StartNextMesoModel.defaultStart(for: block, now: now)
+        XCTAssertEqual(cal.component(.weekday, from: start), 6, "his Thursday of rest, then Friday")
+        func dates() -> [Date] { SessionItemEditService.planNextMeso(meso: block, name: "Next", startDate: start, endOldMesoNow: true, context: ctx, now: now).sessions.map(\.date) }
+        let with = dates(); block.dayGaps = nil
+        XCTAssertEqual(with.count, 72); XCTAssertEqual(with, dates())
     }
 
     func test_mark_suggest_hasNoRestDays_andHisOwnPatternMovesNothing() throws {

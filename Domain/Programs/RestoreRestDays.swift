@@ -58,6 +58,13 @@ extension BlockReschedule {
     /// The sessions of the program itself, in its order; one the lifter added has no place in it.
     static func program(of meso: MesoBlock) -> [Session] { meso.sessions.filter { $0.programIndex != nil }.sorted(by: programOrder) }
 
+    /// The block's stored pattern and which of its days each program session is; nil when there is none, or the sessions don't fit it.
+    static func storedPattern(of meso: MesoBlock) -> (gaps: [Int], program: [Session], slots: [Int])? {
+        let program = program(of: meso)
+        guard let gaps = meso.dayGaps, gaps.allSatisfy({ $0 > 0 }), let slots = slots(of: program, days: gaps.count) else { return nil }
+        return (gaps, program, slots)
+    }
+
     /// Week by week: a maintenance block numbers its days again every week.
     static func programOrder(_ a: Session, _ b: Session) -> Bool {
         (a.weekIndex, a.programIndex ?? 0, a.date) < (b.weekIndex, b.programIndex ?? 0, b.date)
