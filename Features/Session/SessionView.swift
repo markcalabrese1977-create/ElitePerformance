@@ -3042,6 +3042,11 @@ final class SessionScreenViewModel: ObservableObject {
         }
         session.status = .completed
         markReadinessFinished()       // the last answer before this point is the answer
+        // What was typed and never logged (an extra row) is dropped, on screen too, so a later save cannot put it back.
+        for e in exercises.indices {
+            for s in exercises[e].sets.indices { exercises[e].sets[s].draft = SetDraft() }
+        }
+        session.clearSetDrafts()
 
         // Carry-forward, with the session's final answers. The first finish may adopt a baseline and regulate volume; finishing again
         // never does. A session that was completed already had this pass at its last save (`persist`), as before.

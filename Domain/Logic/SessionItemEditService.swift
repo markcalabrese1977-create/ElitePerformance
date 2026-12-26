@@ -265,6 +265,7 @@ enum SessionItemEditService {
 
             item.exerciseId = plan.toExerciseId
             item.exerciseNameSnapshot = toName
+            item.setDrafts = nil      // typed for the old lift
 
             let sets = max(0, item.targetSets)
             // A top set (its role, range and RIR) survives a replace; its load restarts at 0 for the new lift.
@@ -398,6 +399,7 @@ enum SessionItemEditService {
         let logs: [SetLog]
         let isPR: Bool, isCompleted: Bool, planEdited: Bool
         let loadOverrideReasonRaw: String?, nextSuggestedLoad: Double?
+        let drafts: Data?
         let coachNote: String?, prescriptionNotes: String?, intensifierNotes: String?
         // Prescription fields (written by changePrescription), and identity fields it must not touch.
         let targetSets: Int, targetReps: Int, targetRIR: Int
@@ -422,6 +424,7 @@ enum SessionItemEditService {
             restPauseFlags = i.usedRestPauseFlags; restPausePatterns = i.restPausePatternsBySet
             dropSetPatterns = i.dropSetPatternsBySet; setFeedback = i.setFeedbackBySet; pumpRatings = i.pumpRatingsBySet
             logs = i.logs
+            drafts = i.setDrafts
             isPR = i.isPR; isCompleted = i.isCompleted; planEdited = i.planEdited
             loadOverrideReasonRaw = i.loadOverrideReasonRaw; nextSuggestedLoad = i.nextSuggestedLoad
             coachNote = i.coachNote; prescriptionNotes = i.prescriptionNotes; intensifierNotes = i.intensifierNotes
@@ -434,6 +437,7 @@ enum SessionItemEditService {
             item.usedRestPauseFlags = restPauseFlags; item.restPausePatternsBySet = restPausePatterns
             item.dropSetPatternsBySet = dropSetPatterns; item.setFeedbackBySet = setFeedback; item.pumpRatingsBySet = pumpRatings
             item.logs = logs
+            item.setDrafts = drafts
             item.isPR = isPR; item.isCompleted = isCompleted; item.planEdited = planEdited
             item.loadOverrideReasonRaw = loadOverrideReasonRaw; item.nextSuggestedLoad = nextSuggestedLoad
             item.coachNote = coachNote; item.prescriptionNotes = prescriptionNotes; item.intensifierNotes = intensifierNotes
@@ -2456,6 +2460,7 @@ extension SessionItemEditService {
     static func skip(_ session: Session, now: Date = Date(), in context: ModelContext) throws {
         guard session.status == .planned, SessionEditSafety.isSafeToModify(session) else { return }
         session.skippedAt = now
+        session.clearSetDrafts()
         handForward(session, in: context)
         try context.save()
     }
@@ -2491,6 +2496,7 @@ extension SessionItemEditService {
         session.completedAt = nil
         session.startedAt = nil
         session.skippedAt = now
+        session.clearSetDrafts()
         handForward(session, in: context)
         do { try context.save() } catch { context.rollback(); throw error }
     }

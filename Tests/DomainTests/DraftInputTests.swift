@@ -272,6 +272,36 @@ final class DraftInputTests: XCTestCase {
         XCTAssertNil(w.bench.setDrafts)
     }
 
+    func test_finish_clearsEveryDraft_andCarriesNoneForward() throws {
+        let w = try make()
+        let vm = SessionScreenViewModel(session: w.today)
+        for e in 0..<2 { for n in 1...3 { log(vm, e, set: n, w.ctx) } }
+        type(vm, 0, set: 4, load: "300")
+        XCTAssertNotNil(w.bench.setDrafts)
+        try vm.finish(using: w.ctx)
+        XCTAssertNil(w.bench.setDrafts)
+        vm.setSessionNote(exerciseID: vm.exercises[0].id, text: "after", context: w.ctx)
+        XCTAssertNil(w.bench.setDrafts, "a later save does not put it back")
+        assertNotLogged(w.bench, set: 4)
+        let nextBench = try XCTUnwrap(w.next.items.first { $0.order == 1 })
+        XCTAssertFalse(nextBench.plannedLoadsBySet.contains(300))
+        XCTAssertNotEqual(nextBench.suggestedLoad, 300)
+    }
+
+    func test_skippingTheSession_clearsEveryDraft() throws {
+        let w = try make()
+        type(SessionScreenViewModel(session: w.today), 0, set: 1)
+        try SessionItemEditService.skip(w.today, in: w.ctx)
+        XCTAssertNil(w.bench.setDrafts)
+    }
+
+    func test_todaysSkipSession_clearsEveryDraft() throws {
+        let w = try make()
+        type(SessionScreenViewModel(session: w.today), 0, set: 1)
+        try SessionItemEditService.skipUnlogged(w.today, in: w.ctx)
+        XCTAssertNil(w.bench.setDrafts)
+    }
+
     func test_swappingTheExercise_clearsItsDrafts_andKeepsTheOthers() throws {
         let w = try make()
         let vm = SessionScreenViewModel(session: w.today)
@@ -293,6 +323,38 @@ final class DraftInputTests: XCTestCase {
         XCTAssertEqual(w.bench.writeFingerprint(), before)
         XCTAssertEqual(w.bench.updatedAt, stamp)
         XCTAssertNil(w.today.startedAt)
+    }
+
+    func test_replacingTheExercise_inTheProgram_clearsItsDraft() throws {
+        let w = try make()
+        let meso = MesoBlock(name: "Block", startDate: day(0), status: .active)
+        w.ctx.insert(meso)
+        w.today.meso = meso; w.next.meso = meso
+        try w.ctx.save()
+        type(SessionScreenViewModel(session: w.today), 0, set: 1)
+        let plan = SessionItemEditService.planReplace(meso: meso, dayLabel: "Upper A", from: "bench_press", to: "machine_chest_press",
+                                                      scope: .allRemaining, context: w.ctx, now: day(0))
+        XCTAssertFalse(plan.targets.isEmpty)
+        try SessionItemEditService.apply(plan, in: w.ctx)
+        XCTAssertNil(w.bench.setDrafts)
+    }
+
+    func test_aScheduledBlockTakingOver_clearsTheDraftsOfTheSessionsItSkips() throws {
+        let ctx = ModelContext(try BackupTestSupport.makeContainer())
+        var friday = Calendar.current.startOfDay(for: day(1))          // this program starts on a Friday
+        while Calendar.current.component(.weekday, from: friday) != 6 { friday = Calendar.current.date(byAdding: .day, value: 1, to: friday)! }
+        let start = Calendar.current.date(byAdding: .day, value: 14, to: friday)!
+        try PreparedProgramSeeder.apply(startDate: friday, deloadFirst: false, context: ctx)
+        try PreparedProgramSeeder.schedule(startDate: start, deloadFirst: false, context: ctx)
+        let active = try XCTUnwrap(try ctx.fetch(FetchDescriptor<MesoBlock>()).first { $0.status == .active })
+        let first = try XCTUnwrap(active.sessions.sorted { $0.date < $1.date }.first)
+        let item = try XCTUnwrap(first.items.first)
+        item.setDrafts = SetDraft.encode([1: SetDraft(repsText: "9", reps: 9)])
+        try ctx.save()
+        XCTAssertEqual(ScheduledBlockService.activateIfDue(context: ctx, now: start).outcome, .activated)
+        XCTAssertNotNil(first.skippedAt)
+        XCTAssertNil(item.setDrafts)
+        ScheduledBlockService.dismissNotice()
     }
 
     func test_backupExport_holdsNoDraft() throws {

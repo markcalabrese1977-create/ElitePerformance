@@ -700,6 +700,13 @@ struct SetDraft: Codable, Equatable {
     }
 }
 
+extension Session {
+    /// Finished or skipped: what was typed and never logged is dropped.
+    func clearSetDrafts() {
+        for item in items where item.setDrafts != nil { item.setDrafts = nil }
+    }
+}
+
 // MARK: - SetLog
 
 @Model
