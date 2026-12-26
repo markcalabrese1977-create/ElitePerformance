@@ -74,6 +74,8 @@
 		D5F10C022FA1000100AA0001 /* FinishOnceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5F10C012FA1000100AA0001 /* FinishOnceTests.swift */; };
 		D5F1D1022FC5000100AA0001 /* SkipSessionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5F1D1012FC5000100AA0001 /* SkipSessionTests.swift */; };
 		D5F1D2022FC5000100AA0001 /* RepeatSessionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5F1D2012FC5000100AA0001 /* RepeatSessionTests.swift */; };
+		D5F1D4022FC5000100AA0001 /* TrainingDayGapsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5F1D4012FC5000100AA0001 /* TrainingDayGapsTests.swift */; };
+		D5F1D5022FC5000100AA0001 /* BlockRescheduleTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5F1D5012FC5000100AA0001 /* BlockRescheduleTests.swift */; };
 		D5AA0B042F99900700AA0001 /* CarryForwardAuditTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5AA0B032F99900700AA0001 /* CarryForwardAuditTests.swift */; };
 		D5B8A4FD2ECA189800B2A8E8 /* ProgramPlanView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5B8A4FC2ECA189600B2A8E8 /* ProgramPlanView.swift */; };
 		D5B8A4FF2ECA3F8E00B2A8E8 /* ProgramStyle.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5B8A4FE2ECA3F8D00B2A8E8 /* ProgramStyle.swift */; };
@@ -127,6 +129,7 @@
 		DF63D5037D974F56104B49DF /* InsertDeloadWeekTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE63D5037D974F56104B49DF /* InsertDeloadWeekTests.swift */; };
 		DF6AB5D455449C744E8B4919 /* RestTodayFlow.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE6AB5D455449C744E8B4919 /* RestTodayFlow.swift */; };
 		DFAE4EC1AFAAA4F1251D9230 /* InsertDeloadFlow.swift in Sources */ = {isa = PBXBuildFile; fileRef = DEAE4EC1AFAAA4F1251D9230 /* InsertDeloadFlow.swift */; };
+		D5F1D6022FC5000100AA0001 /* RestoreRestDaysFlow.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5F1D6012FC5000100AA0001 /* RestoreRestDaysFlow.swift */; };
 		DFBBCE01FDCE3FD6970C5839 /* InsertedDeloadMarkerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DEBBCE01FDCE3FD6970C5839 /* InsertedDeloadMarkerTests.swift */; };
 		E87CA9FA3DBCF24D13286701 /* ExerciseCustomizationSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 53FDCCF184C1A4C6231234A1 /* ExerciseCustomizationSheet.swift */; };
 		EA2200000000000000000000 /* AnalyticsFoundationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA1100000000000000000000 /* AnalyticsFoundationTests.swift */; };
@@ -227,6 +230,8 @@
 		D5F10C012FA1000100AA0001 /* FinishOnceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FinishOnceTests.swift; sourceTree = "<group>"; };
 		D5F1D1012FC5000100AA0001 /* SkipSessionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SkipSessionTests.swift; sourceTree = "<group>"; };
 		D5F1D2012FC5000100AA0001 /* RepeatSessionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RepeatSessionTests.swift; sourceTree = "<group>"; };
+		D5F1D4012FC5000100AA0001 /* TrainingDayGapsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TrainingDayGapsTests.swift; sourceTree = "<group>"; };
+		D5F1D5012FC5000100AA0001 /* BlockRescheduleTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BlockRescheduleTests.swift; sourceTree = "<group>"; };
 		D5AA0B032F99900700AA0001 /* CarryForwardAuditTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CarryForwardAuditTests.swift; sourceTree = "<group>"; };
 		D5B8A4FC2ECA189600B2A8E8 /* ProgramPlanView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProgramPlanView.swift; sourceTree = "<group>"; };
 		D5B8A4FE2ECA3F8D00B2A8E8 /* ProgramStyle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProgramStyle.swift; sourceTree = "<group>"; };
@@ -282,6 +287,7 @@
 		DE63D5037D974F56104B49DF /* InsertDeloadWeekTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InsertDeloadWeekTests.swift; sourceTree = "<group>"; };
 		DE6AB5D455449C744E8B4919 /* RestTodayFlow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RestTodayFlow.swift; sourceTree = "<group>"; };
 		DEAE4EC1AFAAA4F1251D9230 /* InsertDeloadFlow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InsertDeloadFlow.swift; sourceTree = "<group>"; };
+		D5F1D6012FC5000100AA0001 /* RestoreRestDaysFlow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RestoreRestDaysFlow.swift; sourceTree = "<group>"; };
 		DEBBCE01FDCE3FD6970C5839 /* InsertedDeloadMarkerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InsertedDeloadMarkerTests.swift; sourceTree = "<group>"; };
 		E056F9E2B49B8D5D8132BB67 /* LoadUnitTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LoadUnitTests.swift; sourceTree = "<group>"; };
 		E3C7251BF2CB059763DAF7C3 /* UnitDisplayInputTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UnitDisplayInputTests.swift; sourceTree = "<group>"; };
@@ -561,6 +567,7 @@
 			children = (
 				D550F56C2ED52FE00011D54B /* ProgramDayDetailView.swift */,
 				DEAE4EC1AFAAA4F1251D9230 /* InsertDeloadFlow.swift */,
+				D5F1D6012FC5000100AA0001 /* RestoreRestDaysFlow.swift */,
 				E935779C5E69AE2C784DD22A /* StartNextMesoFlow.swift */,
 				DE6AB5D455449C744E8B4919 /* RestTodayFlow.swift */,
 				D5E11680BAB57C164FE1C4EA /* ChangePrescriptionFlow.swift */,
@@ -634,6 +641,8 @@
 				D5F10C012FA1000100AA0001 /* FinishOnceTests.swift */,
 				D5F1D1012FC5000100AA0001 /* SkipSessionTests.swift */,
 				D5F1D2012FC5000100AA0001 /* RepeatSessionTests.swift */,
+				D5F1D4012FC5000100AA0001 /* TrainingDayGapsTests.swift */,
+				D5F1D5012FC5000100AA0001 /* BlockRescheduleTests.swift */,
 				D5AA0B032F99900700AA0001 /* CarryForwardAuditTests.swift */,
 				D5AA000A2F99900A00AA000A /* E1RMFloorCapTests.swift */,
 				D5AA00012F99900100AA0001 /* PerLetterTargetSelectionTests.swift */,
@@ -882,6 +891,7 @@
 				D550020B2F43D6E200908F53 /* ProgramState.swift in Sources */,
 				D550F56D2ED52FE20011D54B /* ProgramDayDetailView.swift in Sources */,
 				DFAE4EC1AFAAA4F1251D9230 /* InsertDeloadFlow.swift in Sources */,
+				D5F1D6022FC5000100AA0001 /* RestoreRestDaysFlow.swift in Sources */,
 				AAAE4D7EE5CAA2B422C49D60 /* StartNextMesoFlow.swift in Sources */,
 				DF6AB5D455449C744E8B4919 /* RestTodayFlow.swift in Sources */,
 				D5E21680BAB57C164FE1C4EA /* ChangePrescriptionFlow.swift in Sources */,
@@ -952,6 +962,8 @@
 				D5F10C022FA1000100AA0001 /* FinishOnceTests.swift in Sources */,
 				D5F1D1022FC5000100AA0001 /* SkipSessionTests.swift in Sources */,
 				D5F1D2022FC5000100AA0001 /* RepeatSessionTests.swift in Sources */,
+				D5F1D4022FC5000100AA0001 /* TrainingDayGapsTests.swift in Sources */,
+				D5F1D5022FC5000100AA0001 /* BlockRescheduleTests.swift in Sources */,
 				D5AA0B042F99900700AA0001 /* CarryForwardAuditTests.swift in Sources */,
 				D5AA00092F99900900AA0009 /* E1RMFloorCapTests.swift in Sources */,
 				D5AA00022F99900200AA0002 /* PerLetterTargetSelectionTests.swift in Sources */,

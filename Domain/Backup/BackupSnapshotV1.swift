@@ -150,6 +150,8 @@ struct MesoBlockBackupDTO: Codable {
     var previousMesoId: UUID? = nil
     /// Added (blocks the lifter wrote). nil in old backups and for generated blocks.
     var scheduledDeload: Bool? = nil
+    /// Added (the block's rest pattern, days between training days). nil in old backups and when unknown.
+    var dayGaps: [Int]? = nil
 }
 
 // MARK: - Session

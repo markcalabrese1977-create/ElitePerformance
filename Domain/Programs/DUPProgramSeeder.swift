@@ -57,6 +57,7 @@ enum DUPProgramSeeder {
             totalWeeks: template.totalWeeks
         )
         if template.waveless { mesoBlock.scheduledDeload = template.weekRules.contains { $0.isDeload } }
+        mesoBlock.dayGaps = TrainingDayGaps.gaps(dates: scheduledDays.map(\.date), daysPerWeek: template.trainingDaysPerWeek, calendar: calendar)
         context.insert(mesoBlock)
 
         var createdCount = 0

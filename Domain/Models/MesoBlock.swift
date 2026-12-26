@@ -43,6 +43,11 @@ final class MesoBlock {
     /// With a value set, `Session.mesoPhase` calls a week a deload only when its items say so, never by its position.
     var scheduledDeload: Bool? = nil
 
+    /// The block's rest pattern: the days from each training day of the program week to the next, the last entry leading to the next
+    /// week's first day. Lower Fri, Upper Mon, Tue, Wed, Thu is [3, 1, 1, 1, 1]. Written when the block is created (`TrainingDayGaps`);
+    /// moving a session never changes it. nil = unknown.
+    var dayGaps: [Int]? = nil
+
     /// Sessions that belong to this meso
     @Relationship(deleteRule: .cascade) var sessions: [Session] = []
 

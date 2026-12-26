@@ -1,0 +1,102 @@
+import Foundation
+import SwiftData
+
+/// "Restore rest days": the block's remaining sessions laid out again, in program order, with the rest pattern stored on the block
+/// (`MesoBlock.dayGaps`).
+///
+/// - It starts on the day of the next unstarted session, or today when that day has passed: that day is the plan the lifter already has,
+///   so nothing is pulled forward and the first session doesn't jump.
+/// - A missed session (the ones Today and the Missed row offer) is still to be done, so it takes its place in program order again. One the
+///   lifter has moved on from (the same day trained since) and a skipped one stay where they are.
+/// - Each session keeps the pattern's rest before it. A session done early takes no second day; one skipped or missing leaves its day empty.
+/// - A session the lifter added isn't part of the pattern and keeps its date. A day that is already taken is stepped over.
+extension BlockReschedule {
+
+    static func planRestore(_ meso: MesoBlock, context: ModelContext, now: Date = Date(), calendar: Calendar = .current) -> Plan {
+        func result(_ moves: [Move], _ r: Refusal?) -> Plan { plan(.restore(meso), meso, moves, refusal: r, context: context, now: now, calendar: calendar) }
+        let today = calendar.startOfDay(for: now)
+        let program = meso.sessions.filter { $0.programIndex != nil }.sorted(by: programOrder)
+        guard let gaps = meso.dayGaps, let slots = slots(of: program, days: gaps.count) else { return result([], .noPattern) }
+
+        let missed = Set(SessionItemEditService.overdueSessions(in: meso.sessions, now: now, calendar: calendar).map(\.persistentModelID))
+        let remaining = program.indices.filter { i in
+            isUnstarted(program[i]) && (calendar.startOfDay(for: program[i].date) >= today || missed.contains(program[i].persistentModelID))
+        }
+        guard let next = remaining.map({ program[$0].date }).min() else { return result([], .nothingLeft) }
+        // A block waiting to start is no day to step over: reaching it refuses the plan.
+        let taken = Set(standing(besides: remaining.map { program[$0] }, context: context).filter { $0.meso?.status != .draft }.map { calendar.startOfDay(for: $0.date) })
+
+        // The slot of the block's nth training day, weeks counted through: two sessions a slot apart are consecutive days of the program.
+        let place = program.indices.map { (weeks: program[$0].weekIndex, slot: slots[$0]) }
+        let held = Set(program.indices.filter { program[$0].skippedAt == nil }.map { place[$0].weeks * gaps.count + place[$0].slot })
+        func daysBefore(_ i: Int, after previous: Int) -> Int {
+            var at = place[i].weeks * gaps.count + place[i].slot - 1
+            let stop = place[previous].weeks * gaps.count + place[previous].slot
+            var days = gaps[at % gaps.count]
+            while at > stop, !held.contains(at) { at -= 1; days += gaps[at % gaps.count] }
+            return days
+        }
+
+        var day = max(calendar.startOfDay(for: next), today), previous: Int?
+        var moves: [Move] = []
+        for i in remaining {
+            if let previous { day = calendar.date(byAdding: .day, value: daysBefore(i, after: previous), to: day) ?? day }
+            while taken.contains(day) { day = calendar.date(byAdding: .day, value: 1, to: day) ?? day }
+            let s = program[i], shift = calendar.dateComponents([.day], from: calendar.startOfDay(for: s.date), to: day).day ?? 0
+            moves.append(Move(session: s, oldDate: s.date, newDate: calendar.date(byAdding: .day, value: shift, to: s.date) ?? day))
+            previous = i
+        }
+        return result(moves, nil)
+    }
+
+    /// Week by week: a maintenance block numbers its days again every week.
+    static func programOrder(_ a: Session, _ b: Session) -> Bool {
+        (a.weekIndex, a.programIndex ?? 0, a.date) < (b.weekIndex, b.programIndex ?? 0, b.date)
+    }
+
+    /// Which of the pattern's days each session is. By its day name, from a full week with a name of its own for every day, so a week that lost a session still lines up;
+    /// otherwise by its place in a full week. nil when a session fits neither.
+    static func slots(of program: [Session], days: Int) -> [Int]? {
+        guard days > 0 else { return nil }
+        let weeks = Dictionary(grouping: program, by: \.weekIndex)
+        var byName: [String: Int] = [:]
+        for w in weeks.keys.sorted() {
+            guard let week = weeks[w], week.count == days else { continue }
+            let names = week.compactMap(\.dayLabel)
+            if Set(names).count == days { for (n, name) in names.enumerated() { byName[name] = n }; break }
+        }
+        var out: [Int] = []
+        for s in program {
+            let week = weeks[s.weekIndex] ?? []
+            if let n = s.dayLabel.flatMap({ byName[$0] }) { out.append(n) }
+            else if week.count == days, let n = week.firstIndex(where: { $0 === s }) { out.append(n) }
+            else { return nil }
+        }
+        return out
+    }
+
+    // MARK: The pattern in words
+
+    /// "Lower A, 2 rest days, then four days in a row". nil without a stored pattern, or when the sessions don't fit it.
+    static func patternText(_ meso: MesoBlock) -> String? {
+        let program = meso.sessions.filter { $0.programIndex != nil }.sorted(by: programOrder)
+        guard let gaps = meso.dayGaps, let slots = slots(of: program, days: gaps.count) else { return nil }
+        var names: [Int: String] = [:]
+        for (s, n) in zip(program, slots) where names[n] == nil { names[n] = s.dayLabel }
+        return patternText(gaps: gaps, names: names)
+    }
+
+    static func patternText(gaps: [Int], names: [Int: String]) -> String {
+        let words = ["zero", "one", "two", "three", "four", "five", "six", "seven"]
+        var parts: [String] = [], first = 0
+        for i in gaps.indices where gaps[i] > 1 || i == gaps.count - 1 {
+            let run = i - first + 1
+            parts.append(run == 1 ? names[first] ?? "one day" : "\(words.indices.contains(run) ? words[run] : "\(run)") days in a row")
+            if gaps[i] > 1 { parts.append("\(gaps[i] - 1) rest day\(gaps[i] == 2 ? "" : "s")") }
+            first = i + 1
+        }
+        if parts.count > 1 { parts[parts.count - 1] = "then " + parts[parts.count - 1] }
+        let text = parts.joined(separator: ", ")
+        return text.prefix(1).uppercased() + text.dropFirst()
+    }
+}

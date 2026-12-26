@@ -1,0 +1,383 @@
+import XCTest
+import SwiftData
+import SwiftUI
+@testable import ElitePerformance
+
+/// A Fri / Mon / Tue / Wed / Thu block from Fri Dec 11 2026, "Day 0" ... "Day 4" each week.
+@MainActor
+class BlockRescheduleTestCase: SkipSessionTestCase {
+    let offsets = [0, 3, 4, 5, 6]
+
+    override func setUp() async throws {
+        try await super.setUp()
+        let scheduled = MesoLifecycle.scheduledStartDate
+        MesoLifecycle.clearScheduledNextMeso()
+        addTeardownBlock { @MainActor in
+            MesoLifecycle.clearScheduledNextMeso()
+            if let scheduled { MesoLifecycle.scheduleNextMeso(on: scheduled) }
+        }
+    }
+
+    func program(_ ctx: ModelContext, weeks: Int = 3) -> (MesoBlock, [Session]) {
+        let b = block(ctx); b.dayGaps = [3, 1, 1, 1, 1]
+        var all: [Session] = []
+        for w in 0..<weeks {
+            for (n, d) in offsets.enumerated() {
+                let s = session(ctx, b, at(12, 11 + 7 * w + d), week: w + 1, label: "Day \(n)", item()); s.programIndex = all.count + 1
+                all.append(s)
+            }
+        }
+        return (b, all)
+    }
+
+    func days(_ s: [Session]) -> [String] { s.map { d($0.date) } }
+    func d(_ x: Date) -> String { let c = cal.dateComponents([.month, .day], from: x); return "\(c.month!)/\(c.day!)" }
+    func new(_ p: BlockReschedule.Plan) -> [String] { p.moves.map { d($0.newDate) } }
+}
+
+@MainActor
+final class BlockShiftTests: BlockRescheduleTestCase {
+
+    func test_theSessionAndEveryLaterOne_move_andNothingElseDoes() throws {
+        let ctx = try context(); let (b, s) = program(ctx, weeks: 2)
+        s[0].status = .completed
+        s[2].skippedAt = at(12, 15); s[3].status = .inProgress                         // Tue Dec 15 skipped, Wed Dec 16 under way
+        let extra = session(ctx, b, at(12, 19), week: 1, label: "Athletic", item())     // added by the lifter: it moves too
+        s[6].plannedDate = nil                                                          // an unknown planned day stays unknown
+        try ctx.save()
+        let loads = s.map { $0.items[0].plannedLoadsBySet }, before = days(s)
+        let p = BlockReschedule.planShift(s[4], days: 2, context: ctx, now: at(12, 16, 9))
+        XCTAssertNil(p.refusal); XCTAssertTrue(p.moves[0].session === s[4])
+        XCTAssertEqual(p.moves.map { "\($0.session.dayLabel!) \(d($0.oldDate))>\(d($0.newDate))" },
+                       ["Day 4 12/17>12/19", "Day 0 12/18>12/20", "Athletic 12/19>12/21", "Day 1 12/21>12/23", "Day 2 12/22>12/24", "Day 3 12/23>12/25", "Day 4 12/24>12/26"])
+        XCTAssertEqual([p.endBefore, p.endAfter].map { d($0!) }, ["12/24", "12/26"])
+        XCTAssertEqual(days(s), before, "a preview writes nothing"); XCTAssertFalse(ctx.hasChanges)
+
+        XCTAssertEqual(try BlockReschedule.apply(p, in: ctx), 7)
+        XCTAssertEqual(days(s), ["12/11", "12/14", "12/15", "12/16", "12/19", "12/20", "12/23", "12/24", "12/25", "12/26"])
+        XCTAssertEqual(d(extra.date), "12/21")
+        XCTAssertEqual(d(s[5].plannedDate!), "12/20"); XCTAssertNil(s[6].plannedDate)
+        XCTAssertEqual(s.map(\.weekIndex), [1, 1, 1, 1, 1, 2, 2, 2, 2, 2]); XCTAssertEqual(s.map(\.programIndex), (1...10).map { $0 })
+        XCTAssertEqual(s.map { $0.items[0].plannedLoadsBySet }, loads); XCTAssertFalse(ctx.hasChanges, "saved")
+    }
+
+    func test_theLongestRun_countsDaysTrained_andStopsAtAMissedOne() throws {
+        let ctx = try context(); let (_, s) = program(ctx, weeks: 2)
+        for i in 0..<4 { s[i].status = .completed }                                     // Fri, Mon, Tue, Wed done; Thu Dec 17 and Fri Dec 18 next
+        let p = BlockReschedule.planShift(s[4], days: 1, context: ctx, now: at(12, 17, 9))
+        XCTAssertEqual(p.longestRunBefore, .init(days: 5, first: at(12, 14), last: at(12, 18)), "three days trained, then two planned")
+        XCTAssertEqual(p.longestRunAfter, .init(days: 4, first: at(12, 22), last: at(12, 25)))
+        s[3].status = .planned                                                          // Wed Dec 16 missed: the run starts after it
+        XCTAssertEqual(BlockReschedule.planShift(s[4], days: 1, context: ctx, now: at(12, 17, 9)).longestRunBefore, .init(days: 4, first: at(12, 21), last: at(12, 24)))
+    }
+
+    func test_whatItRefuses() throws {
+        let ctx = try context(); let (b, s) = program(ctx, weeks: 2); let now = at(12, 16, 9)
+        s[0].status = .completed; s[3].status = .inProgress
+        func why(_ x: Session, _ n: Int) -> BlockReschedule.Refusal? { BlockReschedule.planShift(x, days: n, context: ctx, now: now).refusal }
+        XCTAssertEqual(why(s[0], 1), .notMovable); XCTAssertEqual(why(s[3], 1), .notMovable)
+        s[5].skippedAt = now; XCTAssertEqual(why(s[5], 1), .notMovable); s[5].skippedAt = nil
+        XCTAssertEqual(why(s[4], 0), .notLater); XCTAssertEqual(why(s[4], -1), .notLater)
+        XCTAssertEqual(why(s[1], 1), .targetInPast, "Mon Dec 14 to Tue Dec 15, and today is the 16th")
+        XCTAssertEqual(why(s[1], 2), .dayTaken(day: at(12, 16), occupant: "Day 3"), "the session under way holds today")
+        let other = MesoBlock(name: "Other", startDate: at(12, 1), status: .archived); ctx.insert(other)
+        session(ctx, other, at(12, 28), label: "Old", item(), status: .completed)
+        XCTAssertEqual(why(s[4], 4), .dayTaken(day: at(12, 28), occupant: "Old"))
+        XCTAssertNil(why(s[4], 1))
+        XCTAssertThrowsError(try BlockReschedule.apply(BlockReschedule.planShift(s[4], days: 4, context: ctx, now: now), in: ctx))
+        XCTAssertEqual(b.sessions.map(\.date).max(), at(12, 24)); XCTAssertFalse(s.contains { $0.plannedDate != $0.date && $0.plannedDate != nil })
+    }
+
+    func test_aScheduledNextBlock_refusesASessionOnOrAfterItsStart() throws {
+        let ctx = try context(); let (_, s) = program(ctx, weeks: 2); let now = at(12, 16, 9)       // the last session is Thu Dec 24
+        let draft = MesoBlock(name: "Next", startDate: at(12, 26), status: .draft); ctx.insert(draft)
+        let first = session(ctx, draft, at(12, 26), item()); first.programIndex = 1; try ctx.save()
+        XCTAssertNil(BlockReschedule.planShift(s[4], days: 1, context: ctx, now: now).refusal, "Dec 25, the day before")
+        let p = BlockReschedule.planShift(s[4], days: 2, context: ctx, now: now)
+        XCTAssertEqual(p.refusal, .nextBlockStarts(day: at(12, 26), start: at(12, 26)))
+        XCTAssertThrowsError(try BlockReschedule.apply(p, in: ctx)) { XCTAssertEqual($0 as? BlockReschedule.RescheduleError, .refused(.nextBlockStarts(day: at(12, 26), start: at(12, 26)))) }
+        XCTAssertEqual(d(s[9].date), "12/24")
+        // The same for a start date without a block yet, unless that date has passed.
+        ctx.delete(first); ctx.delete(draft); try ctx.save()
+        MesoLifecycle.scheduleNextMeso(on: at(12, 25))
+        XCTAssertEqual(BlockReschedule.planShift(s[4], days: 1, context: ctx, now: now).refusal, .nextBlockStarts(day: at(12, 25), start: at(12, 25)))
+        MesoLifecycle.scheduleNextMeso(on: at(12, 15))
+        XCTAssertNil(BlockReschedule.planShift(s[4], days: 1, context: ctx, now: now).refusal)
+    }
+
+    func test_aFailure_putsEveryDateBack_andAnOutdatedPreviewWritesNothing() throws {
+        let ctx = try context(); let (_, s) = program(ctx, weeks: 2); try ctx.save()
+        let p = BlockReschedule.planShift(s[4], days: 1, context: ctx, now: at(12, 16, 9)), before = days(s), planned = s.map(\.plannedDate)
+        for hooks in [SessionItemEditService.ApplyHooks(forceVerificationFailure: true), .init(forceSaveFailure: true)] {
+            XCTAssertThrowsError(try BlockReschedule.apply(p, in: ctx, hooks: hooks))
+            XCTAssertEqual(days(s), before); XCTAssertEqual(s.map(\.plannedDate), planned); XCTAssertFalse(ctx.hasChanges)
+        }
+        s[9].skippedAt = at(12, 16); try ctx.save()
+        XCTAssertThrowsError(try BlockReschedule.apply(p, in: ctx)) { XCTAssertEqual($0 as? BlockReschedule.RescheduleError, .planStale) }
+        XCTAssertEqual(days(s), before)
+    }
+}
+
+// MARK: - Restore rest days
+
+@MainActor
+final class RestoreRestDaysTests: BlockRescheduleTestCase {
+
+    /// Moves a session by hand, as earlier pushes left it.
+    func put(_ s: Session, _ m: Int, _ day: Int) { s.date = at(m, day); s.plannedDate = s.date }
+
+    func test_theRemainingSessions_getTheirRestDaysBack_fromTheNextOne() throws {
+        let ctx = try context(); let (b, s) = program(ctx, weeks: 2)
+        for i in 0..<4 { s[i].status = .completed }
+        put(s[4], 12, 19); put(s[5], 12, 20)                                            // Thu -> Sat, Fri -> Sun; Mon Dec 21 on as planned
+        let extra = session(ctx, b, at(12, 23), week: 2, label: "Athletic", item()); put(s[8], 12, 25); put(s[9], 12, 26)
+        try ctx.save()
+        let p = BlockReschedule.planRestore(b, context: ctx, now: at(12, 18, 9))
+        XCTAssertNil(p.refusal)
+        XCTAssertEqual(new(p), ["12/19", "12/20", "12/24", "12/25", "12/26", "12/27"], "from Sat Dec 19; the added session keeps Wed Dec 23 and is stepped over")
+        XCTAssertEqual(p.changes.count, 4); XCTAssertEqual(d(p.endAfter!), "12/27")
+        XCTAssertEqual(p.longestRunAfter?.days, 5, "the added session makes it five")
+        XCTAssertEqual(try BlockReschedule.apply(p, in: ctx), 4)
+        XCTAssertEqual(d(extra.date), "12/23"); XCTAssertEqual(days(Array(s[4...])), new(p)); XCTAssertEqual(s[9].plannedDate, s[9].date)
+        XCTAssertTrue(BlockReschedule.planRestore(b, context: ctx, now: at(12, 18, 9)).changes.isEmpty, "done once, nothing is left to change")
+    }
+
+    func test_aMissedSession_goesFirst_fromToday_andOneMovedOnFromStays() throws {
+        let ctx = try context(); let (b, s) = program(ctx); let now = at(12, 22, 9)       // Tue of week 2
+        for i in [0, 1, 2, 3, 6] { s[i].status = .completed; done(s[i].items[0], reps: 8) }
+        s[1].status = .planned; s[1].items[0].isCompleted = false; s[1].items[0].actualReps = []; s[1].items[0].actualLoads = []
+        // Day 1 of week 1 was missed, and week 2's Day 1 was trained since: moved on from. Missed and still to do: Day 4 (Dec 17), Day 0 (Dec 18).
+        try ctx.save()
+        let p = BlockReschedule.planRestore(b, context: ctx, now: now)
+        XCTAssertEqual(p.moves.map { "\($0.session.dayLabel!) \(d($0.oldDate))>\(d($0.newDate))" }.prefix(6),
+                       ["Day 4 12/17>12/22", "Day 0 12/18>12/23", "Day 2 12/22>12/24", "Day 3 12/23>12/25", "Day 4 12/24>12/26", "Day 0 12/25>12/27"])
+        XCTAssertEqual(new(p).suffix(4), ["12/30", "12/31", "1/1", "1/2"])
+        XCTAssertFalse(p.moves.contains { $0.session === s[1] })
+        // Trained today already: the missed one goes to tomorrow.
+        s[7].status = .completed; try ctx.save()
+        XCTAssertEqual(Array(new(BlockReschedule.planRestore(b, context: ctx, now: now)).prefix(2)), ["12/23", "12/24"])
+    }
+
+    func test_aSkippedOrDeletedDay_isLeftEmpty() throws {
+        let ctx = try context(); let (b, s) = program(ctx); let now = at(12, 17, 9)
+        for i in 0..<4 { s[i].status = .completed }
+        s[6].skippedAt = now                                                            // Mon Dec 21
+        ctx.delete(s[12]); try ctx.save()                                               // Tue Dec 29: a week of four
+        let p = BlockReschedule.planRestore(b, context: ctx, now: now)
+        XCTAssertEqual(new(p), ["12/17", "12/18", "12/22", "12/23", "12/24", "12/25", "12/28", "12/30", "12/31"])
+        XCTAssertTrue(p.changes.isEmpty)
+    }
+
+    func test_sessionsOutOfProgramOrder_arePutBackInOrder() throws {
+        let ctx = try context(); let (b, s) = program(ctx, weeks: 2); let now = at(12, 11, 9)
+        put(s[1], 12, 26); try ctx.save()                                               // week 1's Monday was moved past week 2's
+        let p = BlockReschedule.planRestore(b, context: ctx, now: now)
+        XCTAssertEqual(p.changes.map { d($0.newDate) }, ["12/14"])
+        XCTAssertEqual(try BlockReschedule.apply(p, in: ctx), 1); XCTAssertEqual(d(s[1].date), "12/14")
+    }
+
+    func test_whatItRefuses() throws {
+        let ctx = try context(); let (b, s) = program(ctx, weeks: 2); let now = at(12, 14, 9)
+        s[0].status = .completed; for x in s[1...] { put(x, 12, cal.component(.day, from: x.date) + 1) }
+        put(s[1], 12, 15); try ctx.save()                                                // everything a day late: the block ends Fri Dec 25
+        put(s[5], 12, 18); try ctx.save()                                                // and Friday's rest is gone
+        XCTAssertEqual(d(BlockReschedule.planRestore(b, context: ctx, now: now).endAfter!), "12/25")
+        b.dayGaps = nil
+        XCTAssertEqual(BlockReschedule.planRestore(b, context: ctx, now: now).refusal, .noPattern); XCTAssertNil(BlockReschedule.patternText(b))
+        b.dayGaps = [1, 1, 5]
+        XCTAssertEqual(BlockReschedule.planRestore(b, context: ctx, now: now).refusal, .noPattern, "five days a week don't fit three")
+        b.dayGaps = [3, 1, 1, 1, 1]
+        for x in s { x.status = .completed }
+        XCTAssertEqual(BlockReschedule.planRestore(b, context: ctx, now: now).refusal, .nothingLeft)
+    }
+
+    func test_thePattern_inWords() throws {
+        let ctx = try context()
+        XCTAssertEqual(BlockReschedule.patternText(program(ctx).0), "Day 0, 2 rest days, then four days in a row")
+        func t(_ g: [Int]) -> String { BlockReschedule.patternText(gaps: g, names: [0: "Push", 1: "Pull", 2: "Legs"]) }
+        XCTAssertEqual(t([1, 1, 1, 1, 1, 2]), "Six days in a row, then 1 rest day")
+        XCTAssertEqual(t([1, 2, 1, 3]), "Two days in a row, 1 rest day, two days in a row, then 2 rest days")
+        XCTAssertEqual(t([2, 2, 3]), "Push, 1 rest day, Pull, 1 rest day, Legs, then 2 rest days")
+        XCTAssertEqual(t([1, 1, 1, 1, 1, 1, 1]), "Seven days in a row"); XCTAssertEqual(t([7]), "Push, then 6 rest days")
+    }
+}
+
+@MainActor
+final class RestoreRestDaysTextTests: BlockRescheduleTestCase {
+
+    func test_theScreen_saysWhatMoves_whereItStarts_andWhatHappensToMissedSessions() throws {
+        let ctx = try context(); let (b, s) = program(ctx, weeks: 2)
+        XCTAssertTrue(RestoreRestDaysText.isOffered(for: b)); XCTAssertFalse(RestoreRestDaysText.isOffered(for: nil))
+        for i in 0..<4 { s[i].status = .completed }
+        s[5].date = at(12, 18); s[6].date = at(12, 19); try ctx.save()                  // Mon -> Sat: its rest days are gone
+        var p = BlockReschedule.planRestore(b, context: ctx, now: at(12, 17, 9))
+        XCTAssertEqual(RestoreRestDaysText.startLine(p), "Starts from your next session, Day 4 on Thu, Dec 17.")
+        XCTAssertEqual(RestoreRestDaysText.summary(p), ["1 of 6 sessions moves", "The block still ends Thu, Dec 24", "Longest run of training days: 5 (now 6), Mon, Dec 14 to Fri, Dec 18"])
+        XCTAssertEqual(p.moves.prefix(3).map(RestoreRestDaysText.line), ["Day 4  Thu, Dec 17 (stays)", "Day 0  Fri, Dec 18 (stays)", "Day 1  Sat, Dec 19 → Mon, Dec 21"])
+        XCTAssertEqual(RestoreRestDaysText.confirmTitle(p), "Back up and move 1 session")
+        p = BlockReschedule.planRestore(b, context: ctx, now: at(12, 19, 9))
+        XCTAssertEqual(RestoreRestDaysText.startLine(p), "Starts today with the 2 sessions you missed, in program order. Skip a missed session first if you don't want to do it.")
+        XCTAssertEqual(RestoreRestDaysText.summary(p)[1], "The block ends Sat, Dec 26 (now Thu, Dec 24)")
+        XCTAssertEqual(RestoreRestDaysText.refusalText(.nextBlockStarts(day: at(12, 26), start: at(12, 25))), "A session would land on Sat, Dec 26, and your next block starts Fri, Dec 25. Move that start later, or let this block end there.")
+        b.dayGaps = nil; XCTAssertFalse(RestoreRestDaysText.isOffered(for: b), "no stored pattern, no menu item")
+    }
+}
+
+/// The real screen, its real button and the real backup service, with a backup that can't be written.
+@MainActor
+final class RestoreRestDaysBackupFailureTests: BlockRescheduleTestCase {
+
+    func test_whenTheBackupFails_nothingIsWritten_andTheLifterIsTold() async throws {
+        // The screen reads the real clock, so the block starts tomorrow: two weeks of five days in a row, without their rest days.
+        let ctx = try context(), b = block(ctx), today = cal.startOfDay(for: Date())
+        b.dayGaps = [3, 1, 1, 1, 1]
+        for n in 0..<10 {
+            let day = cal.date(byAdding: .day, value: 1 + n % 5 + 7 * (n / 5), to: today)!
+            session(ctx, b, day, week: n / 5 + 1, label: "Day \(n % 5)", item()).programIndex = n + 1
+        }
+        // A load the backup file can't hold: the real export fails, and no file is touched.
+        b.sessions[0].items[0].suggestedLoad = .infinity
+        try ctx.save()
+        let plan = BlockReschedule.planRestore(b, context: ctx)
+        XCTAssertTrue(plan.isApplicable, "there is something to move")
+        let before = try stored()
+
+        let backup = await AutoBackupService.shared.backUpBeforeMesoSeed(container: keep.last!)
+        guard case .failure = backup else { return XCTFail("the backup was meant to fail") }
+
+        var finished = false
+        let window = try show(RestoreRestDaysFlow(meso: b, onFinish: { finished = true }).modelContext(ctx))
+        defer { window.isHidden = true; window.rootViewController = nil }
+        let title = RestoreRestDaysText.confirmTitle(plan)
+        try await until("the confirm button") { self.element(title, in: window) != nil }
+        XCTAssertTrue(element(title, in: window)!.accessibilityActivate(), "tapped")
+        try await until("an answer") { finished || self.element("could not be backed up first", in: window) != nil }
+
+        XCTAssertNotNil(element("Your data could not be backed up first", in: window), "the lifter is told")
+        XCTAssertNotNil(element("Nothing has been changed.", in: window))
+        XCTAssertNotNil(element("Back up now", in: window), "and can try again")
+        XCTAssertFalse(finished, "the screen stays open")
+        XCTAssertFalse(ctx.hasChanges)
+        XCTAssertEqual(try stored(), before, "nothing was written")
+    }
+
+    /// Every session as saved, read by a context of its own.
+    private func stored() throws -> [String] {
+        try ModelContext(keep.last!).fetch(FetchDescriptor<Session>(sortBy: [SortDescriptor(\.programIndex)]))
+            .map { "\($0.programIndex ?? 0) \($0.dayLabel ?? "") \($0.date) \(String(describing: $0.plannedDate)) \($0.weekIndex) \($0.items.map(\.plannedLoadsBySet))" }
+    }
+
+    private func show(_ view: some View) throws -> UIWindow {
+        // SwiftUI builds its accessibility elements only while something is reading them, as UI tests do.
+        let lib = dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW)
+        let set = try XCTUnwrap(dlsym(lib, "_AXSSetAutomationEnabled")), get = try XCTUnwrap(dlsym(lib, "_AXSAutomationEnabled"))
+        let was = unsafeBitCast(get, to: (@convention(c) () -> Int32).self)()
+        let enable = unsafeBitCast(set, to: (@convention(c) (Int32) -> Void).self)
+        enable(1); addTeardownBlock { enable(was) }
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIHostingController(rootView: view)
+        window.windowLevel = .alert
+        window.isHidden = false
+        return window
+    }
+
+    /// The first element whose label contains `text`, in the window or a sheet over it.
+    private func element(_ text: String, in window: UIWindow) -> NSObject? {
+        var roots: [NSObject] = [], top = window.rootViewController
+        while let vc = top { roots.append(vc.view); top = vc.presentedViewController }
+        var seen = Set<ObjectIdentifier>()
+        func find(_ o: NSObject) -> NSObject? {
+            guard seen.insert(ObjectIdentifier(o)).inserted else { return nil }
+            if o.isAccessibilityElement, o.accessibilityLabel?.contains(text) == true { return o }
+            let children = (o.accessibilityElements as? [NSObject] ?? []) + ((o as? UIView)?.subviews ?? [])
+            for c in children { if let hit = find(c) { return hit } }
+            return nil
+        }
+        for r in roots.reversed() { if let hit = find(r) { return hit } }
+        return nil
+    }
+
+    private func until(_ what: String, _ done: () -> Bool) async throws {
+        for _ in 0..<250 { if done() { return }; try await Task.sleep(nanoseconds: 40_000_000) }
+        XCTFail("waited 10 s for \(what)")
+        throw CancellationError()
+    }
+}
+
+/// The real Dec 25 backups (skipped when they aren't in Downloads).
+@MainActor
+final class RestoreRestDaysRealBackupTests: BlockRescheduleTestCase {
+    let angela = "ElitePerformance_Backup_v1_2026-12-25_15-40-28.json", mark = "ElitePerformance_Backup_v1_2026-12-25_15-00-54.json"
+    var now: Date { at(12, 25, 16) }
+
+    /// The backup after a launch, which fills in the pattern.
+    func launched(_ file: String) throws -> (ModelContext, MesoBlock) {
+        let path = NSHomeDirectory().components(separatedBy: "/Library").first! + "/Downloads/" + file
+        try XCTSkipUnless(FileManager.default.fileExists(atPath: path), "no \(file) in Downloads")
+        let saved = UserDefaults.standard.dictionaryRepresentation().filter { $0.key.hasSuffix(".completed") }
+        addTeardownBlock { @MainActor in for (k, v) in saved { UserDefaults.standard.set(v, forKey: k) } }
+        pin(now); _ = try context()
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: keep.last!)
+        MesoLifecycle.clearScheduledNextMeso()
+        for k in UserDefaults.standard.dictionaryRepresentation().keys where k.hasSuffix(".completed") { UserDefaults.standard.removeObject(forKey: k) }
+        StartupBackfills.run(using: keep.last!)
+        let ctx = ModelContext(keep.last!)
+        return (ctx, try XCTUnwrap(try ctx.fetch(FetchDescriptor<MesoBlock>()).first { $0.status == .active }))
+    }
+
+    /// "sessions[id].date" and so on: every exported value by path, sessions by id.
+    func flat() throws -> [String: String] {
+        let r = try BackupSnapshotExporter.exportFullBackupJSON(modelContext: ModelContext(keep.last!))
+        defer { try? FileManager.default.removeItem(at: r.url) }
+        var root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: r.url)) as? [String: Any]), out: [String: String] = [:]
+        for k in ["exportedAt", "metadata"] { root.removeValue(forKey: k) }
+        root["sessions"] = Dictionary(uniqueKeysWithValues: (root["sessions"] as! [[String: Any]]).map { ($0["id"] as! String, $0) })
+        func walk(_ v: Any, _ p: String) {
+            if let o = v as? [String: Any] { for (k, x) in o { walk(x, p + "/" + k) } }
+            else if let a = v as? [Any] { for (i, x) in a.enumerated() { walk(x, p + "/\(i)") } }
+            else { out[p] = "\(v)" }
+        }
+        walk(root, "")
+        return out
+    }
+
+    func test_angelasBlock_getsItsRestDaysBack_onlyDatesChange_andALaunchChangesNothing() throws {
+        let (ctx, block) = try launched(angela)
+        XCTAssertEqual(BlockReschedule.patternText(block), "Lower A, 2 rest days, then four days in a row")
+        let before = try flat()
+        let p = BlockReschedule.planRestore(block, context: ctx, now: now)
+        XCTAssertNil(p.refusal)
+        XCTAssertEqual(p.moves.prefix(8).map { "\($0.session.dayLabel!) \(d($0.newDate))" },
+                       ["Lower C 12/26", "Lower A 12/27", "Upper A 12/30", "Lower B 12/31", "Upper B 1/1", "Lower C 1/2", "Lower A 1/3", "Upper A 1/6"])
+        XCTAssertEqual(p.moves.count, 26); XCTAssertEqual(p.changes.count, 24); XCTAssertEqual(p.moves.last.map { "\($0.session.dayLabel!) \(d($0.newDate))" }, "Lower C 1/30")
+        XCTAssertEqual([p.endBefore, p.endAfter].map { d($0!) }, ["1/28", "1/30"])
+        XCTAssertEqual(p.longestRunBefore?.days, 8); XCTAssertEqual(p.longestRunAfter?.days, 5)
+        XCTAssertEqual(try flat(), before, "the preview writes nothing")
+
+        XCTAssertEqual(try BlockReschedule.apply(p, in: ctx), 24)
+        let after = try flat(), changed = Set(before.keys).union(after.keys).filter { before[$0] != after[$0] }
+        let moved = Set(p.changes.map { $0.session.id!.uuidString })
+        XCTAssertEqual(changed, Set(moved.flatMap { ["/sessions/\($0)/date", "/sessions/\($0)/plannedDate"] }))
+        StartupBackfills.run(using: keep.last!)
+        XCTAssertEqual(try flat(), after, "a launch afterwards changes nothing")
+    }
+
+    func test_marksBlock_isAlreadyOnItsPattern() throws {
+        let (ctx, block) = try launched(mark)
+        let p = BlockReschedule.planRestore(block, context: ctx, now: now)
+        XCTAssertNil(p.refusal); XCTAssertEqual(p.moves.count, 71); XCTAssertEqual(p.changes.count, 0); XCTAssertFalse(p.isApplicable)
+        XCTAssertEqual(p.endBefore, p.endAfter); XCTAssertEqual(p.longestRunBefore, p.longestRunAfter)
+        XCTAssertThrowsError(try BlockReschedule.apply(p, in: ctx)) { XCTAssertEqual($0 as? BlockReschedule.RescheduleError, .nothingToChange) }
+    }
+
+    func test_aScheduledBlock_refusesIt() throws {
+        let (ctx, block) = try launched(angela)
+        let draft = MesoBlock(name: "Next", startDate: cal.date(from: DateComponents(year: 2027, month: 1, day: 29))!, status: .draft); ctx.insert(draft)
+        session(ctx, draft, draft.startDate, item()).programIndex = 1; try ctx.save()
+        let before = try flat(), p = BlockReschedule.planRestore(block, context: ctx, now: now)
+        guard case .nextBlockStarts(let day, let start)? = p.refusal else { return XCTFail("\(String(describing: p.refusal))") }
+        XCTAssertEqual(d(day), "1/29"); XCTAssertEqual(start, draft.startDate)
+        XCTAssertThrowsError(try BlockReschedule.apply(p, in: ctx)); XCTAssertEqual(try flat(), before)
+    }
+}
