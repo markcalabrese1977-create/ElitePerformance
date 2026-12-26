@@ -1126,6 +1126,7 @@ private struct SessionSetRowView: View {
                         .keyboardType(.decimalPad)
                         .textFieldStyle(.roundedBorder)
                         .frame(width: loadFieldWidth)
+                        .selectsAllOnFocus()
                         .disabled(isLocked)
                         .opacity(isLocked ? 0.6 : 1.0)
                     }
@@ -1144,6 +1145,7 @@ private struct SessionSetRowView: View {
                     .keyboardType(.numberPad)
                     .textFieldStyle(.roundedBorder)
                     .frame(width: repsFieldWidth)
+                    .selectsAllOnFocus()
                     .disabled(isLocked)
                     .opacity(isLocked ? 0.6 : 1.0)
                 }
@@ -1592,6 +1594,7 @@ private struct SessionSetRowView: View {
                                 .keyboardType(.decimalPad)
                                 .textFieldStyle(.roundedBorder)
                                 .frame(width: 72)
+                                .selectsAllOnFocus()
                                 .disabled(isLocked)
                                 .opacity(isLocked ? 0.6 : 1.0)
                             }
@@ -1607,6 +1610,7 @@ private struct SessionSetRowView: View {
                                 .keyboardType(.numberPad)
                                 .textFieldStyle(.roundedBorder)
                                 .frame(width: 52)
+                                .selectsAllOnFocus()
                                 .disabled(isLocked)
                                 .opacity(isLocked ? 0.6 : 1.0)
                             }

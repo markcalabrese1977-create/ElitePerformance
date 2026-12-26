@@ -1,5 +1,6 @@
 import XCTest
 import SwiftData
+import SwiftUI
 @testable import ElitePerformance
 
 /// A set is logged only when Log is tapped (or Skip). What is typed or switched on before that is a draft: no save writes it as work done,
@@ -522,5 +523,80 @@ final class DraftInputTests: XCTestCase {
         vm.commitTypedNotes(context: w.ctx)
         XCTAssertEqual(w.curl.sessionNote, "Knee felt off")
         assertNotLogged(w.bench, set: 1)
+    }
+}
+
+// MARK: - Tapping a filled Load or Reps field selects its text
+
+/// The real session screen in a window: the field that takes the keyboard is the one a tap would focus.
+@MainActor
+final class SelectOnFocusTests: BlockRescheduleTestCase {
+
+    private func screen(_ prepare: (SessionScreenViewModel) -> Void = { _ in }) throws -> UIWindow {
+        let ctx = try context()
+        let item = SessionItem(order: 1, exerciseId: "barbell_curl", targetReps: 8, targetSets: 2, targetRIR: 2, suggestedLoad: 100, repMin: 6, repMax: 10)
+        item.plannedRepsBySet = [8, 8]; item.plannedLoadsBySet = [100, 100]; item.plannedRIRsBySet = [2, 2]
+        let session = Session(date: Date(), status: .planned, weekIndex: 1, dayLabel: "Arms", items: [item])
+        ctx.insert(session); try ctx.save()
+        let vm = SessionScreenViewModel(session: session); prepare(vm)
+        let window = try show(SessionView(viewModel: vm).modelContext(ctx))
+        window.makeKey()
+        return window
+    }
+
+    private func fields(_ view: UIView) -> [UITextField] {
+        ((view as? UITextField).map { [$0] } ?? []) + view.subviews.flatMap(fields)
+    }
+
+    private func selected(_ f: UITextField) -> String {
+        f.selectedTextRange.flatMap { f.text(in: $0) } ?? ""
+    }
+
+    private func focus(_ f: UITextField) async throws {
+        XCTAssertTrue(f.becomeFirstResponder())
+        try await Task.sleep(nanoseconds: 300_000_000)
+    }
+
+    func test_loadAndReps_selectTheirTextOnFocus_soTypingReplacesIt_andALaterCursorPlacementStays() async throws {
+        let window = try screen()
+        defer { window.isHidden = true; window.rootViewController = nil }
+        try await until("the set rows") { self.fields(window).filter { $0.keyboardType == .decimalPad }.count >= 2 }
+        let load = try XCTUnwrap(fields(window).first { $0.keyboardType == .decimalPad })
+        let reps = try XCTUnwrap(fields(window).first { $0.keyboardType == .numberPad && $0.text?.isEmpty == false })
+        for (field, typed) in [(load, "355"), (reps, "6")] {
+            let shown = try XCTUnwrap(field.text); XCTAssertFalse(shown.isEmpty, "prefilled")
+            try await focus(field)
+            XCTAssertEqual(selected(field), shown, "the whole text is selected")
+
+            // A second tap puts the cursor somewhere: it stays there.
+            let end = field.endOfDocument
+            field.selectedTextRange = field.textRange(from: end, to: end)
+            try await Task.sleep(nanoseconds: 300_000_000)
+            XCTAssertEqual(selected(field), "", "not selected again while the field keeps the keyboard")
+
+            // Left and tapped again: selected again, and typing replaces the value.
+            field.resignFirstResponder(); try await Task.sleep(nanoseconds: 200_000_000)
+            try await focus(field)
+            field.insertText(typed); try await Task.sleep(nanoseconds: 200_000_000)
+            XCTAssertEqual(field.text, typed, "typing replaced \(shown)")
+            field.resignFirstResponder(); try await Task.sleep(nanoseconds: 200_000_000)
+        }
+    }
+
+    func test_aDropSetsFilledFields_selectTheirTextToo() async throws {
+        let window = try screen { vm in
+            let id = vm.exercises[0].id
+            vm.updateDropSetToggle(exerciseID: id, setIndex: 1, isOn: true)
+            vm.updateDropSetLoad(exerciseID: id, setIndex: 1, dropIndex: 0, text: "95")
+            vm.updateDropSetReps(exerciseID: id, setIndex: 1, dropIndex: 0, text: "12")
+        }
+        defer { window.isHidden = true; window.rootViewController = nil }
+        try await until("the drop fields") { self.fields(window).contains { $0.text == "95" } && self.fields(window).contains { $0.text == "12" } }
+        for text in ["95", "12"] {
+            let field = try XCTUnwrap(fields(window).first { $0.text == text })
+            try await focus(field)
+            XCTAssertEqual(selected(field), text)
+            field.resignFirstResponder(); try await Task.sleep(nanoseconds: 200_000_000)
+        }
     }
 }
