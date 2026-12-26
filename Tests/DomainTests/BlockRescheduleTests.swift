@@ -1,5 +1,6 @@
 import XCTest
 import SwiftData
+import SwiftUI
 @testable import ElitePerformance
 
 /// A Fri / Mon / Tue / Wed / Thu block from Fri Dec 11 2026, "Day 0" ... "Day 4" each week.
@@ -219,6 +220,88 @@ final class RestoreRestDaysTextTests: BlockRescheduleTestCase {
         XCTAssertEqual(RestoreRestDaysText.summary(p)[1], "The block ends Sat, Dec 26 (now Thu, Dec 24)")
         XCTAssertEqual(RestoreRestDaysText.refusalText(.nextBlockStarts(day: at(12, 26), start: at(12, 25))), "A session would land on Sat, Dec 26, and your next block starts Fri, Dec 25. Move that start later, or let this block end there.")
         b.dayGaps = nil; XCTAssertFalse(RestoreRestDaysText.isOffered(for: b), "no stored pattern, no menu item")
+    }
+}
+
+/// The real screen, its real button and the real backup service, with a backup that can't be written.
+@MainActor
+final class RestoreRestDaysBackupFailureTests: BlockRescheduleTestCase {
+
+    func test_whenTheBackupFails_nothingIsWritten_andTheLifterIsTold() async throws {
+        // The screen reads the real clock, so the block starts tomorrow: two weeks of five days in a row, without their rest days.
+        let ctx = try context(), b = block(ctx), today = cal.startOfDay(for: Date())
+        b.dayGaps = [3, 1, 1, 1, 1]
+        for n in 0..<10 {
+            let day = cal.date(byAdding: .day, value: 1 + n % 5 + 7 * (n / 5), to: today)!
+            session(ctx, b, day, week: n / 5 + 1, label: "Day \(n % 5)", item()).programIndex = n + 1
+        }
+        // A load the backup file can't hold: the real export fails, and no file is touched.
+        b.sessions[0].items[0].suggestedLoad = .infinity
+        try ctx.save()
+        let plan = BlockReschedule.planRestore(b, context: ctx)
+        XCTAssertTrue(plan.isApplicable, "there is something to move")
+        let before = try stored()
+
+        let backup = await AutoBackupService.shared.backUpBeforeMesoSeed(container: keep.last!)
+        guard case .failure = backup else { return XCTFail("the backup was meant to fail") }
+
+        var finished = false
+        let window = try show(RestoreRestDaysFlow(meso: b, onFinish: { finished = true }).modelContext(ctx))
+        defer { window.isHidden = true; window.rootViewController = nil }
+        let title = RestoreRestDaysText.confirmTitle(plan)
+        try await until("the confirm button") { self.element(title, in: window) != nil }
+        XCTAssertTrue(element(title, in: window)!.accessibilityActivate(), "tapped")
+        try await until("an answer") { finished || self.element("could not be backed up first", in: window) != nil }
+
+        XCTAssertNotNil(element("Your data could not be backed up first", in: window), "the lifter is told")
+        XCTAssertNotNil(element("Nothing has been changed.", in: window))
+        XCTAssertNotNil(element("Back up now", in: window), "and can try again")
+        XCTAssertFalse(finished, "the screen stays open")
+        XCTAssertFalse(ctx.hasChanges)
+        XCTAssertEqual(try stored(), before, "nothing was written")
+    }
+
+    /// Every session as saved, read by a context of its own.
+    private func stored() throws -> [String] {
+        try ModelContext(keep.last!).fetch(FetchDescriptor<Session>(sortBy: [SortDescriptor(\.programIndex)]))
+            .map { "\($0.programIndex ?? 0) \($0.dayLabel ?? "") \($0.date) \(String(describing: $0.plannedDate)) \($0.weekIndex) \($0.items.map(\.plannedLoadsBySet))" }
+    }
+
+    private func show(_ view: some View) throws -> UIWindow {
+        // SwiftUI builds its accessibility elements only while something is reading them, as UI tests do.
+        let lib = dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW)
+        let set = try XCTUnwrap(dlsym(lib, "_AXSSetAutomationEnabled")), get = try XCTUnwrap(dlsym(lib, "_AXSAutomationEnabled"))
+        let was = unsafeBitCast(get, to: (@convention(c) () -> Int32).self)()
+        let enable = unsafeBitCast(set, to: (@convention(c) (Int32) -> Void).self)
+        enable(1); addTeardownBlock { enable(was) }
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIHostingController(rootView: view)
+        window.windowLevel = .alert
+        window.isHidden = false
+        return window
+    }
+
+    /// The first element whose label contains `text`, in the window or a sheet over it.
+    private func element(_ text: String, in window: UIWindow) -> NSObject? {
+        var roots: [NSObject] = [], top = window.rootViewController
+        while let vc = top { roots.append(vc.view); top = vc.presentedViewController }
+        var seen = Set<ObjectIdentifier>()
+        func find(_ o: NSObject) -> NSObject? {
+            guard seen.insert(ObjectIdentifier(o)).inserted else { return nil }
+            if o.isAccessibilityElement, o.accessibilityLabel?.contains(text) == true { return o }
+            let children = (o.accessibilityElements as? [NSObject] ?? []) + ((o as? UIView)?.subviews ?? [])
+            for c in children { if let hit = find(c) { return hit } }
+            return nil
+        }
+        for r in roots.reversed() { if let hit = find(r) { return hit } }
+        return nil
+    }
+
+    private func until(_ what: String, _ done: () -> Bool) async throws {
+        for _ in 0..<250 { if done() { return }; try await Task.sleep(nanoseconds: 40_000_000) }
+        XCTFail("waited 10 s for \(what)")
+        throw CancellationError()
     }
 }
 
