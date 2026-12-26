@@ -194,11 +194,11 @@ final class RestoreRestDaysTests: BlockRescheduleTestCase {
     func test_thePattern_inWords() throws {
         let ctx = try context()
         XCTAssertEqual(BlockReschedule.patternText(program(ctx).0), "Day 0, 2 rest days, then four days in a row")
-        func t(_ g: [Int]) -> String { BlockReschedule.patternText(gaps: g, names: [0: "Push", 1: "Pull", 2: "Legs"]) }
+        func t(_ g: [Int]) -> String { BlockReschedule.patternText(gaps: g, names: ["Push", "Pull", "Legs"]) }
         XCTAssertEqual(t([1, 1, 1, 1, 1, 2]), "Six days in a row, then 1 rest day")
         XCTAssertEqual(t([1, 2, 1, 3]), "Two days in a row, 1 rest day, two days in a row, then 2 rest days")
         XCTAssertEqual(t([2, 2, 3]), "Push, 1 rest day, Pull, 1 rest day, Legs, then 2 rest days")
-        XCTAssertEqual(t([1, 1, 1, 1, 1, 1, 1]), "Seven days in a row"); XCTAssertEqual(t([7]), "Push, then 6 rest days")
+        XCTAssertEqual(t([1, 1, 1, 1, 1, 1, 1]), "Seven days in a row, no rest days"); XCTAssertEqual(t([7]), "Push, then 6 rest days")
     }
 }
 
@@ -266,8 +266,111 @@ final class RestoreRestDaysBackupFailureTests: BlockRescheduleTestCase {
         try ModelContext(keep.last!).fetch(FetchDescriptor<Session>(sortBy: [SortDescriptor(\.programIndex)]))
             .map { "\($0.programIndex ?? 0) \($0.dayLabel ?? "") \($0.date) \(String(describing: $0.plannedDate)) \($0.weekIndex) \($0.items.map(\.plannedLoadsBySet))" }
     }
+}
 
-    private func show(_ view: some View) throws -> UIWindow {
+// MARK: - The pattern editor
+
+@MainActor
+final class RestPatternEditorTests: BlockRescheduleTestCase {
+
+    func day(_ name: String, _ sets: [MuscleGroup: Double]) -> RestPatternSuggestion.Day { .init(name: name, sets: sets) }
+
+    func test_suggest_restsOnlyWhereTheSameHalf_andHalfTheWork_areShared() {
+        let quads = day("Quads", [.quads: 10]), half = day("Half", [.quads: 5, .hamstrings: 5]), less = day("Less", [.quads: 4.9, .hamstrings: 5.1])
+        let chest = day("Chest", [.chest: 10]), back = day("Back", [.back: 10])
+        func gaps(_ d: RestPatternSuggestion.Day...) -> [Int] { RestPatternSuggestion.suggest(d).gaps }
+        XCTAssertEqual(gaps(quads, half, chest), [2, 1, 1], "half is enough")
+        XCTAssertEqual(gaps(quads, less, chest), [1, 1, 1], "49% isn't")
+        XCTAssertEqual(gaps(half, chest, quads), [1, 1, 2], "the last day and the first are neighbours too")
+        XCTAssertEqual(gaps(chest, back, quads), [1, 1, 1], "same half, different muscles")
+        // A full-body day trains neither half most, so nothing is suggested around it, however much is shared.
+        let full = day("Full", [.quads: 5, .chest: 5])
+        let s = RestPatternSuggestion.suggest([full, full])
+        XCTAssertEqual(s.gaps, [1, 1]); XCTAssertEqual(s.reasons.first, "Full trains both halves of the body, so no rest day is suggested around it.")
+        XCTAssertEqual(RestPatternSuggestion.suggest([day("Core", [:]), quads]).reasons, ["Core has no exercises with a known muscle, so no rest day is suggested around it."])
+    }
+
+    func test_suggest_countsCoreForNeitherHalf() {
+        var a = RestPatternSuggestion.Day(name: "A")
+        a.credit([.abs: 1, .lowerBack: 0.5], sets: 20); XCTAssertNil(a.region)
+        a.credit([.adductors: 1], sets: 3); XCTAssertEqual(a.region, .lower)
+    }
+
+    /// Two lower days with an upper one between: Legs 1, Push, Legs 2.
+    func legs(_ ctx: ModelContext, from first: Date? = nil) -> (MesoBlock, [Session]) {
+        let b = block(ctx); b.dayGaps = [2, 2, 3]
+        var all: [Session] = []
+        for n in 0..<6 {
+            let s = session(ctx, b, cal.date(byAdding: .day, value: [0, 2, 4][n % 3] + 7 * (n / 3), to: first ?? at(12, 14))!, week: n / 3 + 1,
+                            label: ["Legs 1", "Push", "Legs 2"][n % 3], item(id: ["leg_extension", "bench_press", "leg_extension"][n % 3]))
+            s.programIndex = n + 1; all.append(s)
+        }
+        return (b, all)
+    }
+
+    func test_suggest_ignoresSessionsTheLifterAdded_andUsesACustomExercisesGroup() throws {
+        let ctx = try context(); let (b, s) = legs(ctx)
+        // An added chest day under the name of a program day would tip it to the upper body if it counted.
+        let extra = session(ctx, b, at(12, 15), week: 1, label: "Legs 2", item(id: "bench_press")); extra.items[0].targetSets = 40
+        XCTAssertEqual(RestPatternSuggestion.suggest(for: b, context: ctx)?.gaps, [1, 1, 2])
+        let custom = CustomExercise(id: "custom_x", name: "My lift", primaryMuscleRaw: MuscleGroup.chest.rawValue, isCompound: nil); ctx.insert(custom)
+        for x in s where x.dayLabel == "Legs 2" { x.items[0].exerciseId = "custom_x" }
+        XCTAssertEqual(RestPatternSuggestion.suggest(for: b, context: ctx)?.gaps, [1, 2, 1], "an unmapped custom counts for its group")
+        b.dayGaps = nil; XCTAssertNil(RestPatternSuggestion.suggest(for: b, context: ctx))
+    }
+
+    func test_anEditedPattern_isPreviewed_thenStoredWithTheDates_orNotAtAll() throws {
+        let ctx = try context(); let (b, s) = legs(ctx); try ctx.save()
+        let p = BlockReschedule.planRestore(b, gaps: [1, 1, 2], context: ctx, now: at(12, 14, 9)), before = days(s)
+        XCTAssertEqual(new(p), ["12/14", "12/15", "12/16", "12/18", "12/19", "12/20"]); XCTAssertEqual(p.pattern, [1, 1, 2])
+        XCTAssertEqual(b.dayGaps, [2, 2, 3]); XCTAssertFalse(ctx.hasChanges, "a preview writes nothing")
+        for hooks in [SessionItemEditService.ApplyHooks(forceVerificationFailure: true), .init(forceSaveFailure: true)] {
+            XCTAssertThrowsError(try BlockReschedule.apply(p, in: ctx, hooks: hooks))
+            XCTAssertEqual(b.dayGaps, [2, 2, 3], "put back with the dates"); XCTAssertEqual(days(s), before); XCTAssertFalse(ctx.hasChanges)
+        }
+        XCTAssertEqual(try BlockReschedule.apply(p, in: ctx), 5)
+        let stored = try XCTUnwrap(ModelContext(keep.last!).fetch(FetchDescriptor<MesoBlock>()).first)
+        XCTAssertEqual(stored.dayGaps, [1, 1, 2]); XCTAssertEqual(days(s), new(p))
+        XCTAssertFalse(BlockReschedule.planRestore(b, gaps: [1, 1, 2], context: ctx, now: at(12, 14, 9)).isApplicable, "done once, nothing is left")
+        for bad in [[1, 1], [0, 1, 2]] { XCTAssertEqual(BlockReschedule.planRestore(b, gaps: bad, context: ctx, now: at(12, 14, 9)).refusal, .noPattern) }
+    }
+
+    func test_aPatternThatMovesNoSession_isStillSaved() throws {
+        let ctx = try context(); let (b, s) = legs(ctx)
+        for x in s.prefix(5) { x.status = .completed }; try ctx.save()                  // one session left: no gap to change
+        let p = BlockReschedule.planRestore(b, gaps: [1, 1, 2], context: ctx, now: at(12, 23, 9))
+        XCTAssertTrue(p.isApplicable); XCTAssertEqual(RestoreRestDaysText.confirmTitle(p), "Back up and save the pattern")
+        XCTAssertEqual(RestoreRestDaysText.summary(p).first, "No session moves"); XCTAssertEqual(RestoreRestDaysText.summary(p).last, "The new rest pattern is saved to this block")
+        XCTAssertEqual(try BlockReschedule.apply(p, in: ctx), 0); XCTAssertEqual(b.dayGaps, [1, 1, 2])
+    }
+
+    func test_theWords() {
+        XCTAssertEqual((0...2).map(RestoreRestDaysText.rest), ["No rest day after", "1 rest day after", "2 rest days after"])
+        XCTAssertNil(RestoreRestDaysText.weekdayNote([3, 1, 1, 1, 1]))
+        XCTAssertEqual(RestoreRestDaysText.weekdayNote([1, 1, 1, 1, 2]), "This pattern repeats every 6 days, not 7, so your training days will stop falling on the same weekdays.")
+    }
+
+    /// The real screen: Suggest fills in the pattern, says why and updates the preview, and writes nothing.
+    func test_theScreen_suggestUpdatesThePreview_andWritesNothing() async throws {
+        let ctx = try context(), (b, s) = legs(ctx, from: cal.startOfDay(for: Date())); try ctx.save()
+        let before = days(s)
+        let window = try show(RestoreRestDaysFlow(meso: b, onFinish: {}).modelContext(ctx))
+        defer { window.isHidden = true; window.rootViewController = nil }
+        try await until("the editor") { self.element("Suggest", in: window) != nil }
+        XCTAssertNotNil(element("Legs 1, 1 rest day, Push, 1 rest day, Legs 2, then 2 rest days", in: window))
+        XCTAssertNil(element("Back up and", in: window), "nothing to confirm yet")
+        XCTAssertTrue(element("Suggest", in: window)!.accessibilityActivate(), "tapped")
+        try await until("the confirm button") { self.element("Back up and move 5 sessions", in: window) != nil }
+        XCTAssertNotNil(element("Three days in a row, then 1 rest day", in: window))
+        XCTAssertNotNil(element("This pattern repeats every 4 days, not 7", in: window))
+        XCTAssertEqual(b.dayGaps, [2, 2, 3]); XCTAssertEqual(days(s), before); XCTAssertFalse(ctx.hasChanges)
+    }
+}
+
+/// Showing a real screen and finding what it says.
+extension BlockRescheduleTestCase {
+
+    func show(_ view: some View) throws -> UIWindow {
         // SwiftUI builds its accessibility elements only while something is reading them, as UI tests do.
         let lib = dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW)
         let set = try XCTUnwrap(dlsym(lib, "_AXSSetAutomationEnabled")), get = try XCTUnwrap(dlsym(lib, "_AXSAutomationEnabled"))
@@ -283,7 +386,7 @@ final class RestoreRestDaysBackupFailureTests: BlockRescheduleTestCase {
     }
 
     /// The first element whose label contains `text`, in the window or a sheet over it.
-    private func element(_ text: String, in window: UIWindow) -> NSObject? {
+    func element(_ text: String, in window: UIWindow) -> NSObject? {
         var roots: [NSObject] = [], top = window.rootViewController
         while let vc = top { roots.append(vc.view); top = vc.presentedViewController }
         var seen = Set<ObjectIdentifier>()
@@ -298,7 +401,7 @@ final class RestoreRestDaysBackupFailureTests: BlockRescheduleTestCase {
         return nil
     }
 
-    private func until(_ what: String, _ done: () -> Bool) async throws {
+    func until(_ what: String, _ done: @escaping () -> Bool) async throws {
         for _ in 0..<250 { if done() { return }; try await Task.sleep(nanoseconds: 40_000_000) }
         XCTFail("waited 10 s for \(what)")
         throw CancellationError()
@@ -369,6 +472,50 @@ final class RestoreRestDaysRealBackupTests: BlockRescheduleTestCase {
         XCTAssertNil(p.refusal); XCTAssertEqual(p.moves.count, 71); XCTAssertEqual(p.changes.count, 0); XCTAssertFalse(p.isApplicable)
         XCTAssertEqual(p.endBefore, p.endAfter); XCTAssertEqual(p.longestRunBefore, p.longestRunAfter)
         XCTAssertThrowsError(try BlockReschedule.apply(p, in: ctx)) { XCTAssertEqual($0 as? BlockReschedule.RescheduleError, .nothingToChange) }
+    }
+
+    func test_angela_suggest_restsOnlyAfterLowerC_andTheScheduleKeepsLowerAndUpperDaysApart() throws {
+        let (ctx, block) = try launched(angela), before = try flat()
+        let s = try XCTUnwrap(RestPatternSuggestion.suggest(for: block, context: ctx))
+        XCTAssertEqual(BlockReschedule.dayNames(block), ["Lower A", "Upper A", "Lower B", "Upper B", "Lower C"])
+        XCTAssertEqual(s.gaps, [1, 1, 1, 1, 2])
+        XCTAssertEqual(s.reasons, ["Lower C, then Lower A: both lower body, and about 88% of their muscle work is the same, so 1 rest day between them.",
+                                   "The other neighbouring days train different halves of the body, so no rest day."])
+        let p = BlockReschedule.planRestore(block, gaps: s.gaps, context: ctx, now: now)
+        XCTAssertNil(p.refusal); XCTAssertEqual(p.moves.count, 26)
+        XCTAssertEqual(p.moves.prefix(7).map { "\($0.session.dayLabel!) \(d($0.newDate))" },
+                       ["Lower C 12/26", "Lower A 12/28", "Upper A 12/29", "Lower B 12/30", "Upper B 12/31", "Lower C 1/1", "Lower A 1/3"])
+        XCTAssertEqual(try flat(), before, "suggesting and previewing write nothing"); XCTAssertFalse(ctx.hasChanges)
+
+        XCTAssertEqual(try BlockReschedule.apply(p, in: ctx), p.changes.count)
+        assertNoTwoOfAKind(block)
+        let after = try flat(), changed = Set(before.keys).union(after.keys).filter { before[$0] != after[$0] }
+        let pattern = changed.filter { $0.contains("/dayGaps/") }, dates = Set(p.changes.flatMap { ["/sessions/\($0.session.id!.uuidString)/date", "/sessions/\($0.session.id!.uuidString)/plannedDate"] })
+        XCTAssertEqual(changed.subtracting(pattern), dates, "only dates")
+        XCTAssertEqual(pattern.sorted().map { "\(before[$0]!)>\(after[$0]!)" }, ["3>1", "1>2"], "and the pattern")
+        StartupBackfills.run(using: keep.last!)
+        XCTAssertEqual(try flat(), after, "a launch keeps the edited pattern")
+    }
+
+    /// Lower and upper alternate over the whole block, sessions already done included.
+    func assertNoTwoOfAKind(_ block: MesoBlock, file: StaticString = #filePath, line: UInt = #line) {
+        let all = block.sessions.filter { $0.programIndex != nil }.sorted { $0.date < $1.date }
+        for (a, b) in zip(all, all.dropFirst()) where a.dayLabel!.prefix(5) == b.dayLabel!.prefix(5) {
+            XCTAssertGreaterThan(cal.dateComponents([.day], from: cal.startOfDay(for: a.date), to: cal.startOfDay(for: b.date)).day!, 1,
+                                 "\(a.dayLabel!) \(d(a.date)), \(b.dayLabel!) \(d(b.date))", file: file, line: line)
+        }
+    }
+
+    func test_mark_suggest_hasNoRestDays_andHisOwnPatternMovesNothing() throws {
+        let (ctx, block) = try launched(mark)
+        XCTAssertEqual(block.dayGaps, [1, 1, 1, 1, 1, 2])
+        let s = try XCTUnwrap(RestPatternSuggestion.suggest(for: block, context: ctx))
+        XCTAssertEqual(s.gaps, [1, 1, 1, 1, 1, 1])
+        XCTAssertEqual(s.reasons, ["Pull A, then Push B: both upper body, but only about 30% of their muscle work is the same, so no rest day.",
+                                   "Pull B, then Push A: both upper body, but only about 27% of their muscle work is the same, so no rest day.",
+                                   "The other neighbouring days train different halves of the body, so no rest day."])
+        let p = BlockReschedule.planRestore(block, gaps: block.dayGaps, context: ctx, now: now)
+        XCTAssertNil(p.refusal); XCTAssertEqual(p.moves.count, 71); XCTAssertEqual(p.changes.count, 0); XCTAssertNil(p.pattern); XCTAssertFalse(p.isApplicable)
     }
 
     func test_aScheduledBlock_refusesIt() throws {

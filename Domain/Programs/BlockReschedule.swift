@@ -4,7 +4,7 @@ import SwiftData
 /// Moving a block's remaining sessions together: a plan for the preview (nothing is written), then `apply`, which plans again, writes,
 /// verifies and saves once, or puts every date back.
 ///
-/// Only dates change (`date`, and `plannedDate` when it was set). Week numbers, program order, loads, exercises and logged work stay as they are.
+/// Only dates change (`date`, and `plannedDate` when it was set), and the block's rest pattern when the lifter edited it. Week numbers, program order, loads, exercises and logged work stay as they are.
 /// Only unstarted sessions move: planned, not skipped, nothing logged.
 enum BlockReschedule {
 
@@ -49,7 +49,8 @@ enum BlockReschedule {
 
     enum Kind {
         case shift(Session, days: Int)
-        case restore(MesoBlock)
+        /// `gaps`: the pattern to lay out and store; nil lays out the stored one.
+        case restore(MesoBlock, gaps: [Int]?)
     }
 
     struct Plan {
@@ -63,9 +64,11 @@ enum BlockReschedule {
         let endAfter: Date?
         let longestRunBefore: Run?
         let longestRunAfter: Run?
+        /// The rest pattern the plan stores on the block; nil when the block keeps the one it has.
+        var pattern: [Int]? = nil
 
         var changes: [Move] { moves.filter(\.changes) }
-        var isApplicable: Bool { refusal == nil && !changes.isEmpty }
+        var isApplicable: Bool { refusal == nil && (!changes.isEmpty || pattern != nil) }
     }
 
     // MARK: Plan (no writes)
@@ -152,7 +155,7 @@ enum BlockReschedule {
     private static func replan(_ p: Plan, context: ModelContext, calendar: Calendar) -> Plan {
         switch p.kind {
         case .shift(let session, let days): return planShift(session, days: days, context: context, now: p.now, calendar: calendar)
-        case .restore(let meso): return planRestore(meso, context: context, now: p.now, calendar: calendar)
+        case .restore(let meso, let gaps): return planRestore(meso, gaps: gaps, context: context, now: p.now, calendar: calendar)
         }
     }
 
@@ -168,10 +171,11 @@ enum BlockReschedule {
         let live = replan(plan, context: context, calendar: calendar)
         if let r = live.refusal { throw RescheduleError.refused(r) }
         guard live.moves.map({ $0.session.persistentModelID }) == plan.moves.map({ $0.session.persistentModelID }),
-              live.moves.map(\.oldDate) == plan.moves.map(\.oldDate), live.moves.map(\.newDate) == plan.moves.map(\.newDate)
+              live.moves.map(\.oldDate) == plan.moves.map(\.oldDate), live.moves.map(\.newDate) == plan.moves.map(\.newDate),
+              live.pattern == plan.pattern
         else { throw RescheduleError.planStale }
         let changes = live.changes
-        guard !changes.isEmpty, let meso = live.meso else { throw RescheduleError.nothingToChange }
+        guard live.isApplicable, let meso = live.meso else { throw RescheduleError.nothingToChange }
         // Edits already pending belong to someone else: save them first, so a rollback undoes only this.
         if context.hasChanges { try context.save() }
 
@@ -185,10 +189,13 @@ enum BlockReschedule {
         let chainsBefore = keepsOrder ? chains() : []
 
         let before = changes.map { (session: $0.session, date: $0.session.date, planned: $0.session.plannedDate) }
+        let patternBefore = meso.dayGaps
         func putBack() {
+            meso.dayGaps = patternBefore
             for b in before { b.session.date = b.date; b.session.plannedDate = b.planned }
             context.rollback()
         }
+        if let pattern = live.pattern { meso.dayGaps = pattern }
         for m in changes {
             m.session.date = m.newDate
             if m.session.plannedDate != nil { m.session.plannedDate = m.newDate }       // unknown stays unknown

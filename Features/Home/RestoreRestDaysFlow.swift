@@ -4,10 +4,20 @@ import SwiftData
 /// Text for the "Restore rest days" screen. Pure, so the tests read the same strings the screen shows.
 enum RestoreRestDaysText {
     static let title = "Restore rest days"
-    static let footer = "Only dates change: loads, weeks, exercises and logged work stay as they are. A backup is made first."
+    static let footer = "Only dates and this rest pattern change: loads, weeks, exercises and logged work stay as they are. A backup is made first."
     static let nothingToChange = "Your sessions already have their rest days, so there's nothing to move."
 
     /// The menu item is there only for a block that knows its rest pattern.
+    static let suggestTitle = "Suggest"
+    static let editorFooter = "Suggest fills in a rest day only where two neighbouring days train mostly the same muscles. Add more if you want them. Nothing changes until you confirm."
+    static func rest(_ days: Int) -> String { days == 0 ? "No rest day after" : "\(days) rest day\(days == 1 ? "" : "s") after" }
+
+    /// A pattern that isn't whole weeks long moves on through the week; nil for one that stays put.
+    static func weekdayNote(_ gaps: [Int]) -> String? {
+        let days = gaps.reduce(0, +)
+        return days % 7 == 0 ? nil : "This pattern repeats every \(days) days, not 7, so your training days will stop falling on the same weekdays."
+    }
+
     static func isOffered(for block: MesoBlock?) -> Bool { block?.dayGaps != nil }
 
     static func day(_ d: Date) -> String { d.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day()) }
@@ -26,7 +36,7 @@ enum RestoreRestDaysText {
     }
 
     static func summary(_ plan: BlockReschedule.Plan) -> [String] {
-        var lines = ["\(plan.changes.count) of \(sessions(plan.moves.count)) move\(plan.changes.count == 1 ? "s" : "")"]
+        var lines = plan.changes.isEmpty ? ["No session moves"] : ["\(plan.changes.count) of \(sessions(plan.moves.count)) move\(plan.changes.count == 1 ? "s" : "")"]
         if let before = plan.endBefore, let after = plan.endAfter {
             lines.append(before == after ? "The block still ends \(day(after))" : "The block ends \(day(after)) (now \(day(before)))")
         }
@@ -34,6 +44,7 @@ enum RestoreRestDaysText {
             let now = plan.longestRunBefore.map { $0.days == run.days ? "" : " (now \($0.days))" } ?? ""
             lines.append("Longest run of training days: \(run.days)\(now), \(day(run.first)) to \(day(run.last))")
         }
+        if plan.pattern != nil { lines.append("The new rest pattern is saved to this block") }
         return lines
     }
 
@@ -43,7 +54,9 @@ enum RestoreRestDaysText {
         return m.changes ? "\(name)  \(day(m.oldDate)) → \(day(m.newDate))" : "\(name)  \(day(m.oldDate)) (stays)"
     }
 
-    static func confirmTitle(_ plan: BlockReschedule.Plan) -> String { "Back up and move \(sessions(plan.changes.count))" }
+    static func confirmTitle(_ plan: BlockReschedule.Plan) -> String {
+        plan.changes.isEmpty ? "Back up and save the pattern" : "Back up and move \(sessions(plan.changes.count))"
+    }
 
     static func refusalText(_ r: BlockReschedule.Refusal) -> String {
         switch r {
@@ -74,19 +87,21 @@ struct RestoreRestDaysFlow: View {
     let onFinish: () -> Void
 
     @State private var plan: BlockReschedule.Plan?
+    /// The pattern as edited here; the block keeps its own until the lifter confirms.
+    @State private var gaps: [Int] = []
+    @State private var suggestion: RestPatternSuggestion.Suggestion?
     @State private var errorMessage: String?
     @StateObject private var seedGuard = SeedBackupGuard()
 
     var body: some View {
         NavigationStack {
             Form {
-                if let pattern = BlockReschedule.patternText(meso) {
-                    Section("This block's pattern") { Text(pattern) }
-                }
+                if let names = BlockReschedule.dayNames(meso), names.count == gaps.count { editor(names) }
                 if let plan { preview(plan) }
                 if let errorMessage { Section { Text(errorMessage).foregroundStyle(.red).font(.callout) } }
             }
-            .onAppear { if plan == nil { refresh() } }
+            .onAppear { if plan == nil { gaps = meso.dayGaps ?? []; refresh() } }
+            .onChange(of: gaps) { refresh() }
             .seedBackupGuard(seedGuard)
             .navigationTitle(RestoreRestDaysText.title)
             .navigationBarTitleDisplayMode(.inline)
@@ -106,11 +121,42 @@ struct RestoreRestDaysFlow: View {
         }
     }
 
+    /// "Rest days after" each training day, and why the suggestion is what it is while it is the one shown.
+    @ViewBuilder
+    private func editor(_ names: [String]) -> some View {
+        Section {
+            ForEach(names.indices, id: \.self) { n in
+                // 0 to 3; a block that already rests longer after a day keeps that within reach.
+                Stepper(value: Binding(get: { gaps[n] - 1 }, set: { gaps[n] = $0 + 1 }), in: 0...max(3, (meso.dayGaps?[n] ?? 1) - 1)) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(names[n])
+                        Text(RestoreRestDaysText.rest(gaps[n] - 1)).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            Button(RestoreRestDaysText.suggestTitle) {
+                suggestion = RestPatternSuggestion.suggest(for: meso, context: modelContext)
+                if let suggestion { gaps = suggestion.gaps }
+            }
+        } header: {
+            Text("Rest days after each day")
+        } footer: {
+            Text(RestoreRestDaysText.editorFooter)
+        }
+        Section("The pattern") {
+            Text(BlockReschedule.patternText(gaps: gaps, names: names))
+            if let note = RestoreRestDaysText.weekdayNote(gaps) { Text(note).font(.callout).foregroundStyle(.orange) }
+        }
+        if let suggestion, suggestion.gaps == gaps {
+            Section("Why this suggestion") { ForEach(suggestion.reasons, id: \.self) { Text($0).font(.callout) } }
+        }
+    }
+
     @ViewBuilder
     private func preview(_ plan: BlockReschedule.Plan) -> some View {
         if let refusal = plan.refusal {
             Section { Text(RestoreRestDaysText.refusalText(refusal)).foregroundStyle(.secondary) }
-        } else if plan.changes.isEmpty {
+        } else if !plan.isApplicable {
             Section { Text(RestoreRestDaysText.nothingToChange).foregroundStyle(.secondary) }
         } else {
             Section {
@@ -130,7 +176,7 @@ struct RestoreRestDaysFlow: View {
         }
     }
 
-    private func refresh() { plan = BlockReschedule.planRestore(meso, context: modelContext) }
+    private func refresh() { plan = BlockReschedule.planRestore(meso, gaps: gaps.isEmpty ? nil : gaps, context: modelContext) }
 
     /// A verified backup first; if it fails nothing is changed (see SeedBackupGuard).
     private func confirm(_ plan: BlockReschedule.Plan) {

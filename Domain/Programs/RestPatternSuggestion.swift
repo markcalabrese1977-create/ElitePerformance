@@ -1,0 +1,88 @@
+import Foundation
+import SwiftData
+
+/// A starting point for a block's rest pattern, for the lifter to look at and confirm: nothing here writes anything.
+///
+/// One rest day goes between two neighbouring training days (the last and the first included) only when both train the same half of the
+/// body AND about half or more of their muscle work is the same. Everything else gets none: how much rest a lifter wants for its own
+/// sake is theirs to add.
+enum RestPatternSuggestion {
+
+    struct Suggestion: Equatable {
+        let gaps: [Int]
+        /// Why, one sentence a line.
+        let reasons: [String]
+    }
+
+    enum Region: String { case upper, lower }
+
+    /// "About half or more" of the muscle work.
+    static let sharedWork = 50
+
+    /// One training day: its planned sets credited to each muscle by share.
+    struct Day {
+        let name: String
+        var sets: [MuscleGroup: Double] = [:]
+
+        /// Core and lower back work belongs to neither half.
+        mutating func credit(_ shares: [FineMuscle: Double], sets count: Double) {
+            for (m, share) in shares where m != .abs && m != .lowerBack { sets[m.coarseParent, default: 0] += share * count }
+        }
+
+        var total: Double { sets.values.reduce(0, +) }
+
+        /// The half that gets at least two thirds of the work; nil for a day that trains both, or nothing known.
+        var region: Region? {
+            guard total > 0 else { return nil }
+            let lower = sets.filter { [.quads, .hamstrings, .glutes, .calves].contains($0.key) }.values.reduce(0, +) / total
+            return lower >= 2.0 / 3 ? .lower : lower <= 1.0 / 3 ? .upper : nil
+        }
+
+        /// The share of the two days' work that falls on the same muscles, in whole percent.
+        func shared(with other: Day) -> Int {
+            guard total > 0, other.total > 0 else { return 0 }
+            return Int((sets.reduce(0) { $0 + min($1.value / total, (other.sets[$1.key] ?? 0) / other.total) } * 100).rounded())
+        }
+    }
+
+    static func suggest(_ days: [Day]) -> Suggestion {
+        var gaps: [Int] = [], reasons: [String] = [], different = false
+        for i in days.indices {
+            let a = days[i], b = days[(i + 1) % days.count], work = a.shared(with: b)
+            let rests = a.region != nil && a.region == b.region && work >= sharedWork
+            gaps.append(rests ? 2 : 1)
+            guard let half = a.region, b.region != nil else { continue }       // said below, once a day
+            guard half == b.region else { different = true; continue }
+            reasons.append("\(a.name), then \(b.name): both \(half.rawValue) body, " + (rests
+                ? "and about \(work)% of their muscle work is the same, so 1 rest day between them."
+                : "but only about \(work)% of their muscle work is the same, so no rest day."))
+        }
+        if different { reasons.append("\(reasons.isEmpty ? "Neighbouring days" : "The other neighbouring days") train different halves of the body, so no rest day.") }
+        for d in days where d.region == nil {
+            reasons.append(d.total > 0 ? "\(d.name) trains both halves of the body, so no rest day is suggested around it."
+                                       : "\(d.name) has no exercises with a known muscle, so no rest day is suggested around it.")
+        }
+        return Suggestion(gaps: gaps, reasons: reasons)
+    }
+
+    /// For `meso`, from the program sessions still to be done (all of a day's, when none of that day is left). Sessions the lifter added
+    /// have no place in the program and don't count. nil when the block has no pattern its sessions fit.
+    static func suggest(for meso: MesoBlock, context: ModelContext) -> Suggestion? {
+        guard let count = meso.dayGaps?.count, let names = BlockReschedule.dayNames(meso) else { return nil }
+        let program = BlockReschedule.program(of: meso)
+        guard let slots = BlockReschedule.slots(of: program, days: count) else { return nil }
+        let customs = (try? context.fetch(FetchDescriptor<CustomExercise>())) ?? []
+        let mapped = MuscleVolume.customShares(from: customs)
+        // An unmapped custom still says which group it trains.
+        let coarse = Dictionary(customs.map { ($0.id, MuscleGroup(rawValue: $0.primaryMuscleRaw).flatMap(FineMuscle.primary(forCoarse:))) }, uniquingKeysWith: { a, _ in a })
+        return suggest((0..<count).map { n in
+            let all = program.indices.filter { slots[$0] == n }.map { program[$0] }, left = all.filter(BlockReschedule.isUnstarted)
+            var day = Day(name: names[n])
+            for i in (left.isEmpty ? all : left).flatMap(\.items) {
+                let shares = ExerciseMuscleShares.shares(for: i.exerciseId) ?? mapped[i.exerciseId] ?? (coarse[i.exerciseId] ?? nil).map { [$0: 1.0] }
+                if let shares { day.credit(shares, sets: Double(i.targetSets)) }
+            }
+            return day
+        })
+    }
+}

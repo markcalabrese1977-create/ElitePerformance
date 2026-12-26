@@ -2,7 +2,7 @@ import Foundation
 import SwiftData
 
 /// "Restore rest days": the block's remaining sessions laid out again, in program order, with the rest pattern stored on the block
-/// (`MesoBlock.dayGaps`).
+/// (`MesoBlock.dayGaps`), or with one the lifter edited, which is then stored.
 ///
 /// - It starts on the day of the next unstarted session, or today when that day has passed: that day is the plan the lifter already has,
 ///   so nothing is pulled forward and the first session doesn't jump.
@@ -12,11 +12,17 @@ import SwiftData
 /// - A session the lifter added isn't part of the pattern and keeps its date. A day that is already taken is stepped over.
 extension BlockReschedule {
 
-    static func planRestore(_ meso: MesoBlock, context: ModelContext, now: Date = Date(), calendar: Calendar = .current) -> Plan {
-        func result(_ moves: [Move], _ r: Refusal?) -> Plan { plan(.restore(meso), meso, moves, refusal: r, context: context, now: now, calendar: calendar) }
+    static func planRestore(_ meso: MesoBlock, gaps edited: [Int]? = nil, context: ModelContext, now: Date = Date(), calendar: Calendar = .current) -> Plan {
+        func result(_ moves: [Move], _ r: Refusal?) -> Plan {
+            var p = plan(.restore(meso, gaps: edited), meso, moves, refusal: r, context: context, now: now, calendar: calendar)
+            if let edited, edited != meso.dayGaps { p.pattern = edited }
+            return p
+        }
         let today = calendar.startOfDay(for: now)
-        let program = meso.sessions.filter { $0.programIndex != nil }.sorted(by: programOrder)
-        guard let gaps = meso.dayGaps, let slots = slots(of: program, days: gaps.count) else { return result([], .noPattern) }
+        let program = program(of: meso)
+        guard let stored = meso.dayGaps, (edited ?? stored).count == stored.count, let slots = slots(of: program, days: stored.count) else { return result([], .noPattern) }
+        let gaps = edited ?? stored
+        guard gaps.allSatisfy({ $0 > 0 }) else { return result([], .noPattern) }
 
         let missed = Set(SessionItemEditService.overdueSessions(in: meso.sessions, now: now, calendar: calendar).map(\.persistentModelID))
         let remaining = program.indices.filter { i in
@@ -49,6 +55,9 @@ extension BlockReschedule {
         return result(moves, nil)
     }
 
+    /// The sessions of the program itself, in its order; one the lifter added has no place in it.
+    static func program(of meso: MesoBlock) -> [Session] { meso.sessions.filter { $0.programIndex != nil }.sorted(by: programOrder) }
+
     /// Week by week: a maintenance block numbers its days again every week.
     static func programOrder(_ a: Session, _ b: Session) -> Bool {
         (a.weekIndex, a.programIndex ?? 0, a.date) < (b.weekIndex, b.programIndex ?? 0, b.date)
@@ -79,23 +88,28 @@ extension BlockReschedule {
 
     /// "Lower A, 2 rest days, then four days in a row". nil without a stored pattern, or when the sessions don't fit it.
     static func patternText(_ meso: MesoBlock) -> String? {
-        let program = meso.sessions.filter { $0.programIndex != nil }.sorted(by: programOrder)
-        guard let gaps = meso.dayGaps, let slots = slots(of: program, days: gaps.count) else { return nil }
-        var names: [Int: String] = [:]
-        for (s, n) in zip(program, slots) where names[n] == nil { names[n] = s.dayLabel }
+        guard let gaps = meso.dayGaps, let names = dayNames(meso) else { return nil }
         return patternText(gaps: gaps, names: names)
     }
 
-    static func patternText(gaps: [Int], names: [Int: String]) -> String {
+    /// The name of each of the pattern's training days, in order.
+    static func dayNames(_ meso: MesoBlock) -> [String]? {
+        let program = program(of: meso)
+        guard let days = meso.dayGaps?.count, let slots = slots(of: program, days: days) else { return nil }
+        return (0..<days).map { n in program.indices.first { slots[$0] == n && program[$0].dayLabel != nil }.flatMap { program[$0].dayLabel } ?? "Day \(n + 1)" }
+    }
+
+    static func patternText(gaps: [Int], names: [String]) -> String {
         let words = ["zero", "one", "two", "three", "four", "five", "six", "seven"]
         var parts: [String] = [], first = 0
         for i in gaps.indices where gaps[i] > 1 || i == gaps.count - 1 {
             let run = i - first + 1
-            parts.append(run == 1 ? names[first] ?? "one day" : "\(words.indices.contains(run) ? words[run] : "\(run)") days in a row")
+            parts.append(run == 1 ? names.indices.contains(first) ? names[first] : "one day" : "\(words.indices.contains(run) ? words[run] : "\(run)") days in a row")
             if gaps[i] > 1 { parts.append("\(gaps[i] - 1) rest day\(gaps[i] == 2 ? "" : "s")") }
             first = i + 1
         }
-        if parts.count > 1 { parts[parts.count - 1] = "then " + parts[parts.count - 1] }
+        if !gaps.contains(where: { $0 > 1 }) { parts.append("no rest days") }
+        else if parts.count > 1 { parts[parts.count - 1] = "then " + parts[parts.count - 1] }
         let text = parts.joined(separator: ", ")
         return text.prefix(1).uppercased() + text.dropFirst()
     }
