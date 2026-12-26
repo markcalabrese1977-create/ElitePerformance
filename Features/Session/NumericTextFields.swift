@@ -61,3 +61,25 @@ struct DoubleTextField: View {
         .textFieldStyle(.roundedBorder)
     }
 }
+
+/// A filled Load or Reps field on the session screen: the tap that gives it the keyboard selects its text, so typing replaces it.
+/// Only that tap. While the field keeps the keyboard, another tap places the cursor as usual.
+private struct SelectsAllOnFocus: ViewModifier {
+    @FocusState private var focused: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .focused($focused)
+            .onChange(of: focused) { _, isFocused in
+                guard isFocused else { return }
+                // On the next turn of the run loop: the tap places its cursor as focus arrives, and the selection must come after it.
+                DispatchQueue.main.async {
+                    UIApplication.shared.sendAction(#selector(UIResponder.selectAll(_:)), to: nil, from: nil, for: nil)
+                }
+            }
+    }
+}
+
+extension View {
+    func selectsAllOnFocus() -> some View { modifier(SelectsAllOnFocus()) }
+}
