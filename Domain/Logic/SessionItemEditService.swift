@@ -2041,7 +2041,7 @@ extension SessionItemEditService {
         let startOfToday = Calendar.current.startOfDay(for: now)
         var targets: [MaxLoadTarget] = []
         for session in meso.sessions.sorted(by: { $0.date < $1.date }) {
-            guard session.status == .planned, session.date >= startOfToday,
+            guard session.status == .planned, StillAhead.holds(session, byDate: session.date >= startOfToday),
                   SessionEditSafety.isSafeToModify(session) else { continue }
             for item in session.items where ExerciseCatalog.canonicalExerciseId(for: item.exerciseId) == canonical {
                 let slots = item.plannedLoadsBySet.indices.filter { item.plannedLoadsBySet[$0] > max }

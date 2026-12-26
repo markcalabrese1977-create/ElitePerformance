@@ -197,3 +197,26 @@ final class StillAheadExerciseEditTests: StillAheadTestCase {
         XCTAssertEqual([b.first, b.second, b.next].map { $0.items[0].targetSets }, [4, 4, 4])
     }
 }
+
+@MainActor
+final class StillAheadMaxLoadTests: StillAheadTestCase {
+
+    private func clamped(_ b: Block) -> [Int] {
+        SessionItemEditService.planClampToMax(meso: b.meso, exerciseId: "bench_press", max: 90, now: now)
+            .targets.map { cal.component(.day, from: $0.date) }.sorted()
+    }
+
+    func test_aNewMax_lowersAPastDatedUnstartedSession_onlyWhenFlexible() throws {
+        XCTAssertEqual(clamped(try make(.fixed)), [28])
+        XCTAssertEqual(clamped(try make(.flexible)), [21, 28], "Dec 14 has no load to lower")
+    }
+
+    func test_pastSkippedAndAddedSessions_areLeftAloneInBothStyles() throws {
+        for style in ScheduleStyle.allCases {
+            let b = try make(style)
+            b.second.skippedAt = now
+            _ = try added(b)
+            XCTAssertEqual(clamped(b), [28], "\(style)")
+        }
+    }
+}
