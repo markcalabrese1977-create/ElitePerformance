@@ -345,3 +345,53 @@ final class StillAheadAngelaBackupTests: XCTestCase {
         XCTAssertFalse(fixed.isEmpty, "precondition: the same three days on Fixed days do change the plan")
     }
 }
+
+@MainActor
+final class FlexibleTodayTests: StillAheadTestCase {
+
+    private func today(_ b: Block) -> Session? { TodaySessions.today(b.meso.sessions, now: now, calendar: cal) }
+    private func upcoming(_ b: Block) -> [Int] { TodaySessions.upcoming(b.meso.sessions, now: now, calendar: cal).map { cal.component(.day, from: $0.date) } }
+
+    func test_today_offersTheNextProgramSession_whateverItsDate() throws {
+        let b = try make(.flexible)
+        XCTAssertTrue(today(b) === b.first, "dated Dec 14, today is Dec 22")
+        XCTAssertEqual(upcoming(b), [21, 28], "the rest of the block in program order, past-dated included")
+        b.first.skippedAt = now
+        XCTAssertTrue(today(b) === b.second, "a skipped one is passed over")
+    }
+
+    func test_today_fixedIsByDate() throws {
+        let b = try make(.fixed)
+        XCTAssertNil(today(b))
+        XCTAssertEqual(upcoming(b), [28])
+        b.second.date = at(12, 22, 12)
+        XCTAssertTrue(today(b) === b.second)
+    }
+
+    func test_today_aSessionUnderWayComesFirst() throws {
+        let b = try make(.flexible)
+        b.next.items[0].actualReps = [8, 0, 0]; b.next.status = .inProgress
+        XCTAssertTrue(today(b) === b.next)
+        XCTAssertEqual(upcoming(b), [14, 21])
+    }
+
+    func test_today_aSessionAddedForTodayStillShows() throws {
+        let b = try make(.flexible)
+        let extra = try added(b, day: 22)
+        XCTAssertTrue(today(b) === extra)
+        XCTAssertEqual(upcoming(b), [14, 21, 28])
+    }
+
+    func test_today_anAddedSessionOfAnotherDayIsNotOffered() throws {
+        let b = try make(.flexible)
+        _ = try added(b, day: 15)
+        XCTAssertTrue(today(b) === b.first)
+    }
+
+    func test_restToday_isOfferedOnlyForASessionDatedToday() throws {
+        let b = try make(.flexible)
+        XCTAssertFalse(TodaySessions.canRest(b.first, now: now, calendar: cal), "shown, but dated Dec 14")
+        b.first.date = at(12, 22, 12)
+        XCTAssertTrue(TodaySessions.canRest(b.first, now: now, calendar: cal))
+    }
+}
