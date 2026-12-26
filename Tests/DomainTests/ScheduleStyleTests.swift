@@ -395,3 +395,23 @@ final class FlexibleTodayTests: StillAheadTestCase {
         XCTAssertTrue(TodaySessions.canRest(b.first, now: now, calendar: cal))
     }
 }
+
+@MainActor
+final class FlexibleMissedTests: StillAheadTestCase {
+
+    private func missed(_ b: Block) -> (card: Int, row: Int) {
+        (SessionItemEditService.recentlyMissed(in: b.meso.sessions, now: now, calendar: cal).count,
+         SessionItemEditService.olderMissed(in: b.meso.sessions, now: now, calendar: cal).count)
+    }
+
+    func test_flexible_hasNoMissedCardAndNoMissedRow() throws {
+        let fixed = try make(.fixed), flexible = try make(.flexible)
+        for b in [fixed, flexible] { b.first.date = at(12, 14, 12); b.second.date = at(12, 21, 12); _ = try added(b) }
+        XCTAssertEqual(missed(fixed).card, 1, "control")
+        XCTAssertEqual(missed(fixed).row, 2, "control")
+        XCTAssertEqual(missed(flexible).card, 0)
+        XCTAssertEqual(missed(flexible).row, 0)
+        XCTAssertEqual(SessionItemEditService.overdueSessions(in: flexible.meso.sessions, now: now, calendar: cal).count, 3,
+                       "Restore rest days still takes them")
+    }
+}
