@@ -57,7 +57,8 @@ struct PlanMemoryEngine {
     /// `regulateVolume`: whether the volume signal may move the target's set count. The signal is a delta on the count the target has now, so it
     /// is applied once per completion: a re-save of a session that was already completed passes false. (A target with no load, such as a
     /// bodyweight lift, still reads as unseeded after the first pass, so every re-save reached this step and took another set off.)
-    func carryForwardPlans(from session: Session, adoptBaseline: Bool = true, regulateVolume: Bool = true, now: Date = Date()) {
+    func carryForwardPlans(from session: Session, adoptBaseline: Bool = true, regulateVolume: Bool = true, now: Date = Date(),
+                           unfinishedTargetsOnly: Bool = false, only include: (SessionItem, SessionItem) -> Bool = { _, _ in true }) {
         guard session.status == .inProgress || session.status == .completed else { return }
 
         let inputs = loadPolicyInputs(now: now)
@@ -80,6 +81,8 @@ struct PlanMemoryEngine {
             return
         }
 
+        let targetable = unfinishedTargetsOnly ? allSessions.filter { $0 === session || $0.status != .completed } : allSessions
+
         for sourceItem in session.items {
             // A plan with no load at all (a block the lifter wrote, a lift swapped in mid-block) has no baseline for the coach to
             // judge against: the load actually lifted becomes it, so the next session is written from what was done.
@@ -99,8 +102,9 @@ struct PlanMemoryEngine {
             guard let targetItem = Self.nextTargetItem(
                 for: sourceItem,
                 after: session,
-                in: allSessions
+                in: targetable
             ) else { continue }
+            guard include(sourceItem, targetItem) else { continue }
             // Whatever this iteration writes onto the target, it stamps (`updatedAt`, and `loadEverWritten` when a planned load moved).
             let targetFingerprint = targetItem.writeFingerprint()
             defer { targetItem.stampIfChanged(since: targetFingerprint) }
@@ -434,6 +438,40 @@ struct PlanMemoryEngine {
         return true
     }
 
+    // MARK: - Hand-forward on skip
+
+    /// A skipped session's coach-written loads move on: carry-forward is run again from the last finished session of the same day and
+    /// week letter in the block, and writes only what had landed on the skipped session, now to the next unstarted one. Nothing happens
+    /// without such a finished session. Left alone: an item with a pain mark on the skipped session (pain holds), a hand-edited target,
+    /// and a target written since a later finished session that trained the exercise. Does not save.
+    func handForward(skipped: Session, in sessions: [Session]) {
+        guard skipped.skippedAt != nil, let block = skipped.meso?.persistentModelID else { return }
+        func letter(_ i: SessionItem) -> String { i.waveRaw?.trimmingCharacters(in: .whitespaces).lowercased() ?? "" }
+        func finishedAt(_ s: Session) -> Date { s.completedAt ?? s.date }
+        func holds(_ s: Session, _ i: SessionItem) -> Bool { s.items.contains { $0 === i } }
+        let finished = sessions.filter { $0.meso?.persistentModelID == block && $0.status == .completed && $0.countsAsPerformance }
+            .sorted { finishedAt($0) > finishedAt($1) }
+        // A session finished since the source (a reduced one, say) takes nothing and is not a link in the chain.
+        let chain = sessions.filter { $0.status != .completed }
+        let sameDay = finished.filter { SessionDayLabelMatcher.matches($0.dayLabel, skipped.dayLabel) }
+
+        for wave in Set(skipped.items.map(letter)).sorted() {
+            guard let source = sameDay.first(where: { $0.items.contains { letter($0) == wave } }) else { continue }
+            carryForwardPlans(from: source, adoptBaseline: false, regulateVolume: false, now: finishedAt(source), unfinishedTargetsOnly: true) { from, to in
+                guard let before = Self.nextTargetItem(for: from, after: source, in: chain + [source], counting: skipped), holds(skipped, before),
+                      !before.setFeedbackBySet.contains(SetFeedback.pain.rawValue),
+                      let target = sessions.first(where: { holds($0, to) }),
+                      BlockReschedule.isUnstarted(target), !to.planEdited else { return false }
+                let exercise = ExerciseCatalog.canonicalExerciseId(for: to.exerciseId)
+                let newer = finished.first { s in
+                    finishedAt(s) > finishedAt(source) && s.items.contains { ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) == exercise }
+                }
+                if let newer, let written = to.updatedAt, written > finishedAt(newer) { return false }
+                return true
+            }
+        }
+    }
+
     // MARK: - Canonical target resolution
 
     /// The materialized session item this exercise's result carries into.
@@ -497,18 +535,21 @@ struct PlanMemoryEngine {
     /// sessions after it, whatever their dates. A session the lifter added keeps its date: it counts when dated after the finished one.
     /// The same applies when the finished session is itself an added one, which has no place in the program's order.
     /// A skipped session is never one of them, in either style: nobody will train what is written there.
-    static func sessionsAfter(_ session: Session, in sessions: [Session]) -> [Session] {
+    /// `counting`: a skipped session to read as if it were not (what the chain was before the skip).
+    static func sessionsAfter(_ session: Session, in sessions: [Session], counting: Session? = nil) -> [Session] {
+        func skipped(_ s: Session) -> Bool { s.skippedAt != nil && s !== counting }
+        func unstarted(_ s: Session) -> Bool { !skipped(s) && SessionEditSafety.isSafeToModify(s) }
         let ordered = sessions.sorted { $0.date < $1.date }
         guard let index = ordered.firstIndex(where: { $0.persistentModelID == session.persistentModelID }) else { return [] }
-        let byDate = ordered.suffix(from: index + 1).filter { $0.skippedAt == nil }
+        let byDate = ordered.suffix(from: index + 1).filter { !skipped($0) }
         guard ProgramOrder.applies(to: session) else { return byDate }
 
         let block = session.meso?.persistentModelID
         func inBlock(_ s: Session) -> Bool { s.meso?.persistentModelID == block }
         var out = ordered
-            .filter { inBlock($0) && ProgramOrder.applies(to: $0) && ProgramOrder.precedes(session, $0) && BlockReschedule.isUnstarted($0) }
+            .filter { inBlock($0) && ProgramOrder.applies(to: $0) && ProgramOrder.precedes(session, $0) && unstarted($0) }
             .sorted(by: ProgramOrder.precedes)
-        for added in byDate where inBlock(added) && added.isAddedByLifter && BlockReschedule.isUnstarted(added) {
+        for added in byDate where inBlock(added) && added.isAddedByLifter && unstarted(added) {
             out.insert(added, at: out.firstIndex { $0.date > added.date } ?? out.endIndex)
         }
         return out + byDate.filter { !inBlock($0) }
@@ -517,7 +558,8 @@ struct PlanMemoryEngine {
     static func nextTargetItem(
         for sourceItem: SessionItem,
         after session: Session,
-        in sessions: [Session]
+        in sessions: [Session],
+        counting: Session? = nil
     ) -> SessionItem? {
         // Canonical exerciseId matching (never raw) — mirrors the hardened coaching
         // path (LoadProjectionService, lastKnownLoad). Raw `==` misses/mismatches
@@ -525,7 +567,7 @@ struct PlanMemoryEngine {
         // (the D5-class risk). canonicalExerciseId is a pure String->String resolver,
         // so no customExercises context is needed here.
         let canonicalId = ExerciseCatalog.canonicalExerciseId(for: sourceItem.exerciseId)
-        let future = sessionsAfter(session, in: sessions)
+        let future = sessionsAfter(session, in: sessions, counting: counting)
 
         func matchingItem(in candidate: Session) -> SessionItem? {
             candidate.items.first(where: {

@@ -110,7 +110,7 @@ final class FinishWithNothingLoggedTests: SkipSessionTestCase {
         let first = session(ctx, b, at(12, 11, 5), item(100), status: .completed)
         done(first.items[0], reps: 8)
         let today = session(ctx, b, at(12, 18, 5), week: 2, item(100))
-        let next = session(ctx, b, at(12, 25, 5), week: 3, item(80))
+        let next = session(ctx, b, at(12, 25, 5), week: 3, item(0))          // empty, so the refresh has something to write
         try ctx.save()
         pin(at(12, 18, 18))
         let vm = SessionScreenViewModel(session: today)
