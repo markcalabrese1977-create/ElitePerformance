@@ -126,3 +126,43 @@ final class FlexiblePredecessorTests: FlexibleOrderTestCase {
         XCTAssertEqual(writes(b)[3], 120)
     }
 }
+
+@MainActor
+final class FlexibleAddForwardTests: FlexibleOrderTestCase {
+
+    private let lift = "incline_db_press"
+
+    /// Adds a lift to `source` and carries it forward; returns the weeks of the other sessions that got it.
+    private func reached(_ source: Session, _ b: Block) throws -> [Int] {
+        let item = item(50, id: lift); item.order = 2
+        source.items.append(item)
+        try b.ctx.save()
+        SessionScreenViewModel(session: source).propagateAddedExerciseForward(exerciseId: lift, context: b.ctx)
+        return try b.ctx.fetch(FetchDescriptor<Session>())
+            .filter { $0 !== source && $0.items.contains { $0.exerciseId == lift } }.map(\.weekIndex).sorted()
+    }
+
+    func test_addingForward_followsProgramOrder() throws {
+        for (style, weeks) in [(ScheduleStyle.fixed, [4]), (.flexible, [3, 4])] {
+            let b = try make(style)
+            b.first.date = at(12, 22, 12)                          // week 2 trained after week 3's date
+            XCTAssertEqual(try reached(b.first, b), weeks, "\(style)")
+        }
+    }
+
+    func test_aLaterSessionsAdd_doesNotReachAnEarlierWeek() throws {
+        let b = try make(.flexible)
+        b.first.date = at(12, 23, 12)                              // week 2, not yet done, dated after week 3
+        XCTAssertEqual(try reached(b.second, b), [4])
+    }
+
+    func test_skippedAndAddedSessions_goByDate_inBothStyles() throws {
+        for style in ScheduleStyle.allCases {
+            let b = try make(style)
+            b.first.skippedAt = now                                // week 2, dated Dec 14
+            b.second.date = at(12, 10, 12)                         // week 3 trained early
+            _ = try added(b, day: 25)                              // week 2 by its label, dated after it
+            XCTAssertEqual(try reached(b.second, b), [2, 2, 4], "\(style)")
+        }
+    }
+}
