@@ -438,11 +438,12 @@ enum PlaceholderRefresh {
         let rotationWeeks = max(1, letters.count)
         let windowDays = 2 * rotationWeeks * 7
         let targetDay = calendar.startOfDay(for: target.date)
-        let earlier = completed.filter { s in
-            s.date < target.date && s.meso?.persistentModelID == meso.persistentModelID
+        let before = ProgramOrder.sources(before: target, in: completed)     // nearest first
+        let earlier = before.filter { s in
+            s.meso?.persistentModelID == meso.persistentModelID
                 && SessionDayLabelMatcher.matches(s.dayLabel, target.dayLabel)
                 && (calendar.dateComponents([.day], from: calendar.startOfDay(for: s.date), to: targetDay).day ?? Int.max) <= windowDays
-        }.sorted { $0.date > $1.date }
+        }
         for s in earlier {
             guard let src = s.items.first(where: { ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) == canonical && letterKey($0) == letter }),
                   !CoachingEngine.workingSetIndices(for: src).isEmpty else { continue }
@@ -454,22 +455,22 @@ enum PlaceholderRefresh {
 
         // (ii) estimate, else (ii-hold); then the cross-day lookup. Each stops the rule when it decides or when a pain flag holds.
         let cutoff = calendar.date(byAdding: .weekOfYear, value: -sourceWindowWeeks, to: now) ?? .distantPast
-        let sameDay = completed.filter {
-            $0.date < target.date && SessionDayLabelMatcher.matches($0.dayLabel, target.dayLabel)
+        let sameDay = before.filter {
+            SessionDayLabelMatcher.matches($0.dayLabel, target.dayLabel)
                 && ($0.meso?.persistentModelID == target.meso?.persistentModelID || $0.date >= cutoff)
-        }.sorted { $0.date > $1.date }
+        }
         if let o = derive(for: item, from: sameDay, crossDay: false, why: why, ctx: ctx, block: target.meso?.persistentModelID) { return o }
 
         // Another day's session is evidence only when this day has never done the exercise: with history of its own, the day keeps
         // the load its own sessions wrote (a converted block's Lower B calf raise is not re-estimated from Lower A).
-        let dayHasHistory = completed.contains { s in
-            s.date < target.date && s.meso?.persistentModelID == meso.persistentModelID && SessionDayLabelMatcher.matches(s.dayLabel, target.dayLabel)
+        let dayHasHistory = before.contains { s in
+            s.meso?.persistentModelID == meso.persistentModelID && SessionDayLabelMatcher.matches(s.dayLabel, target.dayLabel)
                 && s.items.contains { ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) == canonical && letterKey($0) != "deload" }
         }
-        let otherDays = dayHasHistory ? [] : completed.filter { s in
-            s.date < target.date && s.meso?.persistentModelID == meso.persistentModelID
+        let otherDays = dayHasHistory ? [] : before.filter { s in
+            s.meso?.persistentModelID == meso.persistentModelID
                 && (calendar.dateComponents([.day], from: calendar.startOfDay(for: s.date), to: targetDay).day ?? Int.max) <= windowDays
-        }.sorted { $0.date > $1.date }
+        }
         if let o = derive(for: item, from: otherDays, crossDay: true, why: why, ctx: ctx, block: target.meso?.persistentModelID) { return o }
 
         // (iii)

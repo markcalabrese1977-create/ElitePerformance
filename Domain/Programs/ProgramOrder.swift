@@ -30,4 +30,15 @@ enum ProgramOrder {
         }
         return out
     }
+
+    /// The sessions whose work can be a source for `target`'s load, the nearest first. Fixed days, or an added target: the sessions dated
+    /// before it. Followed in program order: the block's sessions ahead of it in the program, then other blocks' dated before it.
+    static func sources(before target: Session, in sessions: [Session]) -> [Session] {
+        let newestFirst = sessions.filter { $0.date < target.date }.sorted { $0.date > $1.date }
+        guard applies(to: target) else { return newestFirst }
+        let block = target.meso?.persistentModelID
+        return Array(self.sessions(before: target, in: sessions.sorted { $0.date < $1.date })
+            .filter { $0.meso?.persistentModelID == block }.reversed())
+            + newestFirst.filter { $0.meso?.persistentModelID != block }
+    }
 }

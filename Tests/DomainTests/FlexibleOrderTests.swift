@@ -128,6 +128,37 @@ final class FlexiblePredecessorTests: FlexibleOrderTestCase {
 }
 
 @MainActor
+final class FlexibleSourceTests: FlexibleOrderTestCase {
+
+    private func written(_ b: Block, week: Int) -> Double? {
+        PlaceholderRefresh.plan(in: b.ctx, now: now).first { !$0.noteOnly && $0.session.weekIndex == week }?.newLoad
+    }
+
+    private func performed(_ s: Session, on day: Int, load: Double, _ ctx: ModelContext) throws {
+        done(s.items[0], reps: 8, load: load)
+        s.status = .completed; s.date = at(12, day, 12); s.completedAt = s.date
+        try ctx.save()
+    }
+
+    func test_anOverdueSessionsWork_isASourceThoughDatedAfterTheTarget() throws {
+        for style in ScheduleStyle.allCases {
+            let b = try make(style)
+            try performed(b.first, on: 30, load: 120, b.ctx)       // week 2, done after week 4's date
+            b.second.skippedAt = now                               // week 3 missed, so week 4 goes to the source lookups
+            if style == .flexible { XCTAssertEqual(written(b, week: 4), 120) }
+            else { XCTAssertNotEqual(written(b, week: 4), 120, "Fixed days reads only what is dated before the target") }
+        }
+    }
+
+    func test_aLaterProgramSessionDoneEarly_isNotASource() throws {
+        let b = try make(.flexible)
+        try performed(b.next, on: 13, load: 130, b.ctx)            // week 4, done before weeks 2 and 3
+        b.first.skippedAt = now                                    // week 2 missed, so week 3 goes to the source lookups
+        XCTAssertEqual(written(b, week: 3), 110, "week 1's, the one before it in the program")
+    }
+}
+
+@MainActor
 final class FlexibleAddForwardTests: FlexibleOrderTestCase {
 
     private let lift = "incline_db_press"
