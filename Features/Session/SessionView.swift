@@ -1884,6 +1884,7 @@ final class SessionScreenViewModel: ObservableObject {
 
             // Flexible: the first set moves this session to today, and the ones after it with it. Before the set is stored.
             BlockReschedule.followFirstSet(of: session, context: context, now: Self.clock())
+            title = session.date.formatted(date: .abbreviated, time: .omitted)     // the screen is titled with the date
 
             // The session starts when its first working set is logged; stamped once, never overwritten. The same clock as `completedAt`.
             session.stampStartIfNeeded(Self.clock())

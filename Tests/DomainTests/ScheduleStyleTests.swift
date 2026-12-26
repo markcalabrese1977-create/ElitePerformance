@@ -483,6 +483,17 @@ final class FlexibleFirstSetTests: StillAheadTestCase {
         XCTAssertEqual(cal.component(.day, from: b.done.date), 7)
     }
 
+    func test_theScreensTitle_showsTheNewDateAtOnce() throws {
+        let b = try block()
+        let vm = SessionScreenViewModel(session: b.first)
+        let before = vm.title, ex = try XCTUnwrap(vm.exercises.first)
+        vm.updateActualLoad(exerciseID: ex.id, setIndex: 1, text: "100")
+        vm.updateActualReps(exerciseID: ex.id, setIndex: 1, text: "8")
+        vm.handleSetLogged(exerciseID: ex.id, setIndex: 1, context: b.ctx)
+        XCTAssertNotEqual(vm.title, before)
+        XCTAssertEqual(vm.title, b.first.date.formatted(date: .abbreviated, time: .omitted))
+    }
+
     func test_fixed_movesNothing() throws {
         let b = try block(.fixed)
         try log(b.first, in: b)
