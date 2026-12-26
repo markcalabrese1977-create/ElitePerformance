@@ -611,6 +611,7 @@ extension SessionItemEditService {
         )
         block.previousMesoId = old.id
         block.scheduledDeload = old.scheduledDeload
+        block.scheduleStyle = old.scheduleStyle
         // The pattern it was laid out with. Without one each day type sits on one weekday all block long (verified below), so the weekdays in
         // order from the first session are the pattern.
         block.dayGaps = live.pattern

@@ -44,3 +44,22 @@ final class ScheduleStyleBackupTests: XCTestCase {
         XCTAssertEqual(try restored(old), ["unset": nil, "flexible": nil, "newer": nil])
     }
 }
+
+@MainActor
+final class ScheduleStyleNextMesoTests: SkipSessionTestCase {
+
+    func test_startNextMeso_copiesTheStyle() throws {
+        for raw in [nil, "flexible"] as [String?] {
+            let ctx = try context()
+            let old = block(ctx, start: at(9, 7)); old.scheduleStyle = raw
+            let s = session(ctx, old, at(9, 7, 18), label: "Upper", item(), status: .completed)
+            s.programIndex = 1; done(s.items[0], reps: 8)
+            try ctx.save()
+            let plan = SessionItemEditService.planNextMeso(meso: old, name: "Next", startDate: at(9, 21), endOldMesoNow: true, context: ctx, now: at(9, 20, 9))
+            XCTAssertEqual(plan.refusals, [])
+            _ = try SessionItemEditService.startNextMeso(plan, in: ctx)
+            let next = try XCTUnwrap(try ctx.fetch(FetchDescriptor<MesoBlock>()).first { $0.name == "Next" })
+            XCTAssertEqual(next.scheduleStyle, raw)
+        }
+    }
+}
