@@ -184,7 +184,7 @@ enum PlaceholderRefresh {
     }
 
     /// `only`: restrict the pass to one item (the same rules, nothing else): an exercise just added to a planned or in-progress session.
-    /// Without it every planned session from today on is covered, as at startup.
+    /// Without it every planned session still ahead (`StillAhead`) is covered, as at startup.
     static func plan(sessions all: [Session], ctx: Context, now: Date = PlaceholderRefresh.clock(), only: SessionItem? = nil) -> [Change] {
         let today = Calendar.current.startOfDay(for: now)
         let completed = all.filter { $0.status == .completed && $0.countsAsPerformance }
@@ -192,7 +192,8 @@ enum PlaceholderRefresh {
         ctx.ratingsUninformative = CoachingEngine.lifterRatingsUninformative(asOf: completed.max(by: { $0.date < $1.date }), allSessions: all, policy: ctx.policy)
         var changes: [Change] = []
 
-        for target in all where (target.status == .planned || (only != nil && target.status == .inProgress)) && target.date >= today {
+        for target in all where (target.status == .planned || (only != nil && target.status == .inProgress))
+            && StillAhead.holds(target, byDate: target.date >= today) {
             if let only, !target.items.contains(where: { $0 === only }) { continue }
             guard let meso = target.meso, meso.status == .active, !meso.isMaintenance else { continue }
             let weekLogged = deloadWeekHasLoggedSet(target, meso: meso, in: all)
@@ -247,7 +248,7 @@ enum PlaceholderRefresh {
                             outcome = .write((held, .heldLoad(from: predecessor.date, performed: count, planned: planned),
                                               "Held at \(compact(held, ctx)) from \(dayText(predecessor.date)): \(count) of \(planned) planned sets were performed."))
                         } else { continue }
-                    } else if predecessor.date < today && predecessor.status != .inProgress {
+                    } else if predecessor.status != .inProgress && !StillAhead.holds(predecessor, byDate: predecessor.date >= today) {
                         outcome = rule2(for: item, target: target, meso: meso, why: "the \(dayText(predecessor.date)) session was missed",
                                         completed: completed, now: now, ctx: ctx)
                     } else { continue }                                     // upcoming or in progress: not yet decided
