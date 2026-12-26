@@ -127,7 +127,8 @@ enum BackupSnapshotExporter {
                     isMaintenance: block.isMaintenance,
                     previousMesoId: block.previousMesoId,
                     scheduledDeload: block.scheduledDeload,
-                    dayGaps: block.dayGaps
+                    dayGaps: block.dayGaps,
+                    scheduleStyle: block.scheduleStyle
                 )
             },
             sessions: sessions.map { session in
