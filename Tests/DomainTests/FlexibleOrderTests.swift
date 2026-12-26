@@ -89,3 +89,40 @@ final class FlexibleCarryForwardTests: FlexibleOrderTestCase {
         XCTAssertEqual(landing?.nextWeekLetter, "b")
     }
 }
+
+@MainActor
+final class FlexiblePredecessorTests: FlexibleOrderTestCase {
+
+    private func writes(_ b: Block) -> [Int: Double] {
+        let changes = PlaceholderRefresh.plan(in: b.ctx, now: now).filter { !$0.noteOnly }
+        return Dictionary(uniqueKeysWithValues: changes.map { ($0.session.weekIndex, $0.newLoad) })
+    }
+
+    /// Finishes `s` on `day` with one of its three sets at `load`.
+    private func short(_ s: Session, on day: Int, load: Double, _ ctx: ModelContext) throws {
+        s.items[0].actualReps = [8, 0, 0]; s.items[0].actualLoads = [load, 0, 0]; s.items[0].actualRIRs = [2] + RIREntry.unsetArray(count: 2)
+        s.items[0].isCompleted = true
+        s.status = .completed; s.date = at(12, day, 12); s.completedAt = s.date
+        try ctx.save()
+    }
+
+    func test_aSessionFinishedLate_isStillTheOneBeforeTheNext() throws {
+        for (style, expected) in [(ScheduleStyle.fixed, [4: 120.0]), (.flexible, [3: 120])] {
+            let b = try make(style)
+            try short(b.first, on: 22, load: 120, b.ctx)           // week 2, dated after week 3's; Fixed days reads week 3 as missed
+            XCTAssertEqual(writes(b), expected, "\(style)")
+        }
+    }
+
+    func test_aLaterSessionDoneEarly_isNotTheOneBefore() throws {
+        let b = try make(.flexible)
+        try short(b.next, on: 13, load: 130, b.ctx)                // week 4, dated before week 2's session
+        XCTAssertEqual(writes(b)[2], 110, "week 2 follows week 1")
+    }
+
+    func test_anAddedSessionBetween_countsByItsDate() throws {
+        let b = try make(.flexible)
+        try short(try added(b, day: 16), on: 16, load: 120, b.ctx)
+        XCTAssertEqual(writes(b)[3], 120)
+    }
+}
