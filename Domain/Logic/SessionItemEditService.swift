@@ -334,7 +334,11 @@ enum SessionItemEditService {
         }
         var problems: [String] = []
         for (letter, group) in byLetter {
-            let chain = group.sorted { $0.date < $1.date }
+            // The order carry-forward follows: by date, or by program order on a Flexible block.
+            let listed = ProgramOrder.listed(group.map(\.session))
+            let chain = meso.style == .flexible
+                ? group.sorted { a, b in (listed.firstIndex { $0 === a.session } ?? 0) < (listed.firstIndex { $0 === b.session } ?? 0) }
+                : group.sorted { $0.date < $1.date }
             for (current, next) in zip(chain, chain.dropFirst()) {
                 let resolved = PlanMemoryEngine.nextTargetItem(for: current.item, after: current.session, in: all)
                 if resolved !== next.item {

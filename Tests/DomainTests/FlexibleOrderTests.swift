@@ -190,6 +190,22 @@ final class FlexibleSameEveryWeekTests: FlexibleOrderTestCase {
 }
 
 @MainActor
+final class FlexibleReplaceTests: FlexibleOrderTestCase {
+
+    /// Week 3 moved to Dec 30, past week 4's date: carry-forward goes 2, 3, 4 and the dates say 2, 4, 3.
+    func test_replaceAccepts_aCarryChainInProgramOrder() throws {
+        let b = try make(.flexible)
+        b.second.date = at(12, 30, 12)
+        try b.ctx.save()
+        let plan = SessionItemEditService.planReplace(meso: b.meso, dayLabel: b.first.dayLabel, from: b.first.items[0].exerciseId,
+                                                      to: "incline_db_press", scope: .allRemaining, context: b.ctx, now: now)
+        XCTAssertEqual(plan.targets.count, 3)
+        XCTAssertNoThrow(try SessionItemEditService.apply(plan, in: b.ctx))
+        XCTAssertEqual([b.first, b.second, b.next].map { $0.items[0].exerciseId }, Array(repeating: "incline_db_press", count: 3))
+    }
+}
+
+@MainActor
 final class FlexibleAddForwardTests: FlexibleOrderTestCase {
 
     private let lift = "incline_db_press"
