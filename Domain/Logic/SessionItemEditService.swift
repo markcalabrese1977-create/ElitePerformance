@@ -1363,15 +1363,12 @@ extension SessionItemEditService {
         }
         if let total = totalWeeksBefore { meso.totalWeeks = total + 1 }
 
-        // 3. programIndex follows date order across the new and moved sessions.
+        // 3. programIndex follows date order across the new and moved sessions (a Flexible block: its own program order).
         let affected = (created + live.shifted.map(\.session))
         var renumbered = false
         if let base = (live.shifted.map(\.session) + live.deloadSessions.map(\.source)).compactMap(\.programIndex).min(),
            affected.allSatisfy({ $0.programIndex != nil }) {
-            let order = affected.sorted {
-                ($0.date, $0.programIndex ?? 0, $0.insertedDeload == true ? 0 : 1)
-                    < ($1.date, $1.programIndex ?? 0, $1.insertedDeload == true ? 0 : 1)
-            }
+            let order = affected.sorted(by: ProgramOrder.numbering)
             for (offset, s) in order.enumerated() { s.programIndex = base + offset }
             renumbered = true
         }
@@ -1424,8 +1421,8 @@ extension SessionItemEditService {
             problems.append("date collision on \(isoDay(c.date)): \(c.moved.dayLabel ?? "?") vs \(c.occupant.dayLabel ?? "?")")
         }
         if renumbered {
-            let indices = affected.sorted { ($0.date, $0.programIndex ?? 0) < ($1.date, $1.programIndex ?? 0) }.compactMap(\.programIndex)
-            check("programIndex contiguous in date order", Array(indices.first.map { $0..<($0 + indices.count) } ?? 0..<0), indices)
+            let indices = affected.sorted(by: ProgramOrder.numbering).compactMap(\.programIndex)
+            check("programIndex contiguous in order", Array(indices.first.map { $0..<($0 + indices.count) } ?? 0..<0), indices)
         }
         // Chains: every existing result still flows to the same target, and never into a deload item.
         let insertedItems = Set(created.flatMap(\.items).map(ObjectIdentifier.init))
@@ -1658,10 +1655,10 @@ extension SessionItemEditService {
         }
         if let total = totalWeeksBefore { meso.totalWeeks = max(1, total - 1) }
 
-        // 3. programIndex follows date order across the moved sessions.
+        // 3. programIndex follows date order across the moved sessions (a Flexible block: its own program order).
         var renumbered = false
         if let base, canRenumber {
-            let order = live.shifted.map(\.session).sorted { ($0.date, $0.programIndex ?? 0) < ($1.date, $1.programIndex ?? 0) }
+            let order = live.shifted.map(\.session).sorted(by: ProgramOrder.numbering)
             for (offset, s) in order.enumerated() { s.programIndex = base + offset }
             renumbered = true
         }
@@ -1691,8 +1688,8 @@ extension SessionItemEditService {
             problems.append("date collision on \(isoDay(c.date)): \(c.moved.dayLabel ?? "?") vs \(c.occupant.dayLabel ?? "?")")
         }
         if renumbered {
-            let indices = live.shifted.map(\.session).sorted { ($0.date, $0.programIndex ?? 0) < ($1.date, $1.programIndex ?? 0) }.compactMap(\.programIndex)
-            check("programIndex contiguous in date order", Array(indices.first.map { $0..<($0 + indices.count) } ?? 0..<0), indices)
+            let indices = live.shifted.map(\.session).sorted(by: ProgramOrder.numbering).compactMap(\.programIndex)
+            check("programIndex contiguous in order", Array(indices.first.map { $0..<($0 + indices.count) } ?? 0..<0), indices)
         }
         for (idx, (b, a)) in zip(chainsBefore, chainTargets(after)).enumerated() where b != a {
             let src = chainSources[idx]

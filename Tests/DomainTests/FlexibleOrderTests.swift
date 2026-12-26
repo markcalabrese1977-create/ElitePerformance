@@ -225,6 +225,23 @@ final class FlexibleUnitRoundingTests: FlexibleOrderTestCase {
 @MainActor
 final class FlexibleInsertDeloadTests: FlexibleOrderTestCase {
 
+    /// Week 3 moved to Dec 30, past week 4's date: the date order no longer is the program order.
+    func test_insertingAndRemovingADeload_keepProgramOrder() throws {
+        for (style, inserted) in [(ScheduleStyle.fixed, [3, 5, 4]), (.flexible, [3, 4, 5])] {
+            let b = try make(style)
+            b.second.date = at(12, 30, 12)
+            try b.ctx.save()
+            try SessionItemEditService.insertDeloadWeek(
+                SessionItemEditService.planInsertDeloadWeek(meso: b.meso, context: b.ctx, now: now, week: 3), in: b.ctx)
+            let deload = try XCTUnwrap(b.meso.sessions.first { $0.insertedDeload == true })
+            XCTAssertEqual([deload, b.second, b.next].map(\.programIndex), inserted.map { $0 }, "\(style)")
+
+            try SessionItemEditService.removeInsertedDeloadWeek(
+                SessionItemEditService.planRemoveInsertedDeloadWeek(meso: b.meso, context: b.ctx, now: now), in: b.ctx)
+            XCTAssertEqual([b.second, b.next].map(\.programIndex), style == .flexible ? [3, 4] : [4, 3], "\(style)")
+        }
+    }
+
     func test_onlyWeeksFromTheNextUnstartedSessionOnward_areOffered() throws {
         for (style, weeks) in [(ScheduleStyle.fixed, [4]), (.flexible, [4])] {
             let b = try make(style)

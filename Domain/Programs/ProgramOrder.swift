@@ -11,6 +11,14 @@ enum ProgramOrder {
     /// True when `session`'s block is followed in program order and the session has a place in it.
     static func applies(to session: Session) -> Bool { session.meso?.style == .flexible && !session.isAddedByLifter }
 
+    /// The order the sessions of one block are numbered and checked in when weeks are inserted or removed. Fixed days: by date. Flexible:
+    /// by week and place in the program, so a date the lifter moved never changes a session's place. An inserted session shares its source's
+    /// program index but sits in the earlier week, so it comes first in both.
+    static func numbering(_ a: Session, _ b: Session) -> Bool {
+        if a.meso?.style == .flexible { return precedes(a, b) }
+        return (a.date, a.programIndex ?? 0, a.insertedDeload == true ? 0 : 1) < (b.date, b.programIndex ?? 0, b.insertedDeload == true ? 0 : 1)
+    }
+
     static func precedes(_ a: Session, _ b: Session) -> Bool {
         (a.weekIndex, a.programIndex ?? Int.max, a.plannedDate ?? a.date) < (b.weekIndex, b.programIndex ?? Int.max, b.plannedDate ?? b.date)
     }
