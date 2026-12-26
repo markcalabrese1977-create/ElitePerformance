@@ -49,7 +49,13 @@ struct StartNextMesoModel {
 
     static func defaultName(for meso: MesoBlock) -> String { "\(meso.name) (next)" }
 
-    /// The day after the meso's last session, or today when that has already passed.
+    /// Under the start date: how the new weeks are laid out from it.
+    static func layoutText(_ plan: Service.NextMesoPlan) -> String {
+        guard plan.pattern != nil, let pattern = BlockReschedule.patternText(plan.oldMeso) else { return "Each day type keeps its usual weekday, and weeks start on your first day." }
+        return "The first session is on this date, and the block keeps this one's rest pattern. \(pattern)."
+    }
+
+    /// The day after the meso's last session (and the rest its pattern has there), or today when that has already passed.
     static func defaultStart(for meso: MesoBlock, now: Date = Date()) -> Date {
         let today = Calendar.current.startOfDay(for: now)
         return max(Service.defaultNextMesoStart(for: meso) ?? today, today)
@@ -231,7 +237,7 @@ struct StartNextMesoFlow: View {
                     DatePicker("Start date", selection: $startDate,
                                in: Calendar.current.startOfDay(for: Date())..., displayedComponents: .date)
                 } footer: {
-                    Text("Each day type keeps its usual weekday, and weeks start on your first day.")
+                    Text(StartNextMesoModel.layoutText(plan))
                 }
 
                 if model.offersKeepWeeksTheSame {

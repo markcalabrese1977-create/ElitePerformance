@@ -154,6 +154,8 @@ extension SessionItemEditService {
         var unit: LoadUnit = .lb
         /// Notes the lifter removed in the preview, as `NextMesoNoteKey.key(dayLabel:exerciseId:)`: those items start the new block with no note.
         var droppedNotes: Set<String> = []
+        /// The old block's stored rest pattern, which the new one is laid out with and keeps; nil when each day type goes on its usual weekday.
+        var pattern: [Int]? = nil
 
         var isApplicable: Bool { refusals.isEmpty && !sessions.isEmpty }
         var isMaintenance: Bool { oldMeso.isMaintenance }
@@ -212,7 +214,6 @@ extension SessionItemEditService {
         return meso.sessions.filter { $0.status != .completed && $0.skippedAt == nil && $0.date >= startOfToday }
     }
 
-    /// The day after the meso's last session, at the start of its day; nil for a meso with no sessions.
     /// The set count the program prescribed for `item` (an item of `session`), among the meso's sessions `all`.
     /// An item that carries `prescribedSets` answers with it. One that does not (data from before the key
     /// existed) on a COMPLETED session may carry an in-session Add Set, so it takes the nearest same-day-type,
@@ -235,9 +236,16 @@ extension SessionItemEditService {
         return nearest?.sets ?? item.targetSets
     }
 
+    /// The day after the meso's last session (after the rest its pattern has there, when it stores one), at the start of its day; nil for a
+    /// meso with no sessions.
     static func defaultNextMesoStart(for meso: MesoBlock, calendar: Calendar = .current) -> Date? {
         guard let last = meso.sessions.map(\.date).max() else { return nil }
-        return calendar.startOfDay(for: calendar.date(byAdding: .day, value: 1, to: last) ?? last)
+        let dayAfter = calendar.startOfDay(for: calendar.date(byAdding: .day, value: 1, to: last) ?? last)
+        // With a stored pattern the rest after the last program session comes first, or the two blocks would meet without it.
+        guard let stored = BlockReschedule.storedPattern(of: meso),
+              let n = stored.program.indices.max(by: { stored.program[$0].date < stored.program[$1].date }) else { return dayAfter }
+        let rested = calendar.date(byAdding: .day, value: stored.gaps[stored.slots[n]...].reduce(0, +), to: calendar.startOfDay(for: stored.program[n].date))
+        return max(dayAfter, rested ?? dayAfter)
     }
 
     // MARK: Plan (no writes)
@@ -257,6 +265,7 @@ extension SessionItemEditService {
         let startDay = cal.startOfDay(for: startDate ?? defaultNextMesoStart(for: meso, calendar: cal) ?? now)
         let all = meso.sessions
         var refusals: [NextMesoRefusal] = []
+        let stored = BlockReschedule.storedPattern(of: meso)
 
         let remaining = remainingSessions(of: meso, now: now, calendar: cal)
         let toDelete = endOldMesoNow ? all.filter { $0.status == .planned && $0.skippedAt == nil && $0.date >= startOfToday && SessionEditSafety.isSafeToModify($0) } : []
@@ -268,6 +277,7 @@ extension SessionItemEditService {
                                      refusals: refusals)
             built.keepWeeksTheSame = keepWeeksTheSame
             built.droppedNotes = droppedNotes
+            built.pattern = stored?.gaps
             built.unit = (try? context.fetch(FetchDescriptor<UserProfile>()).first)?.loadUnit ?? .lb
             return built
         }
@@ -391,6 +401,14 @@ extension SessionItemEditService {
 
         // Layout
         var built: [(date: Date, week: Int, label: String, letter: String, old: Session, tpl: Session)] = []
+        let slotOf = stored.map { s in Dictionary(uniqueKeysWithValues: zip(s.program.map(\.persistentModelID), s.slots)) } ?? [:]
+        /// Days from the start of the program's first week, by the stored pattern. A day the old week was missing leaves its place empty.
+        func offset(_ s: Session, week: Int) -> Int? {
+            guard let gaps = stored?.gaps, let slot = slotOf[s.persistentModelID] else { return nil }
+            return week * gaps.reduce(0, +) + gaps[..<slot].reduce(0, +)
+        }
+        // The first session is on the chosen day itself.
+        let firstOffset = (labelsByWeek[weekOrder[0]] ?? []).compactMap { offset($0, week: 0) }.min() ?? 0
         for (idx, oldWeek) in weekOrder.enumerated() {
             let base = cal.date(byAdding: .day, value: 7 * idx, to: firstWeekStart) ?? firstWeekStart
             let letter = letters[oldWeek] ?? ""
@@ -398,7 +416,9 @@ extension SessionItemEditService {
                 (labelsByWeek[oldWeek] ?? []).compactMap { old in
                     let l = label(old)
                     guard let tpl = template(l, letter) else { return nil }
-                    return (firstDate(onOrAfter: base, weekday: modeWeekday(l)), idx + 1, l, letter, old, tpl)
+                    let date = offset(old, week: idx).flatMap { cal.date(byAdding: .day, value: $0 - firstOffset, to: startDay) }
+                        ?? firstDate(onOrAfter: base, weekday: modeWeekday(l))
+                    return (date, idx + 1, l, letter, old, tpl)
                 }
             built += rows.sorted { $0.date < $1.date }
         }
@@ -520,7 +540,7 @@ extension SessionItemEditService {
 
     /// What the plan will write, as text, for the "has the live state moved" comparison.
     private static func signature(_ plan: NextMesoPlan) -> String {
-        var parts = ["\(plan.oldMeso.persistentModelID)", plan.name, "\(plan.startDate.timeIntervalSince1970)", "\(plan.endOldMesoNow)",
+        var parts = ["\(plan.oldMeso.persistentModelID)", plan.name, "\(plan.startDate.timeIntervalSince1970)", "\(plan.endOldMesoNow)", "\(plan.pattern ?? [])",
                      plan.sessionsToDelete.map { "\($0.persistentModelID)" }.sorted().joined(separator: ",")]
         for s in plan.sessions {
             parts.append("\(s.date.timeIntervalSince1970)|\(s.dayLabel ?? "-")|\(s.weekIndex)|\(s.programIndex)|\(s.letter)|\(s.sessionNotes)")
@@ -591,9 +611,11 @@ extension SessionItemEditService {
         )
         block.previousMesoId = old.id
         block.scheduledDeload = old.scheduledDeload
-        // Each day type sits on one weekday all block long (verified below), so the weekdays in order from the first session are the pattern.
+        // The pattern it was laid out with. Without one each day type sits on one weekday all block long (verified below), so the weekdays in
+        // order from the first session are the pattern.
+        block.dayGaps = live.pattern
         let newDays = live.sessions.sorted { $0.date < $1.date }.map { calendar.component(.weekday, from: $0.date) }
-        if let first = newDays.first {
+        if live.pattern == nil, let first = newDays.first {
             block.dayGaps = TrainingDayGaps.gaps(weekdays: Set(newDays).sorted { ($0 - first + 7) % 7 < ($1 - first + 7) % 7 })
         }
         context.insert(block)
@@ -644,7 +666,14 @@ extension SessionItemEditService {
         check("weeks contiguous", Array(1...live.weeks), weeks.sorted())
         var weekdayByLabel: [String: Set<Int>] = [:]
         for s in created { weekdayByLabel[s.dayLabel ?? "", default: []].insert(calendar.component(.weekday, from: s.date)) }
-        for (label, days) in weekdayByLabel where days.count != 1 { problems.append("day type \(label.isEmpty ? "?" : label) is on \(days.sorted()) weekdays") }
+        if let cycle = live.pattern?.reduce(0, +) {
+            // Laid out by the pattern: each day type keeps its place in it instead of its weekday.
+            for (label, mine) in Dictionary(grouping: created, by: { $0.dayLabel ?? "" }) {
+                let places = Set(mine.map { ((calendar.dateComponents([.day], from: live.startDate, to: $0.date).day ?? -1) - ($0.weekIndex - 1) * cycle) })
+                if places.count != 1 { problems.append("day type \(label.isEmpty ? "?" : label) is on days \(places.sorted()) of the pattern") }
+            }
+        }
+        for (label, days) in weekdayByLabel where days.count != 1 && live.pattern == nil { problems.append("day type \(label.isEmpty ? "?" : label) is on \(days.sorted()) weekdays") }
 
         for (sp, s) in zip(live.sessions, created) {
             let tag = "\(isoDay(sp.date)) \(sp.dayLabel ?? "?") wk\(sp.weekIndex)"

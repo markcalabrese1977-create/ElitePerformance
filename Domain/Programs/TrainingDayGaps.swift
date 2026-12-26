@@ -1,7 +1,8 @@
 import Foundation
 
 /// A block's rest pattern (`MesoBlock.dayGaps`): the days from each training day of the program week to the next, the last one leading to
-/// the next week's first day, so it always adds up to 7.
+/// the next week's first day. The ones made here add up to 7, so each day keeps its weekday; one the lifter edits (`RestoreRestDaysFlow`)
+/// need not.
 enum TrainingDayGaps {
     /// The gaps of a program week whose training days fall on `weekdays` (1 = Sunday), in program order. nil when they don't make one
     /// week: none, a weekday used twice, or an order that takes longer than seven days to come round.
