@@ -88,6 +88,93 @@ final class DraftInputTests: XCTestCase {
         XCTAssertEqual(s.dropSets.map(\.repsText), ["12"], file: file, line: line)
     }
 
+    // MARK: a. Every caller of the whole-screen save
+
+    func test_a_reducedToggle_doesNotLogATypedSet() throws {
+        let w = try make()
+        let vm = SessionScreenViewModel(session: w.today)
+        type(vm, 0, set: 1)
+        vm.setReduced(true, using: w.ctx)
+        assertNotLogged(w.bench, set: 1)
+        vm.setReduced(false, using: w.ctx)
+        assertNotLogged(w.bench, set: 1)
+        XCTAssertFalse(w.today.hasLoggedSet)
+        XCTAssertEqual(w.today.status, .planned)
+        assertTyped(SessionScreenViewModel(session: w.today), 0, set: 1)
+    }
+
+    func test_a_addSet_doesNotLogATypedSet() throws {
+        let w = try make()
+        let vm = SessionScreenViewModel(session: w.today)
+        type(vm, 0, set: 1)
+        vm.addSet(toExerciseID: vm.exercises[0].id, context: w.ctx)
+        XCTAssertEqual(w.bench.targetSets, 4)
+        assertNotLogged(w.bench, set: 1)
+        assertTyped(SessionScreenViewModel(session: w.today), 0, set: 1)
+    }
+
+    func test_a_pumpRating_doesNotLogATypedSet() throws {
+        let w = try make()
+        let vm = SessionScreenViewModel(session: w.today)
+        log(vm, 1, set: 1, w.ctx)
+        type(vm, 0, set: 1)
+        vm.setPumpRating(exerciseID: vm.exercises[1].id, setIndex: 1, rating: .good, context: w.ctx)
+        assertNotLogged(w.bench, set: 1)
+        assertTyped(SessionScreenViewModel(session: w.today), 0, set: 1)
+    }
+
+    func test_a_swap_doesNotLogATypedSet() throws {
+        let w = try make()
+        let vm = SessionScreenViewModel(session: w.today)
+        type(vm, 0, set: 1)
+        let other = try XCTUnwrap(ExerciseCatalog.all.first { $0.id == "leg_extension" })
+        vm.swapExercise(at: 1, with: other, context: w.ctx)
+        vm.persist(using: w.ctx)          // what the swap sheet does next
+        assertNotLogged(w.bench, set: 1)
+        assertTyped(SessionScreenViewModel(session: w.today), 0, set: 1)
+    }
+
+    func test_a_sessionNote_doesNotLogATypedSet() throws {
+        let w = try make()
+        let vm = SessionScreenViewModel(session: w.today)
+        type(vm, 0, set: 1)
+        vm.setSessionNote(exerciseID: vm.exercises[0].id, text: "elbow", context: w.ctx)
+        assertNotLogged(w.bench, set: 1)
+        assertTyped(SessionScreenViewModel(session: w.today), 0, set: 1)
+    }
+
+    func test_a_skip_doesNotLogATypedSet() throws {
+        let w = try make()
+        let vm = SessionScreenViewModel(session: w.today)
+        type(vm, 0, set: 1)
+        vm.skipSet(exerciseID: vm.exercises[1].id, setIndex: 1, context: w.ctx)
+        assertNotLogged(w.bench, set: 1)
+        assertTyped(SessionScreenViewModel(session: w.today), 0, set: 1)
+    }
+
+    func test_a_logOfOneSet_doesNotLogAnyOtherTypedSet() throws {
+        let w = try make()
+        let vm = SessionScreenViewModel(session: w.today)
+        type(vm, 0, set: 2)
+        type(vm, 1, set: 1, load: "55")
+        log(vm, 0, set: 1, w.ctx)
+        XCTAssertEqual(w.bench.actualReps[0], 8, "the tapped set")
+        assertNotLogged(w.bench, set: 2)
+        assertNotLogged(w.curl, set: 1)
+        let again = SessionScreenViewModel(session: w.today)
+        assertTyped(again, 0, set: 2)
+        assertTyped(again, 1, set: 1, load: "55")
+    }
+
+    func test_a_finishedSessionSavedAgain_doesNotLogATypedExtraSet() throws {
+        let w = try make()
+        let vm = SessionScreenViewModel(session: w.today)
+        for e in 0..<2 { for n in 1...3 { log(vm, e, set: n, w.ctx) } }
+        try vm.finish(using: w.ctx)
+        type(vm, 0, set: 4)
+        vm.setSessionNote(exerciseID: vm.exercises[0].id, text: "late", context: w.ctx)
+        assertNotLogged(w.bench, set: 4)
+    }
 
     // MARK: b. Drafts survive a reload and a restart
 
@@ -151,7 +238,31 @@ final class DraftInputTests: XCTestCase {
         assertTyped(SessionScreenViewModel(session: w.today), 0, set: 5)
     }
 
+    func test_b_switchesAnEarlierBuildStoredUnlogged_stayOnScreenAsDrafts() throws {
+        let w = try make()
+        w.bench.usedRestPauseFlags = [true, false, false]
+        w.bench.restPausePatternsBySet = ["9+3", "", ""]
+        try w.ctx.save()
+        let vm = SessionScreenViewModel(session: w.today)
+        vm.persist(using: w.ctx)
+        let again = SessionScreenViewModel(session: w.today)
+        XCTAssertTrue(again.exercises[0].sets[0].usedRestPause)
+        XCTAssertEqual(again.exercises[0].sets[0].restPausePattern, "9+3")
+    }
+
     // MARK: Clearing, and no other reader
+
+    func test_logging_storesTheSetOnce_andClearsItsDraft() throws {
+        let w = try make()
+        let vm = SessionScreenViewModel(session: w.today)
+        type(vm, 0, set: 1)
+        type(vm, 0, set: 2)
+        log(vm, 0, set: 1, w.ctx)
+        XCTAssertEqual(w.bench.actualReps.filter { $0 > 0 }, [9])
+        XCTAssertEqual(w.bench.actualLoads[0], 142.5)
+        XCTAssertEqual(RIREntry.recorded(w.bench, at: 0), 1)
+        XCTAssertEqual(Set(SetDraft.decode(w.bench.setDrafts).keys), [2])
+    }
 
     func test_skippingASet_clearsItsDraft() throws {
         let w = try make()

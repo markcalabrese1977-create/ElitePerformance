@@ -2693,25 +2693,26 @@ final class SessionScreenViewModel: ObservableObject {
                     item.plannedRIRsBySet[idx]  = uiSet.plannedRIR ?? item.targetRIR
                 }
 
-                // Actuals (only persist meaningful values)
-                if let reps = uiSet.actualReps, reps > 0 {
-                    item.actualReps[idx] = reps
-                    // Persist load even if 0 when reps exist (BW/no-load work)
-                    item.actualLoads[idx] = uiSet.actualLoad ?? 0
+                // Actuals and switches are written for a LOGGED set alone. A set that is only typed into is a draft (`storeDrafts`),
+                // so no save (this one runs for the whole screen) can turn it into work done.
+                if uiSet.isLogged {
+                    if let reps = uiSet.actualReps, reps > 0 {
+                        item.actualReps[idx] = reps
+                        // Persist load even if 0 when reps exist (BW/no-load work)
+                        item.actualLoads[idx] = uiSet.actualLoad ?? 0
+                    }
+                    if let rir = uiSet.actualRIR, rir >= 0 {
+                        RIREntry.setRecorded(item, at: idx, to: rir)
+                    }
+                    item.usedRestPauseFlags[idx] = uiSet.usedRestPause
                 }
-                if let rir = uiSet.actualRIR, rir >= 0 {
-                    RIREntry.setRecorded(item, at: idx, to: rir)
-                }
-
-                // RP tracking (persist regardless of whether actuals exist)
-                item.usedRestPauseFlags[idx] = uiSet.usedRestPause
 
                 // Skip encoding takes priority; otherwise store the RP pattern text
                 // Skip encoding takes priority; otherwise store the RP pattern text
                                 if uiSet.status.isAnySkip {
                                     item.restPausePatternsBySet[idx] = "SKIP"
                                     item.setFeedbackBySet[idx] = uiSet.status.feedbackValue.rawValue
-                                } else {
+                                } else if uiSet.isLogged {
                                     item.restPausePatternsBySet[idx] = uiSet.restPausePattern
                                     item.pumpRatingsBySet[idx] = uiSet.pumpRating.rawValue
                                     // Drop set tracking
@@ -3291,6 +3292,14 @@ extension SessionScreenViewModel {
                                         emptyLoadWhenUnplanned: isPlannedWorkingSet && !ExerciseCatalog.isBodyweight(exerciseId: item.exerciseId)
                                     )
                 if uiSet.isOpen {
+                    // Switches an earlier build stored on a set it never logged are drafts too.
+                    if uiSet.usedRestPause { uiSet.draft.restPause = true }
+                    if !uiSet.restPausePattern.isEmpty { uiSet.draft.restPausePattern = uiSet.restPausePattern }
+                    if uiSet.usedDropSet {
+                        uiSet.draft.dropSet = true
+                        uiSet.draft.drops = uiSet.dropSets.map { .init(load: $0.loadText, reps: $0.repsText) }
+                        uiSet.draft.unit = unit.rawValue
+                    }
                     if let stored = drafts[setIndex] { uiSet.apply(stored) }
                 }
                 uiSets.append(uiSet)
