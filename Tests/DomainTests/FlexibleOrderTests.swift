@@ -461,3 +461,238 @@ final class FlexibleOrderAngelaBackupTests: XCTestCase {
         XCTAssertEqual(written.sorted(), order.map { $0 + 5 }.sorted())
     }
 }
+
+/// A skip hands what the last finished session had written there to the next unstarted session. Week 1 is finished and has written week 2.
+@MainActor
+class SkipHandForwardTestCase: FlexibleOrderTestCase {
+
+    typealias Written = (b: Block, coach: Double)
+
+    func written(_ style: ScheduleStyle = .fixed, wave: String? = nil) throws -> Written {
+        let b = try make(style, wave: wave)
+        pin(at(12, 8, 9))
+        PlanMemoryEngine(context: b.ctx).carryForwardPlans(from: b.done, now: at(12, 7, 13))
+        try b.ctx.save()
+        let coach = b.first.items[0].suggestedLoad
+        XCTAssertGreaterThan(coach, 100, "the coach wrote week 2")
+        for s in [b.done, b.first, b.second, b.next] { s.items[0].updatedAt = at(12, 1) }     // as a block's own items: set up before it began
+        try b.ctx.save()
+        return (b, coach)
+    }
+
+    func skip(_ s: Session, _ b: Block) throws { try SessionItemEditService.skip(s, now: at(12, 8, 9), in: b.ctx) }
+    func loads(_ sessions: Session...) -> [Double] { sessions.map { $0.items[0].suggestedLoad } }
+}
+
+@MainActor
+final class SkipHandForwardTests: SkipHandForwardTestCase {
+
+    func test_skip_handsTheCoachsLoadToTheNextSession_inBothStyles() throws {
+        for style in ScheduleStyle.allCases {
+            let (b, coach) = try written(style)
+            try skip(b.first, b)
+            XCTAssertEqual(loads(b.second, b.next), [coach, 100], "\(style)")
+            XCTAssertEqual(b.second.items[0].plannedLoadsBySet, [coach, coach, coach], "\(style)")
+        }
+    }
+
+    func test_nothingLogged_skip_handsItOnToo() throws {
+        let (b, coach) = try written()
+        try SessionItemEditService.skipUnlogged(b.first, now: at(12, 14, 9), in: b.ctx)
+        XCTAssertEqual(loads(b.second), [coach])
+    }
+
+    func test_theLaunchPassThatFinishesAnAllSkippedSession_handsItOn() throws {
+        let (b, coach) = try written()
+        done(b.first.items[0], reps: nil)
+        b.first.status = .inProgress; b.first.completedAt = at(12, 14, 12)
+        try b.ctx.save()
+        UnfinishedSessionAutoFinish.run(in: b.ctx, now: at(12, 15, 9))
+        XCTAssertNotNil(b.first.skippedAt)
+        XCTAssertEqual(loads(b.second), [coach])
+    }
+
+    func test_twoSkipsInARow_moveItOnTwice_inEitherOrder() throws {
+        let (b, coach) = try written()
+        try skip(b.first, b)
+        try skip(b.second, b)
+        XCTAssertEqual(loads(b.next), [coach])
+
+        let (c, again) = try written()
+        c.first.items[0].suggestedLoad = 95                        // changed since: a skip further on must not rewrite it
+        try skip(c.second, c)                                      // not holding anything yet: nothing to move
+        XCTAssertEqual(loads(c.first, c.next), [95, 100])
+        try skip(c.first, c)
+        XCTAssertEqual(loads(c.next), [again])
+    }
+
+    func test_aStartedTarget_isLeftAlone() throws {
+        let (b, _) = try written()
+        b.second.items[0].actualReps = [8, 0, 0]; b.second.status = .inProgress
+        try skip(b.first, b)
+        XCTAssertEqual(loads(b.second, b.next), [100, 100])
+    }
+
+    func test_aReducedSession_isNotTheSource() throws {
+        let (b, coach) = try written()
+        let reduced = session(b.ctx, b.meso, at(12, 9, 12), item(60), status: .completed)
+        done(reduced.items[0], reps: 8, load: 60); reduced.completedAt = reduced.date; reduced.isReduced = true
+        try b.ctx.save()
+        try skip(b.first, b)
+        XCTAssertEqual(loads(b.second), [coach])
+    }
+
+    /// An A/B rotation: the last finished session of the day is a B week, and the skipped one an A week.
+    func test_theSourceIsTheLastFinishedOfTheSameLetter() throws {
+        let (b, coach) = try written(wave: "a")                    // week 2 holds week 1's (A)
+        XCTAssertEqual(loads(b.first), [coach])
+        b.first.items[0].waveRaw = "b"
+        b.second.items[0].suggestedLoad = coach; b.second.items[0].plannedLoadsBySet = [coach, coach, coach]
+        b.next.items[0].waveRaw = "a"
+        try finish(b.first, on: 14, in: b.ctx)                     // week 2 done, B
+        try skip(b.second, b)
+        XCTAssertEqual(loads(b.next), [coach])
+    }
+
+    func test_aHandEditedTarget_isLeftAlone() throws {
+        for load in [100.0, 0] {                                   // with a load, and emptied by hand
+            let (b, _) = try written()
+            let item = b.second.items[0]
+            item.suggestedLoad = load; item.plannedLoadsBySet = [load, load, load]; item.planEdited = true
+            try skip(b.first, b)
+            XCTAssertEqual(loads(b.second, b.next), [load, 100])
+        }
+    }
+
+    func test_withNoFinishedSessionOfThatDayAndLetter_nothingMoves() throws {
+        let (b, _) = try written(wave: "a")
+        b.second.items[0].waveRaw = "b"; b.next.items[0].waveRaw = "b"
+        try skip(b.second, b)
+        XCTAssertEqual(loads(b.second, b.next), [100, 100])
+
+        let c = try make(.fixed)
+        c.done.status = .planned; c.done.completedAt = nil
+        try skip(c.second, c)
+        XCTAssertEqual(loads(c.second, c.next), [100, 100])
+    }
+
+    /// Another day trained the lift after the source finished: a target written since then is left, one not written since is not.
+    func test_aTargetAlreadyWrittenFromLaterWork_isLeftAlone() throws {
+        for (writtenAfter, keeps) in [(true, true), (false, false)] {
+            let (b, coach) = try written()
+            let other = session(b.ctx, b.meso, at(12, 9, 12), label: "Upper B", item(120), status: .completed)
+            done(other.items[0], reps: 8, load: 120); other.completedAt = other.date
+            b.second.items[0].updatedAt = writtenAfter ? at(12, 10) : at(12, 1)
+            try b.ctx.save()
+            try skip(b.first, b)
+            XCTAssertEqual(loads(b.second), [keeps ? 100 : coach])
+        }
+    }
+
+    /// A pain mark stays on the skipped session's rows (`skipUnlogged`); the load it holds is not moved past it.
+    func test_aPainMarkOnTheSkippedSession_holds() throws {
+        let (b, _) = try written()
+        done(b.first.items[0], reps: nil)
+        b.first.items[0].setFeedbackBySet = [SetFeedback.pain.rawValue, "", ""]
+        try SessionItemEditService.skipUnlogged(b.first, now: at(12, 14, 9), in: b.ctx)
+        XCTAssertNotNil(b.first.skippedAt)
+        XCTAssertEqual(loads(b.second), [100])
+    }
+
+    /// Week 3 moved to Dec 30, past week 4: Fixed days hands on by date, Flexible by program order.
+    func test_outOfDateOrder_theProgramDecidesOnFlexible() throws {
+        for (style, held) in [(ScheduleStyle.fixed, 1), (.flexible, 0)] {
+            let (b, coach) = try written(style)
+            b.second.date = at(12, 30, 12)
+            try b.ctx.save()
+            try skip(b.first, b)
+            var expected = [100.0, 100]; expected[held] = coach
+            XCTAssertEqual(loads(b.second, b.next), expected, "\(style)")
+        }
+    }
+}
+
+/// The two Dec 25 backups, as imported and launched. TEST_RUNNER_EP_MARK_1225 and TEST_RUNNER_EP_ANGELA_1225.
+@MainActor
+final class SkipHandForwardBackupTests: XCTestCase {
+
+    private var keep: [ModelContainer] = []
+    private var sandbox: DefaultsSandbox!
+
+    override func setUp() { super.setUp(); sandbox = DefaultsSandbox() }
+    override func tearDown() {
+        sandbox.restore(); SessionScreenViewModel.clock = { Date() }; PlaceholderRefresh.clock = { Date() }
+        super.tearDown()
+    }
+
+    private func at(_ year: Int, _ month: Int, _ day: Int, _ hour: Int) -> Date {
+        Calendar.current.date(from: DateComponents(year: year, month: month, day: day, hour: hour))!
+    }
+
+    private func pin(_ now: Date) { SessionScreenViewModel.clock = { now }; PlaceholderRefresh.clock = { now } }
+
+    private func launch(_ env: String, at now: Date) throws -> ModelContainer {
+        guard let path = ProcessInfo.processInfo.environment[env] else { throw XCTSkip("set TEST_RUNNER_\(env)") }
+        for k in UserDefaults.standard.dictionaryRepresentation().keys where k.hasSuffix(".completed") { UserDefaults.standard.removeObject(forKey: k) }
+        pin(now)
+        let c = try BackupTestSupport.makeContainer()
+        keep.append(c)
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: c)
+        StartupBackfills.run(using: c)
+        return c
+    }
+
+    private func session(_ day: String, on date: (Int, Int, Int), _ ctx: ModelContext) throws -> Session {
+        try XCTUnwrap(try ctx.fetch(FetchDescriptor<Session>()).first {
+            let d = Calendar.current.dateComponents([.year, .month, .day], from: $0.date)
+            return $0.dayLabel == day && $0.meso?.status == .active && (d.year, d.month, d.day) == (date.0, date.1, date.2)
+        })
+    }
+
+    private func loads(_ s: Session) -> [String: Double] {
+        Dictionary(uniqueKeysWithValues: s.items.map { ($0.exerciseId, $0.suggestedLoad) })
+    }
+
+    func test_mark_skippingJan8_movesDec25sLoadsToJan22_andTheNextLaunchChangesNothing() throws {
+        let export = at(2026, 12, 25, 20)
+        let c = try launch("EP_MARK_1225", at: export)
+        let ctx = ModelContext(c)
+        let jan22 = try session("Push A", on: (2027, 1, 22), ctx)
+        XCTAssertEqual(loads(jan22)["cable_tricep_rope_pushdown"], 92.5)
+        XCTAssertEqual(loads(jan22)["incline_rear_delt_fly"], 47.5)
+
+        let skipped = try session("Push A", on: (2027, 1, 8), ctx)
+        let planned = loads(skipped)
+        try SessionItemEditService.skip(skipped, now: export, in: ctx)
+        XCTAssertEqual(loads(jan22)["cable_tricep_rope_pushdown"], 100)
+        XCTAssertEqual(loads(jan22)["incline_rear_delt_fly"], 50)
+        XCTAssertEqual(loads(jan22), planned, "every load the skipped session held")
+
+        pin(at(2026, 12, 26, 9))
+        StartupBackfills.run(using: c)
+        XCTAssertEqual(loads(try session("Push A", on: (2027, 1, 22), ModelContext(c))), planned)
+    }
+
+    func test_angela_skippingJan1_givesJan7TheCoachsLoads() throws {
+        let c = try launch("EP_ANGELA_1225", at: at(2026, 12, 25, 20))
+        let ctx = ModelContext(c)
+        pin(at(2026, 12, 26, 18))
+        let vm = SessionScreenViewModel(session: try session("Lower C", on: (2026, 12, 26), ctx))
+        for ex in vm.exercises {
+            for set in ex.sets where ex.isPlannedRow(set) {
+                let load = Double(set.plannedLoadText).map { $0 > 0 ? LoadFormatter.number($0 + 10) : set.plannedLoadText } ?? set.plannedLoadText
+                vm.updateActualLoad(exerciseID: ex.id, setIndex: set.index, text: load)
+                vm.updateActualReps(exerciseID: ex.id, setIndex: set.index, text: "\(set.plannedReps)")
+                vm.handleSetLogged(exerciseID: ex.id, setIndex: set.index, context: ctx)
+            }
+        }
+        try vm.finish(using: ctx, recap: vm.buildRecap(using: ctx))
+
+        let jan1 = try session("Lower C", on: (2027, 1, 1), ctx), jan7 = try session("Lower C", on: (2027, 1, 7), ctx)
+        let coach = loads(jan1)
+        XCTAssertTrue(coach.values.contains(137.5))
+        XCTAssertNotEqual(loads(jan7), coach)
+        try SessionItemEditService.skip(jan1, now: at(2026, 12, 26, 19), in: ctx)
+        XCTAssertEqual(loads(jan7), coach)
+    }
+}

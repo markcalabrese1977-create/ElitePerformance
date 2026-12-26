@@ -2450,7 +2450,14 @@ extension SessionItemEditService {
     static func skip(_ session: Session, now: Date = Date(), in context: ModelContext) throws {
         guard session.status == .planned, SessionEditSafety.isSafeToModify(session) else { return }
         session.skippedAt = now
+        handForward(session, in: context)
         try context.save()
+    }
+
+    /// The skip's own carry-forward (`PlanMemoryEngine.handForward`), saved by the caller with the skip.
+    private static func handForward(_ session: Session, in context: ModelContext) {
+        let all = (try? context.fetch(FetchDescriptor<Session>(sortBy: [SortDescriptor(\Session.date)]))) ?? []
+        PlanMemoryEngine(context: context).handForward(skipped: session, in: all)
     }
 
     /// "Skip session" on Today, and Finish with every set skipped one by one: the session is what Skip leaves,
@@ -2478,6 +2485,7 @@ extension SessionItemEditService {
         session.completedAt = nil
         session.startedAt = nil
         session.skippedAt = now
+        handForward(session, in: context)
         do { try context.save() } catch { context.rollback(); throw error }
     }
 
