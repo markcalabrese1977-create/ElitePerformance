@@ -32,27 +32,77 @@ extension BlockReschedule {
         // A block waiting to start is no day to step over: reaching it refuses the plan.
         let taken = Set(standing(besides: remaining.map { program[$0] }, context: context).filter { $0.meso?.status != .draft }.map { calendar.startOfDay(for: $0.date) })
 
-        // The slot of the block's nth training day, weeks counted through: two sessions a slot apart are consecutive days of the program.
-        let place = program.indices.map { (weeks: program[$0].weekIndex, slot: slots[$0]) }
-        let held = Set(program.indices.filter { program[$0].skippedAt == nil }.map { place[$0].weeks * gaps.count + place[$0].slot })
-        func daysBefore(_ i: Int, after previous: Int) -> Int {
-            var at = place[i].weeks * gaps.count + place[i].slot - 1
-            let stop = place[previous].weeks * gaps.count + place[previous].slot
-            var days = gaps[at % gaps.count]
-            while at > stop, !held.contains(at) { at -= 1; days += gaps[at % gaps.count] }
-            return days
-        }
-
+        let daysBefore = spacing(program, slots: slots, gaps: gaps)
         var day = max(calendar.startOfDay(for: next), today), previous: Int?
         var moves: [Move] = []
         for i in remaining {
-            if let previous { day = calendar.date(byAdding: .day, value: daysBefore(i, after: previous), to: day) ?? day }
+            if let previous { day = calendar.date(byAdding: .day, value: daysBefore(i, previous), to: day) ?? day }
             while taken.contains(day) { day = calendar.date(byAdding: .day, value: 1, to: day) ?? day }
             let s = program[i], shift = calendar.dateComponents([.day], from: calendar.startOfDay(for: s.date), to: day).day ?? 0
             moves.append(Move(session: s, oldDate: s.date, newDate: calendar.date(byAdding: .day, value: shift, to: s.date) ?? day))
             previous = i
         }
         return result(moves, nil)
+    }
+
+    /// The days the pattern puts between program session `previous` and the later one `i` (indices into `program`).
+    private static func spacing(_ program: [Session], slots: [Int], gaps: [Int]) -> (_ i: Int, _ previous: Int) -> Int {
+        // The slot of the block's nth training day, weeks counted through: two sessions a slot apart are consecutive days of the program.
+        let place = program.indices.map { (weeks: program[$0].weekIndex, slot: slots[$0]) }
+        let held = Set(program.indices.filter { program[$0].skippedAt == nil }.map { place[$0].weeks * gaps.count + place[$0].slot })
+        return { i, previous in
+            var at = place[i].weeks * gaps.count + place[i].slot - 1
+            let stop = place[previous].weeks * gaps.count + place[previous].slot
+            var days = gaps[at % gaps.count]
+            while at > stop, !held.contains(at) { at -= 1; days += gaps[at % gaps.count] }
+            return days
+        }
+    }
+
+    // MARK: Following the lifter (Flexible)
+
+    /// Every unstarted program session after `session` in the program, laid out from `session`'s day with the stored pattern.
+    static func planFollow(_ session: Session, context: ModelContext, now: Date = Date(), calendar: Calendar = .current) -> Plan {
+        func result(_ moves: [Move], _ r: Refusal?) -> Plan {
+            plan(.follow(session), session.meso, moves, refusal: r, context: context, now: now, calendar: calendar)
+        }
+        guard let meso = session.meso, let (gaps, program, slots) = storedPattern(of: meso),
+              let start = program.firstIndex(where: { $0 === session }) else { return result([], .noPattern) }
+        let remaining = program.indices.filter { $0 > start && isUnstarted(program[$0]) }
+        guard !remaining.isEmpty else { return result([], .nothingLeft) }
+        let taken = Set(standing(besides: remaining.map { program[$0] }, context: context).filter { $0.meso?.status != .draft }.map { calendar.startOfDay(for: $0.date) })
+        let daysBefore = spacing(program, slots: slots, gaps: gaps)
+
+        var day = calendar.startOfDay(for: session.date), previous = start
+        var moves: [Move] = []
+        for i in remaining {
+            day = calendar.date(byAdding: .day, value: daysBefore(i, previous), to: day) ?? day
+            while taken.contains(day) { day = calendar.date(byAdding: .day, value: 1, to: day) ?? day }
+            let s = program[i], shift = calendar.dateComponents([.day], from: calendar.startOfDay(for: s.date), to: day).day ?? 0
+            moves.append(Move(session: s, oldDate: s.date, newDate: calendar.date(byAdding: .day, value: shift, to: s.date) ?? day))
+            previous = i
+        }
+        return result(moves, nil)
+    }
+
+    /// Call as a session's first set is logged, before it is stored. In a Flexible block the session's date becomes today and the later
+    /// unstarted sessions are laid out from there. Never stops the logging: a layout that fails leaves their dates as they were, and the
+    /// next first set lays them out again.
+    static func followFirstSet(of session: Session, context: ModelContext, now: Date = Date(), calendar: Calendar = .current,
+                               hooks: SessionItemEditService.ApplyHooks = .init()) {
+        guard ProgramOrder.applies(to: session), session.meso?.status == .active, session.skippedAt == nil,
+              session.status != .completed, !session.hasLoggedSet else { return }
+        let today = calendar.startOfDay(for: now)
+        if !calendar.isDate(session.date, inSameDayAs: today) {
+            session.date = today
+            if session.plannedDate != nil { session.plannedDate = today }
+        }
+        do {
+            try apply(planFollow(session, context: context, now: now, calendar: calendar), in: context, calendar: calendar, hooks: hooks)
+        } catch RescheduleError.nothingToChange, RescheduleError.refused(.nothingLeft) {
+        } catch {
+            print("⚠️ Could not lay out the sessions after this one: \(error)")
+        }
     }
 
     /// The sessions of the program itself, in its order; one the lifter added has no place in it.

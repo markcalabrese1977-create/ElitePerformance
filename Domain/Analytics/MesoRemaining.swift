@@ -4,7 +4,7 @@ import Foundation
 /// How much of the active meso is left, for the "What's next?" panel of the meso summary. While planned sessions remain
 /// before the final week, the block is not finished: no verdict yet, and a new block starts the day after the last one.
 struct MesoRemaining: Equatable {
-    /// Sessions not yet completed whose date is today or later.
+    /// Sessions not yet completed whose date is today or later; in a Flexible block, every one not yet completed.
     let remainingSessions: Int
     /// The last of them, nil when none remain.
     let lastPlannedDate: Date?
@@ -16,10 +16,11 @@ struct MesoRemaining: Equatable {
     /// The default start date of the next block.
     let defaultStart: Date
 
-    static func compute(sessions: [(date: Date, status: SessionStatus)], now: Date = Date(), calendar: Calendar = .current) -> MesoRemaining {
+    static func compute(sessions: [(date: Date, status: SessionStatus)], anyDate: Bool = false, now: Date = Date(),
+                        calendar: Calendar = .current) -> MesoRemaining {
         let today = calendar.startOfDay(for: now)
         let tomorrow = calendar.date(byAdding: .day, value: 1, to: today)!
-        let left = sessions.filter { $0.status != .completed && calendar.startOfDay(for: $0.date) >= today }
+        let left = sessions.filter { $0.status != .completed && (anyDate || calendar.startOfDay(for: $0.date) >= today) }
         guard let last = left.map({ calendar.startOfDay(for: $0.date) }).max() else {
             return MesoRemaining(remainingSessions: 0, lastPlannedDate: nil, weeksRemaining: 0, isFinalWeekOrOver: true, defaultStart: tomorrow)
         }
@@ -33,7 +34,8 @@ struct MesoRemaining: Equatable {
 
     /// How much of a stored block is left. A skipped session is not left to do.
     static func of(_ meso: MesoBlock, now: Date = Date(), calendar: Calendar = .current) -> MesoRemaining {
-        compute(sessions: meso.sessions.filter { $0.skippedAt == nil }.map { ($0.date, $0.status) }, now: now, calendar: calendar)
+        compute(sessions: meso.sessions.filter { $0.skippedAt == nil }.map { ($0.date, $0.status) },
+                anyDate: meso.style == .flexible, now: now, calendar: calendar)
     }
 }
 

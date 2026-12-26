@@ -2431,16 +2431,22 @@ extension SessionItemEditService {
         }.sorted { ($0.date, $0.programIndex ?? 0) < ($1.date, $1.programIndex ?? 0) }
     }
 
+    /// What the Missed card and row list: the overdue sessions, none of a Flexible block, where a past date means nothing was missed.
+    /// (`overdueSessions` itself still has them: "Restore rest days" lays them out again.)
+    private static func shownAsMissed(_ sessions: [Session], now: Date, calendar: Calendar) -> [Session] {
+        overdueSessions(in: sessions, now: now, calendar: calendar).filter { $0.meso?.style != .flexible }
+    }
+
     /// Overdue by one or two days: the card on Today.
     static func recentlyMissed(in sessions: [Session], now: Date = Date(), calendar: Calendar = .current) -> [Session] {
         let cutoff = calendar.date(byAdding: .day, value: -overdueCardDays, to: calendar.startOfDay(for: now)) ?? now
-        return overdueSessions(in: sessions, now: now, calendar: calendar).filter { calendar.startOfDay(for: $0.date) >= cutoff }
+        return shownAsMissed(sessions, now: now, calendar: calendar).filter { calendar.startOfDay(for: $0.date) >= cutoff }
     }
 
     /// Overdue by more than two days: the Program tab's Missed (N) row.
     static func olderMissed(in sessions: [Session], now: Date = Date(), calendar: Calendar = .current) -> [Session] {
         let cutoff = calendar.date(byAdding: .day, value: -overdueCardDays, to: calendar.startOfDay(for: now)) ?? now
-        return overdueSessions(in: sessions, now: now, calendar: calendar).filter { calendar.startOfDay(for: $0.date) < cutoff }
+        return shownAsMissed(sessions, now: now, calendar: calendar).filter { calendar.startOfDay(for: $0.date) < cutoff }
     }
 
     // MARK: Skip

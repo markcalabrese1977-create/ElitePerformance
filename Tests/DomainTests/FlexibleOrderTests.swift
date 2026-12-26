@@ -437,6 +437,61 @@ final class FlexibleOrderAngelaBackupTests: XCTestCase {
         return targets(changes)
     }
 
+    /// The whole store as one string: every value of a full export, but the time it was made.
+    private func snapshot(_ c: ModelContainer) throws -> String {
+        let url = try BackupSnapshotExporter.exportFullBackupJSON(modelContext: ModelContext(c), directory: FileManager.default.temporaryDirectory,
+                                                                  fileName: UUID().uuidString + ".json").url
+        func canonical(_ v: Any) -> String {
+            if let d = v as? [String: Any] { return "{" + d.keys.filter { $0 != "exportedAt" }.sorted().map { "\($0):" + canonical(d[$0]!) }.joined(separator: ",") + "}" }
+            if let a = v as? [Any] {
+                let parts = a.map(canonical)
+                return "[" + (a.first is [String: Any] ? parts.sorted() : parts).joined(separator: "\n") + "]"
+            }
+            return "\(v)"
+        }
+        return canonical(try JSONSerialization.jsonObject(with: Data(contentsOf: url)))
+    }
+
+    /// Flexible, three days on: Today offers the Lower C not yet done, nothing is missed and nothing is written; its first set moves the
+    /// block; finishing it carries to the next Lower C.
+    func test_threeDaysOn_lowerCIsToday_itsFirstSetRelaysTheBlock_andItsLoadsGoToTheNextLowerC() throws {
+        let sandbox = DefaultsSandbox()
+        defer { sandbox.restore(); SessionScreenViewModel.clock = { Date() }; PlaceholderRefresh.clock = { Date() } }
+        let now = day(12, 28, year: 2026), cal = Calendar.current
+        let store = try restore(.flexible, launchedAt: now)
+
+        let lowerC = try session(25, store)
+        XCTAssertEqual(TodaySessions.today(store.all, now: now)?.persistentModelID, lowerC.persistentModelID)
+        XCTAssertEqual(SessionItemEditService.recentlyMissed(in: store.all, now: now).count, 0)
+        XCTAssertEqual(SessionItemEditService.olderMissed(in: store.all, now: now).count, 0)
+        XCTAssertEqual(cal.component(.day, from: lowerC.date), 26, "shown, not moved")
+
+        // Nothing tapped: a second launch three days on leaves every value as it was.
+        let untouched = try snapshot(store.container)
+        StartupBackfills.run(using: store.container)
+        XCTAssertEqual(try snapshot(store.container), untouched)
+
+        let vm = SessionScreenViewModel(session: lowerC)
+        XCTAssertEqual(try snapshot(store.container), untouched, "opening moves nothing")
+        let ex = try XCTUnwrap(vm.exercises.first)
+        vm.handleSetLogged(exerciseID: ex.id, setIndex: 1, context: store.ctx)
+        XCTAssertTrue(lowerC.hasLoggedSet)
+        XCTAssertTrue(cal.isDate(lowerC.date, inSameDayAs: now))
+        XCTAssertTrue(cal.isDate(try session(26, store).date, inSameDayAs: day(12, 30, year: 2026)), "Lower A, two days later")
+
+        let rest = try (25...50).map { try session($0, store) }
+        for (a, b) in zip(rest, rest.dropFirst()) {
+            let gap = try XCTUnwrap(cal.dateComponents([.day], from: cal.startOfDay(for: a.date), to: cal.startOfDay(for: b.date)).day)
+            XCTAssertGreaterThan(gap, 0, "program order kept at \(b.programIndex!)")
+            if gap == 1 { XCTAssertNotEqual(a.dayLabel?.prefix(5), b.dayLabel?.prefix(5), "consecutive days at \(b.programIndex!)") }
+        }
+        print("ORDER| re-laid: " + rest.map { "\($0.programIndex!) \($0.dayLabel!) \($0.date.formatted(.iso8601.year().month().day()))" }.joined(separator: "; "))
+
+        XCTAssertEqual(targets(try finish(25, at: now, store)), [30], "the next Lower C in order")
+        let after = try ModelContext(store.container).fetch(FetchDescriptor<Session>())
+        XCTAssertEqual(TodaySessions.today(after, now: now)?.programIndex, 26)
+    }
+
     /// Three days late, after Lower A's planned date (Dec 28) and before the next Lower C: both styles write Jan 1.
     func test_lowerCFinishedThreeDaysLate_goesToTheNextLowerC() throws {
         XCTAssertEqual(try lateLowerC(finishedOn: day(12, 29, year: 2026), .flexible), [30])

@@ -51,6 +51,8 @@ enum BlockReschedule {
         case shift(Session, days: Int)
         /// `gaps`: the pattern to lay out and store; nil lays out the stored one.
         case restore(MesoBlock, gaps: [Int]?)
+        /// The sessions after this one, laid out from its day.
+        case follow(Session)
     }
 
     struct Plan {
@@ -156,6 +158,7 @@ enum BlockReschedule {
         switch p.kind {
         case .shift(let session, let days): return planShift(session, days: days, context: context, now: p.now, calendar: calendar)
         case .restore(let meso, let gaps): return planRestore(meso, gaps: gaps, context: context, now: p.now, calendar: calendar)
+        case .follow(let session): return planFollow(session, context: context, now: p.now, calendar: calendar)
         }
     }
 

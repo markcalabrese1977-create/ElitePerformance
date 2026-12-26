@@ -93,8 +93,7 @@ struct TodayTabView: View {
 
     /// True when today has a planned (not started) session that can be pushed.
     private var canRestToday: Bool {
-        guard let session = todaySession else { return false }
-        return session.status == .planned && session.meso != nil
+        todaySession.map { TodaySessions.canRest($0) } ?? false
     }
 
     private var canSkipToday: Bool { todaySession.map(TodaySessions.canSkip) ?? false }
@@ -675,9 +674,20 @@ enum TodaySessions {
 
     static func isScheduled(_ session: Session) -> Bool { session.meso?.status == .draft }
 
+    /// A session of the active block when that block is followed in program order.
+    static func isFlexible(_ session: Session) -> Bool { session.meso?.status == .active && session.meso?.style == .flexible }
+
     static func upcoming(_ sessions: [Session], now: Date = Date(), calendar: Calendar = .current) -> [Session] {
         let todayStart = calendar.startOfDay(for: now)
         let tomorrowStart = calendar.date(byAdding: .day, value: 1, to: todayStart)!
+        // Flexible: everything of the block still to do but the one Today shows, in program order, whatever its date.
+        let list = visible(sessions, now: now, calendar: calendar)
+        if list.contains(where: isFlexible) {
+            let shown = today(sessions, now: now, calendar: calendar)?.persistentModelID
+            let block = list.filter { isFlexible($0) && $0.status != .completed && $0.persistentModelID != shown }
+            let others = (list.filter { !isFlexible($0) } + scheduled(sessions)).filter { $0.date >= tomorrowStart }
+            return ProgramOrder.listed(block) + others.sorted { $0.date < $1.date }
+        }
         return (visible(sessions, now: now, calendar: calendar) + scheduled(sessions))
             .filter { $0.date >= tomorrowStart }
             .sorted { $0.date < $1.date }
@@ -686,7 +696,19 @@ enum TodaySessions {
     static func today(_ sessions: [Session], now: Date = Date(), calendar: Calendar = .current) -> Session? {
         let todayStart = calendar.startOfDay(for: now)
         let todayEnd = calendar.date(byAdding: .day, value: 1, to: todayStart)!
-        return visible(sessions, now: now, calendar: calendar).first { $0.date >= todayStart && $0.date < todayEnd }
+        let list = visible(sessions, now: now, calendar: calendar)
+        let dated = { (s: Session) in s.date >= todayStart && s.date < todayEnd }
+        guard list.contains(where: isFlexible) else { return list.first(where: dated) }
+        // Flexible: the session under way; else one the lifter added for today; else the next one in the program, whatever its date.
+        let open = list.filter { isFlexible($0) && $0.status != .completed }
+        return ProgramOrder.listed(open.filter { $0.status == .inProgress || $0.hasLoggedSet }).first
+            ?? open.first { $0.isAddedByLifter && dated($0) }
+            ?? open.filter { ProgramOrder.applies(to: $0) && BlockReschedule.isUnstarted($0) }.min(by: ProgramOrder.precedes)
+    }
+
+    /// Rest today moves the sessions dated today: it is offered only when the one shown is. A Flexible block can show one dated another day.
+    static func canRest(_ session: Session, now: Date = Date(), calendar: Calendar = .current) -> Bool {
+        session.status == .planned && session.meso != nil && calendar.isDate(session.date, inSameDayAs: now)
     }
 
     /// "Skip session" is offered for today's session only while nothing is logged in it.
