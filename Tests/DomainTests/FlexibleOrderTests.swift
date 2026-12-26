@@ -1008,3 +1008,50 @@ final class FlexibleLayoutRegionTests: FlexibleRulesTestCase {
         XCTAssertEqual(days(r.s), before)
     }
 }
+
+/// A day that holds only an unstarted session of a Flexible block's program still takes a session the lifter adds or repeats.
+@MainActor
+final class FlexibleAddOnAPlannedDayTests: FlexibleRulesTestCase {
+
+    private func taken(_ x: Session, _ ctx: ModelContext) throws -> Bool {
+        AddedSessionRepeat.isTaken(x.date, by: try ctx.fetch(FetchDescriptor<Session>()), calendar: cal)
+    }
+
+    func test_anUnstartedPlannedSession_doesNotHoldItsDay_onFlexibleOnly() throws {
+        for (style, holds) in [(ScheduleStyle.flexible, false), (.fixed, true)] {
+            let r = try rules(style)
+            XCTAssertEqual(try taken(r.s[1], r.ctx), holds, "\(style)")
+        }
+    }
+
+    func test_aStartedDoneOrAddedSession_stillHoldsItsDay() throws {
+        let r = try rules()
+        try train(r.s[0], on: 7, r.ctx)
+        XCTAssertTrue(try taken(r.s[0], r.ctx), "done")
+        r.s[1].items[0].actualReps = [8, 0, 0]; r.s[1].status = .inProgress
+        let added = session(r.ctx, r.meso, at(12, 20, 12), label: "Athletic", item())
+        r.s[2].meso?.status = .draft
+        try r.ctx.save()
+        XCTAssertTrue(try taken(r.s[1], r.ctx), "under way")
+        XCTAssertTrue(try taken(added, r.ctx), "one added session a day")
+        XCTAssertTrue(try taken(r.s[2], r.ctx), "a block not yet active keeps its days")
+    }
+
+    func test_repeatingOntoAPlannedDay_addsIt_leavesThePlannedOne_andTodayShowsTheAdded() throws {
+        let r = try rules()
+        let athletic = session(r.ctx, r.meso, at(12, 3, 12), label: "Athletic", item(id: "bench_press"))
+        try train(athletic, on: 3, r.ctx)
+        try train(r.s[0], on: 7, r.ctx)
+        let planned = r.s[1], date = planned.date
+        let option = try XCTUnwrap(AddedSessionRepeat.options(in: try r.ctx.fetch(FetchDescriptor<Session>())).first)
+        let added = try AddedSessionRepeat.create(option, on: planned.date, week: 1, meso: r.meso, in: r.ctx)
+        XCTAssertEqual(planned.date, date, "the planned one is not moved")
+        XCTAssertEqual(planned.status, .planned); XCTAssertNil(planned.skippedAt)
+        let all = try r.ctx.fetch(FetchDescriptor<Session>(sortBy: [SortDescriptor(\Session.date)]))
+        XCTAssertTrue(TodaySessions.today(all, now: at(12, 8, 9)) === added, "the added one takes the day")
+        XCTAssertEqual(TodaySessions.upcoming(all, now: at(12, 8, 9)).first?.persistentModelID, planned.persistentModelID, "and the planned one is next in line")
+        try train(added, on: 8, r.ctx)
+        let after = try r.ctx.fetch(FetchDescriptor<Session>(sortBy: [SortDescriptor(\Session.date)]))
+        XCTAssertTrue(TodaySessions.today(after, now: at(12, 9, 9)) === planned)
+    }
+}

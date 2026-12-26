@@ -41,9 +41,14 @@ enum AddedSessionRepeat {
         }
     }
 
-    /// A day takes one session; a skipped one does not hold its day.
+    /// A day takes one session; a skipped one does not hold its day. Nor, in the active Flexible block, does a planned session nobody has
+    /// started: the added one takes the day and the planned one stays next in line.
     static func isTaken(_ date: Date, by sessions: [Session], calendar: Calendar = .current) -> Bool {
-        sessions.contains { $0.skippedAt == nil && calendar.isDate($0.date, inSameDayAs: date) }
+        sessions.contains { $0.skippedAt == nil && calendar.isDate($0.date, inSameDayAs: date) && !givesUpItsDay($0) }
+    }
+
+    private static func givesUpItsDay(_ s: Session) -> Bool {
+        ProgramOrder.applies(to: s) && s.meso?.status == .active && BlockReschedule.isUnstarted(s)
     }
 
     /// The new planned session: the source's lifts, order, sets, rep and effort targets, each lift at the load last used for it on any
