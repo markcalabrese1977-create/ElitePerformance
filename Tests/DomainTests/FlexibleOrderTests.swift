@@ -569,6 +569,24 @@ final class SkipHandForwardTests: SkipHandForwardTestCase {
         }
     }
 
+    /// A fixed-load lift's plan is handed forward like any other: the load last used moves to the next session.
+    func test_skip_handsAFixedLoadOnToo_inBothStyles() throws {
+        for style in ScheduleStyle.allCases {
+            let b = try make(style)
+            pin(at(12, 8, 9))
+            let profile = UserProfile()
+            profile.setProgressionExempt(true, exerciseId: b.done.items[0].exerciseId)
+            b.ctx.insert(profile)
+            b.first.items[0].suggestedLoad = 100; b.first.items[0].plannedLoadsBySet = [100, 100, 100]
+            PlanMemoryEngine(context: b.ctx).carryForwardPlans(from: b.done, now: at(12, 7, 13))
+            XCTAssertEqual(loads(b.first), [110], "\(style)")
+            for s in [b.done, b.first, b.second, b.next] { s.items[0].updatedAt = at(12, 1) }
+            try b.ctx.save()
+            try skip(b.first, b)
+            XCTAssertEqual(loads(b.second, b.next), [110, 100], "\(style)")
+        }
+    }
+
     func test_nothingLogged_skip_handsItOnToo() throws {
         let (b, coach) = try written()
         try SessionItemEditService.skipUnlogged(b.first, now: at(12, 14, 9), in: b.ctx)
