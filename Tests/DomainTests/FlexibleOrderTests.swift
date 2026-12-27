@@ -1575,3 +1575,42 @@ final class FlexibleAdherenceTests: FlexibleOrderTestCase {
         }
     }
 }
+
+/// Adherence and weekly sets for a Flexible block: nothing is due by a date. "Today" is Tue Dec 22.
+@MainActor
+final class FlexibleAnalyticsTests: FlexibleOrderTestCase {
+    private func snapshot(_ b: Block) throws -> AnalyticsSnapshot {
+        AnalyticsEngine(sessions: try b.ctx.fetch(FetchDescriptor<Session>()), customExercises: [], bodyWeight: nil).snapshot
+    }
+}
+
+/// Weekly sets per muscle for a Flexible block: a session still to do is due in no week. "Today" is Tue Dec 22.
+@MainActor
+final class FlexibleWeeklySetsTests: FlexibleOrderTestCase {
+    /// The week of Dec 7 (the done session), with two more sessions dated in it: one still to do, one skipped.
+    private func week(_ style: ScheduleStyle) throws -> MuscleWeek {
+        let b = try make(style)
+        b.first.date = at(12, 8, 12); b.first.plannedDate = b.first.date
+        b.second.date = at(12, 9, 12); b.second.plannedDate = b.second.date; b.second.skippedAt = at(12, 9, 12)
+        try b.ctx.save()
+        let snap = AnalyticsEngine(sessions: try b.ctx.fetch(FetchDescriptor<Session>()), customExercises: [], bodyWeight: nil).snapshot
+        return try XCTUnwrap(MuscleVolume.weekly(in: snap, asOf: now).first)
+    }
+
+    func test_aSessionStillToDo_countsInNoWeek_aSkippedOneDoes() throws {
+        let flexible = try week(.flexible), fixed = try week(.fixed)
+        XCTAssertEqual([flexible.completedSessions, flexible.plannedSessions], [1, 2])
+        XCTAssertEqual([fixed.completedSessions, fixed.plannedSessions], [1, 3])
+        XCTAssertTrue(flexible.isFlexible); XCTAssertFalse(fixed.isFlexible)
+        XCTAssertEqual(flexible.sessionsText, "1"); XCTAssertEqual(fixed.sessionsText, "1/3")
+    }
+
+    func test_aSessionDone_countsInTheWeekItWasDone() throws {
+        let b = try make(.flexible)
+        done(b.first.items[0], reps: 8, load: 100)
+        b.first.status = .completed; b.first.date = at(12, 9, 12); b.first.completedAt = b.first.date; b.first.plannedDate = at(12, 16, 12)
+        try b.ctx.save()
+        let snap = AnalyticsEngine(sessions: try b.ctx.fetch(FetchDescriptor<Session>()), customExercises: [], bodyWeight: nil).snapshot
+        XCTAssertEqual(MuscleVolume.weekly(in: snap, asOf: now).first?.completedSessions, 2)
+    }
+}
