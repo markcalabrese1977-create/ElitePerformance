@@ -2325,20 +2325,18 @@ final class SessionScreenViewModel: ObservableObject {
             .filter { $0.index <= exercise.targetSets }
             .last ?? exercise.sets.last
 
-        // With a top set the new back-off row goes BEFORE the top tail: every row past the planned
-        // back-offs moves down one, so the top set keeps its role and its logged data.
-        let hasTop = exercise.sets.contains(where: \.isTop)
-        let nextIndex = hasTop ? exercise.targetSets + 1 : (exercise.sets.map(\.index).max() ?? 0) + 1
-        if hasTop {
-            for i in exercise.sets.indices where exercise.sets[i].index > exercise.targetSets {
-                exercise.sets[i].index += 1
-            }
+        // The new row is the next planned row, so it is the one the card shows: every row past the planned ones (the spare row
+        // kept off screen, a top set) moves down one and keeps its role and its logged data.
+        let nextIndex = exercise.targetSets + 1
+        for i in exercise.sets.indices where exercise.sets[i].index > exercise.targetSets {
+            exercise.sets[i].index += 1
         }
 
         let plannedLoad = seedSet?.plannedLoad ?? 0
         let plannedReps = seedSet?.plannedReps ?? 10
         let plannedRIR = seedSet?.plannedRIR ?? 2
 
+        let bodyweight = Self.isBodyweight(exercise.exerciseId, in: session)
         let newSet = UISessionSet(
             index: nextIndex,
             exerciseId: exercise.exerciseId,
@@ -2351,7 +2349,10 @@ final class SessionScreenViewModel: ObservableObject {
             status: .notStarted,
             usedRestPause: false,
             restPausePattern: "",
-            unit: loadUnit
+            unit: loadUnit,
+            // As on a normal open: it takes the lift's load, or a weighted lift waits for one.
+            emptyLoadWhenUnplanned: !bodyweight,
+            isBodyweight: bodyweight
         )
 
         exercise.targetSets += 1

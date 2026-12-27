@@ -149,7 +149,7 @@ final class EarnedVolumeCharacterizationTests: XCTestCase {
         XCTAssertEqual(vm.exercises[0].sets.count, 4, "init always builds max(4, targetSets) rows")
         vm.addSet(toExerciseID: vm.exercises[0].id, context: ctx)
         XCTAssertEqual(vm.exercises[0].targetSets, 4)
-        XCTAssertEqual(vm.exercises[0].sets.map(\.index), [1, 2, 3, 4, 5], "Add Set appends index max+1 = 5; the visible 4th row is the pre-existing one")
+        XCTAssertEqual(vm.exercises[0].sets.map(\.index), [1, 2, 3, 4, 5], "Add Set inserts index 4; the spare row moves to 5")
         XCTAssertEqual(item.targetSets, 4, "addSet persists targetSets on this item")
 
         let row4 = vm.exercises[0].sets[3]
@@ -157,9 +157,9 @@ final class EarnedVolumeCharacterizationTests: XCTestCase {
 
         log(vm, ctx, set: 4, load: "105")
 
-        XCTAssertEqual(row4.plannedLoad, 0, "SURPRISING: visible 4th row planned load is 0")
-        XCTAssertEqual(row5.plannedLoad, 100, "SURPRISING: the set-3 seed (load 100) landed on the HIDDEN 5th row")
-        XCTAssertEqual(item.plannedLoadsBySet, [100, 100, 100, 0, 0], "the hidden 5th row is past targetSets: its UI seed is not written, the padding stays 0")
+        XCTAssertEqual(row4.plannedLoad, 100, "the visible 4th row takes the set-3 seed")
+        XCTAssertEqual(row5.plannedLoad, 0, "the spare row, off screen, has no plan")
+        XCTAssertEqual(item.plannedLoadsBySet, [100, 100, 100, 100, 0])
         XCTAssertEqual(item.actualLoads[3], 105)
         XCTAssertEqual(item.actualReps[3], 8)
         XCTAssertEqual(item.actualReps.count, 5, "arrays are sized to UI rows (5), not targetSets (4)")
@@ -177,14 +177,13 @@ final class EarnedVolumeCharacterizationTests: XCTestCase {
         let prefilled = vm.exercises[0].sets[3].actualLoadText
         log(vm, ctx, set: 4, load: nil)   // leave the prefilled text untouched
 
-        XCTAssertEqual(prefilled, "0", "SURPRISING: the visible 4th row's planned/prefilled load is 0 (built before targetSets was bumped)")
-        XCTAssertEqual(item.actualLoads[3], 0, "SURPRISING: logging with the prefilled text stores load 0 with reps > 0")
+        XCTAssertEqual(prefilled, "100", "the added set is prefilled with the lift's load")
+        XCTAssertEqual(item.actualLoads[3], 100)
         XCTAssertEqual(item.actualReps[3], 8)
         XCTAssertEqual(item.actualReps[4], 0, "hidden 5th row stays unlogged")
-        // Coaching: a 0-load set is not a working set, so the engine sees 3 of 4 -> RULE 3 hold.
+        // Coaching: the added set counts as a working set, so all 4 are logged and the load goes up.
         let r = CoachingEngine.recommend(for: item)
-        XCTAssertEqual(r?.nextSuggestedLoad, 100)
-        XCTAssertTrue(r?.message.contains("3 of 4 planned sets logged") ?? false, "SURPRISING: bump withheld because the prefilled 0-load 4th set does not count")
+        XCTAssertEqual(r?.nextSuggestedLoad, 105)
     }
 
     func test_addSet_programTabPaddedPlannedLoad() throws {
@@ -196,8 +195,8 @@ final class EarnedVolumeCharacterizationTests: XCTestCase {
         vm.addSet(toExerciseID: vm.exercises[0].id, context: ctx)
         let prefilled = vm.exercises[0].sets[3].actualLoadText
         log(vm, ctx, set: 4, load: nil)
-        XCTAssertEqual(prefilled, "0")
-        XCTAssertEqual(item.actualLoads[3], 0, "same as the unpadded case: padded 0 planned load prefills 0")
+        XCTAssertEqual(prefilled, "100")
+        XCTAssertEqual(item.actualLoads[3], 100, "same as the unpadded case: the padded 0 is replaced by the new row")
         XCTAssertEqual(item.plannedLoadsBySet.count, 5)
     }
 
@@ -349,8 +348,8 @@ final class EarnedVolumeCharacterizationTests: XCTestCase {
     // MARK: A2. Padded slots and the stored-0 RIR sentinel
 
     /// Device repro c): a Program-tab-padded item (4th slot is 0 load / 0 reps / 0 RIR), Add Set,
-    /// top set logged in the visible 4th row. The pre-existing 4th row was built from the padded
-    /// 0 RIR; after logging, a rebuilt screen shows the row as a planned working row.
+    /// top set logged in the visible 4th row. After logging, a rebuilt screen shows the row as a
+    /// planned working row.
     func test_A2_paddedZeroRIR_isUnset_onTheAddedRowBeforeAndAfterLogging() throws {
         let ctx = try makeContext()
         let session = Session(date: Date(), weekIndex: 1, items: [])
@@ -374,10 +373,9 @@ final class EarnedVolumeCharacterizationTests: XCTestCase {
         let reopened = SessionScreenViewModel(session: session)
         let row4 = reopened.exercises[0].sets[3]
         XCTAssertEqual(row4.plannedRIR, 2, "after logging, the row must not read '@ 0 RIR' either")
-        // Cause of "SUGGESTED 290": row 4 is inside targetSets (Add Set made it 4) and its stored
-        // per-set load is 0, so the rebuild falls back to the item's suggested load.
-        XCTAssertEqual(item.plannedLoadsBySet[3], 0)
-        XCTAssertEqual(row4.plannedLoad, 290, "planned row with no per-set load takes the item's suggested load")
+        // The added row is planned at the lift's load, and reads the same after reopening.
+        XCTAssertEqual(item.plannedLoadsBySet[3], 290)
+        XCTAssertEqual(row4.plannedLoad, 290)
     }
 
     /// A carry-forward write onto a materialized target must not fill padded slots past targetSets.
