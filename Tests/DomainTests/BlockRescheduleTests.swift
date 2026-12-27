@@ -285,6 +285,12 @@ final class RestPatternEditorTests: BlockRescheduleTestCase {
         XCTAssertEqual(gaps(chest, back, quads), [1, 1, 1], "same half, different muscles")
         // A full-body day trains neither half most, so nothing is suggested around it, however much is shared.
         let full = day("Full", [.quads: 5, .chest: 5])
+        let quadDay = day("Quads", [.quads: 4]), hamDay = day("Hams", [.hamstrings: 4])
+        XCTAssertEqual(RestPatternSuggestion.suggest([quadDay, hamDay]).gaps, [1, 1])
+        XCTAssertEqual(RestPatternSuggestion.suggest([quadDay, hamDay], keepingHalvesApart: true).gaps, [2, 2])
+        XCTAssertEqual(RestPatternSuggestion.suggest([quadDay, hamDay], keepingHalvesApart: true).reasons.first,
+                       "Quads, then Hams: both lower body, which this block keeps off back-to-back days, so 1 rest day between them.")
+        XCTAssertEqual(RestPatternSuggestion.suggest([full, full], keepingHalvesApart: true).gaps, [1, 1], "full body never conflicts on region")
         let s = RestPatternSuggestion.suggest([full, full])
         XCTAssertEqual(s.gaps, [1, 1]); XCTAssertEqual(s.reasons.first, "Full trains both halves of the body, so no rest day is suggested around it.")
         XCTAssertEqual(RestPatternSuggestion.suggest([day("Core", [:]), quads]).reasons, ["Core has no exercises with a known muscle, so no rest day is suggested around it."])

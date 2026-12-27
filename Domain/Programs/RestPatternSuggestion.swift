@@ -45,21 +45,25 @@ enum RestPatternSuggestion {
         }
 
         /// The one test of two days wanting rest between them, for Suggest, the question before a first set and the Flexible layout: the
-        /// same half of the body AND about half or more of the same muscle work. A day that trains both halves never conflicts.
-        func conflicts(with other: Day) -> Bool { region != nil && region == other.region && shared(with: other) >= sharedWork }
+        /// same half of the body AND (the block's switch keeps the halves apart, OR about half or more of the same muscle work). A day that
+        /// trains both halves never conflicts.
+        func conflicts(with other: Day, keepingHalvesApart: Bool) -> Bool {
+            region != nil && region == other.region && (keepingHalvesApart || shared(with: other) >= sharedWork)
+        }
     }
 
-    static func suggest(_ days: [Day]) -> Suggestion {
+    static func suggest(_ days: [Day], keepingHalvesApart: Bool = false) -> Suggestion {
         var gaps: [Int] = [], reasons: [String] = [], different = false
         for i in days.indices {
             let a = days[i], b = days[(i + 1) % days.count], work = a.shared(with: b)
-            let rests = a.conflicts(with: b)
+            let rests = a.conflicts(with: b, keepingHalvesApart: keepingHalvesApart)
             gaps.append(rests ? 2 : 1)
             guard let half = a.region, b.region != nil else { continue }       // said below, once a day
             guard half == b.region else { different = true; continue }
-            reasons.append("\(a.name), then \(b.name): both \(half.rawValue) body, " + (rests
-                ? "and about \(work)% of their muscle work is the same, so 1 rest day between them."
-                : "but only about \(work)% of their muscle work is the same, so no rest day."))
+            reasons.append("\(a.name), then \(b.name): both \(half.rawValue) body, " + (!rests
+                ? "but only about \(work)% of their muscle work is the same, so no rest day."
+                : work >= sharedWork ? "and about \(work)% of their muscle work is the same, so 1 rest day between them."
+                : "which this block keeps off back-to-back days, so 1 rest day between them."))
         }
         if different { reasons.append("\(reasons.isEmpty ? "Neighbouring days" : "The other neighbouring days") train different halves of the body, so no rest day.") }
         for d in days where d.region == nil {
@@ -71,7 +75,8 @@ enum RestPatternSuggestion {
 
     /// For `meso`, from the program sessions still to be done (all of a day's, when none of that day is left). Sessions the lifter added
     /// have no place in the program and don't count. nil when the block has no pattern its sessions fit.
-    static func suggest(for meso: MesoBlock, context: ModelContext) -> Suggestion? {
+    /// `keepingHalvesApart`: the switch as the lifter has it on screen; nil reads the block's.
+    static func suggest(for meso: MesoBlock, keepingHalvesApart: Bool? = nil, context: ModelContext) -> Suggestion? {
         guard let count = meso.dayGaps?.count, let names = BlockReschedule.dayNames(meso) else { return nil }
         let program = BlockReschedule.program(of: meso)
         guard let slots = BlockReschedule.slots(of: program, days: count) else { return nil }
@@ -81,7 +86,7 @@ enum RestPatternSuggestion {
             var day = Day(name: names[n])
             credit((left.isEmpty ? all : left).flatMap(\.items), &day)
             return day
-        })
+        }, keepingHalvesApart: keepingHalvesApart ?? meso.keepsHalvesApart)
     }
 
     /// Credits `items` to a day's muscles by share, the lifter's own exercises included.

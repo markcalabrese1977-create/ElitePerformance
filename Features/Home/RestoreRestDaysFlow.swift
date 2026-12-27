@@ -11,7 +11,9 @@ enum RestoreRestDaysText {
 
     /// The menu item is there only for a block that knows its rest pattern.
     static let suggestTitle = "Suggest"
-    static let editorFooter = "Suggest fills in a rest day only where two neighbouring days train mostly the same muscles. Add more if you want them. Nothing changes until you confirm."
+    static func editorFooter(keepingHalvesApart: Bool) -> String {
+        "Suggest fills in a rest day only where two neighbouring days train \(keepingHalvesApart ? "the same half of the body" : "mostly the same muscles"). Add more if you want them. Nothing changes until you confirm."
+    }
     static func rest(_ days: Int) -> String { days == 0 ? "No rest day after" : "\(days) rest day\(days == 1 ? "" : "s") after" }
 
     /// A pattern that isn't whole weeks long moves on through the week; nil for one that stays put.
@@ -142,13 +144,13 @@ struct RestoreRestDaysFlow: View {
                 }
             }
             Button(RestoreRestDaysText.suggestTitle) {
-                suggestion = RestPatternSuggestion.suggest(for: meso, context: modelContext)
+                suggestion = RestPatternSuggestion.suggest(for: meso, keepingHalvesApart: keepsHalvesApart, context: modelContext)
                 if let suggestion { gaps = suggestion.gaps }
             }
         } header: {
             Text("Rest days after each day")
         } footer: {
-            Text(RestoreRestDaysText.editorFooter)
+            Text(RestoreRestDaysText.editorFooter(keepingHalvesApart: keepsHalvesApart))
         }
         Section {
             Toggle(RestoreRestDaysText.switchTitle, isOn: $keepsHalvesApart)

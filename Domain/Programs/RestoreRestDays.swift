@@ -36,14 +36,15 @@ extension BlockReschedule {
         var daysBefore = spacing(program, slots: slots, gaps: gaps), trainedBefore: Int?
         var day = max(calendar.startOfDay(for: next), today), previous: Int?
         if meso.style == .flexible {
-            daysBefore = keepingSimilarDaysApart(daysBefore, program: program, slots: slots, days: gaps.count, context: context)
+            daysBefore = keepingSimilarDaysApart(daysBefore, program: program, slots: slots, days: gaps.count,
+                                                 halvesApart: apart ?? meso.keepsHalvesApart, context: context)
             // The session trained the day before the layout starts is a neighbour too.
             trainedBefore = program.indices.last { program[$0].hasLoggedSet && calendar.dateComponents([.day], from: calendar.startOfDay(for: program[$0].date), to: day).day == 1 }
         }
         var moves: [Move] = []
         for i in remaining {
             if let previous { day = calendar.date(byAdding: .day, value: daysBefore(i, previous), to: day) ?? day }
-            else if let trainedBefore, daysBefore(i, trainedBefore) > 1, conflict(program[i], program[trainedBefore], context: context) {
+            else if let trainedBefore, daysBefore(i, trainedBefore) > 1, conflict(program[i], program[trainedBefore], halvesApart: apart ?? meso.keepsHalvesApart, context: context) {
                 day = calendar.date(byAdding: .day, value: 1, to: day) ?? day
             }
             while taken.contains(day) { day = calendar.date(byAdding: .day, value: 1, to: day) ?? day }
@@ -73,19 +74,19 @@ extension BlockReschedule {
     /// `daysBefore`, with a day between two neighbours that conflict, unless they are neighbours in the pattern: those keep the pattern's
     /// spacing.
     private static func keepingSimilarDaysApart(_ daysBefore: @escaping (Int, Int) -> Int, program: [Session], slots: [Int], days: Int,
-                                           context: ModelContext) -> (_ i: Int, _ previous: Int) -> Int {
+                                           halvesApart: Bool, context: ModelContext) -> (_ i: Int, _ previous: Int) -> Int {
         let day = RestPatternSuggestion.days(context: context)
         let place = program.indices.map { program[$0].weekIndex * days + slots[$0] }
         return { i, previous in
             let gap = daysBefore(i, previous)
-            guard place[i] != place[previous] + 1, day(program[i]).conflicts(with: day(program[previous])) else { return gap }
+            guard place[i] != place[previous] + 1, day(program[i]).conflicts(with: day(program[previous]), keepingHalvesApart: halvesApart) else { return gap }
             return max(gap, 2)
         }
     }
 
-    private static func conflict(_ a: Session, _ b: Session, context: ModelContext) -> Bool {
+    private static func conflict(_ a: Session, _ b: Session, halvesApart: Bool, context: ModelContext) -> Bool {
         let day = RestPatternSuggestion.days(context: context)
-        return day(a).conflicts(with: day(b))
+        return day(a).conflicts(with: day(b), keepingHalvesApart: halvesApart)
     }
 
     // MARK: Following the lifter (Flexible)
@@ -102,7 +103,8 @@ extension BlockReschedule {
         let remaining = program.indices.filter { $0 != start && isUnstarted(program[$0]) }
         guard !remaining.isEmpty else { return result([], .nothingLeft) }
         let taken = Set(standing(besides: remaining.map { program[$0] }, context: context).filter { $0.meso?.status != .draft }.map { calendar.startOfDay(for: $0.date) })
-        let daysBefore = keepingSimilarDaysApart(spacing(program, slots: slots, gaps: gaps), program: program, slots: slots, days: gaps.count, context: context)
+        let daysBefore = keepingSimilarDaysApart(spacing(program, slots: slots, gaps: gaps), program: program, slots: slots, days: gaps.count,
+                                                 halvesApart: meso.keepsHalvesApart, context: context)
 
         var day = calendar.startOfDay(for: session.date), previous = start
         var moves: [Move] = []
@@ -226,7 +228,7 @@ extension BlockReschedule {
         }
         if before == nil {
             let day = RestPatternSuggestion.days(context: context), starting = day(session)
-            before = trained.first { daysAgo($0) == 1 && starting.conflicts(with: day($0)) }
+            before = trained.first { daysAgo($0) == 1 && starting.conflicts(with: day($0), keepingHalvesApart: meso.keepsHalvesApart) }
         }
         guard let before else { return nil }
         let days = daysAgo(before)
