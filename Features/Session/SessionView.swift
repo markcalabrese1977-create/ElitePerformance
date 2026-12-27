@@ -322,6 +322,8 @@ struct SessionView: View {
             }
         }
         .onAppear {
+            // A program load on another tab can delete the session this screen was left open on: leave, without reading it.
+            guard viewModel.session.isLive else { dismiss(); return }
             disableIdleTimerIfNeeded()
             viewModel.refreshFromSession()
             // Once per appearance (not per body evaluation): history is fixed while the screen is open.
@@ -1853,6 +1855,7 @@ final class SessionScreenViewModel: ObservableObject {
     }
 
     func refreshFromSession() {
+        guard session.isLive else { return }
         let refreshed = SessionScreenViewModel(session: session)
         self.title = refreshed.title
         self.subtitle = refreshed.subtitle

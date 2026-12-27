@@ -1,6 +1,7 @@
 import XCTest
 import SwiftData
 import SwiftUI
+import Combine
 @testable import ElitePerformance
 
 /// A Flexible block is followed in program order, whatever the dates. Blocks as in `StillAheadTestCase`: Upper A done Dec 7, then
@@ -1856,5 +1857,36 @@ final class DeletedSessionScreenTests: BlockRescheduleTestCase {
     }
     func test_anOpenDayEditor_survivesTheLoad() async throws {
         try await loadUnder { _, b in NavigationStack { ProgramDayDetailView(session: ProgramOrder.listed(b.sessions)[0]) } }
+    }
+
+    /// A session screen left open on one tab while the load runs from another, then returned to.
+    private func comeBack<V: View>(to screen: @escaping (Session) -> V) async throws {
+        let (ctx, b) = try world()
+        let tabs = TabSwitch()
+        let open = ProgramOrder.listed(b.sessions)[0]
+        let window = try show(TwoTabs(tabs: tabs, first: NavigationStack { screen(open) }).modelContainer(keep.last!))
+        defer { window.isHidden = true }
+        try await Task.sleep(nanoseconds: 700_000_000)
+        tabs.selection = 1
+        try await Task.sleep(nanoseconds: 700_000_000)
+        try MaintenanceProgramSeeder.seed(from: b, trainingWeekdays: [2, 6], totalWeeks: 1, startDate: at(12, 25), context: ctx)
+        tabs.selection = 0
+        try await Task.sleep(nanoseconds: 1_500_000_000)
+    }
+
+    func test_returningToAnOpenSessionScreen_afterTheLoad_doesNotReadIt() async throws { try await comeBack { SessionView(session: $0) } }
+    func test_returningToAnOpenDayEditor_afterTheLoad_doesNotReadIt() async throws { try await comeBack { ProgramDayDetailView(session: $0) } }
+}
+
+private final class TabSwitch: ObservableObject { @Published var selection = 0 }
+
+private struct TwoTabs<First: View>: View {
+    @ObservedObject var tabs: TabSwitch
+    let first: First
+    var body: some View {
+        TabView(selection: $tabs.selection) {
+            first.tabItem { Text("One") }.tag(0)
+            Text("Other").tabItem { Text("Two") }.tag(1)
+        }
     }
 }
