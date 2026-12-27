@@ -364,7 +364,7 @@ struct TodaySessionCard: View {
                     .font(.headline)
             }
 
-            Text(session.date, style: .date)
+            (TodaySessions.earliestText(session).map { Text($0) } ?? Text(session.date, style: .date))
                 .font(.subheadline)
                 .foregroundColor(.secondary)
 
@@ -436,7 +436,7 @@ struct SessionSummaryRow: View {
                         .fontWeight(.semibold)
                 }
 
-                Text(session.date.formatted(date: .abbreviated, time: .omitted))
+                Text(ProgramListSessions.dateText(session))
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
@@ -722,6 +722,15 @@ enum TodaySessions {
     }
 
     static func nextLine(_ session: Session) -> String {
-        "Next: \(session.dayLabel ?? "Session"), \(session.date.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day()))"
+        let day = session.date.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day())
+        return "Next: \(session.dayLabel ?? "Session"), \(isEarliestOnly(session) ? "earliest " : "")\(day)"
+    }
+
+    /// An unstarted program session of a Flexible block: its date is only the earliest it is expected.
+    private static func isEarliestOnly(_ session: Session) -> Bool { ProgramOrder.applies(to: session) && BlockReschedule.isUnstarted(session) }
+
+    /// Today's card date for such a session; nil for any other, which shows its date as it is.
+    static func earliestText(_ session: Session) -> String? {
+        isEarliestOnly(session) ? "Earliest \(session.date.formatted(date: .long, time: .omitted))" : nil
     }
 }

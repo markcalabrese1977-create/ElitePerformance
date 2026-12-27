@@ -1614,3 +1614,22 @@ final class FlexibleWeeklySetsTests: FlexibleOrderTestCase {
         XCTAssertEqual(MuscleVolume.weekly(in: snap, asOf: now).first?.completedSessions, 2)
     }
 }
+
+/// The Program tab and Today, for a Flexible block: a count done out of the total, and dates named as the earliest.
+@MainActor
+final class FlexibleProgramAndTodayReadsTests: FlexibleOrderTestCase {
+    func test_theProgramTab_countsDoneOutOfTheTotal() throws {
+        for (style, text) in [(ScheduleStyle.flexible, "1 of 4 sessions done"), (.fixed, "3 upcoming sessions")] {
+            XCTAssertEqual(ProgramListSessions.countText(try make(style).meso, upcoming: 3), text)
+        }
+    }
+
+    func test_todaysDates_areTheEarliest_onlyInAFlexibleBlock() throws {
+        for (style, flexible) in [(ScheduleStyle.flexible, true), (.fixed, false)] {
+            let b = try make(style)
+            XCTAssertEqual(TodaySessions.earliestText(b.next), flexible ? "Earliest December 28, 2026" : nil)
+            XCTAssertNil(TodaySessions.earliestText(b.done))
+            XCTAssertEqual(TodaySessions.nextLine(b.next).contains("earliest "), flexible)
+        }
+    }
+}
