@@ -1920,3 +1920,26 @@ private struct TwoTabs<First: View>: View {
         }
     }
 }
+
+/// The Program tab's header card: its "Sets per muscle" row is its own List row, so a tap on it is its own.
+@MainActor
+final class SetsPerMuscleRowTests: BlockRescheduleTestCase {
+    func test_setsPerMuscle_hasItsOwnRow_apartFromChangeProgram() async throws {
+        let ctx = try context()
+        let current = block(ctx, start: at(12, 7))
+        session(ctx, current, at(12, 28, 12), week: 1, item(100)).programIndex = 1
+        try ctx.save()
+        let window = try show(NavigationStack { ProgramPlanView(onViewMesoSummary: {}, onChangeProgram: {}) }.modelContainer(keep.last!))
+        defer { window.isHidden = true }
+        try await until("the rows") { self.element("Sets per muscle", in: window) != nil && self.element(ChangeProgramRow.subtitle, in: window) != nil }
+        try await Task.sleep(nanoseconds: 700_000_000)
+        func lists(_ v: UIView) -> [UICollectionView] { (v as? UICollectionView).map { [$0] } ?? v.subviews.flatMap(lists) }
+        let list = try XCTUnwrap(lists(window).first)
+        func row(_ text: String) throws -> IndexPath {
+            let frame = try XCTUnwrap(element(text, in: window), text).accessibilityFrame
+            let point = list.convert(CGPoint(x: frame.midX, y: frame.midY), from: window)
+            return try XCTUnwrap(list.indexPathForItem(at: point), "the row of \(text)")
+        }
+        XCTAssertNotEqual(try row("Sets per muscle"), try row(ChangeProgramRow.subtitle), "one row per destination")
+    }
+}
