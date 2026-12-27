@@ -1943,3 +1943,30 @@ final class SetsPerMuscleRowTests: BlockRescheduleTestCase {
         XCTAssertNotEqual(try row("Sets per muscle"), try row(ChangeProgramRow.subtitle), "one row per destination")
     }
 }
+
+// MARK: - Fixed maintenance keeps every program day
+
+@MainActor
+final class MaintenanceDaysTests: XCTestCase {
+    private var keep: [ModelContainer] = []
+
+    /// Mark's block on Dec 25 has trained two of its six days. Maintenance started Dec 27 still has all six.
+    func test_markDec25_maintenanceFromDec27_hasAllSixDays() throws {
+        guard let path = ProcessInfo.processInfo.environment["EP_MARK_1225"] else { throw XCTSkip("set TEST_RUNNER_EP_MARK_1225") }
+        let c = try ModelContainer(for: AppSchema.makeSchema(), configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none))
+        keep.append(c)
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: c)
+        let ctx = ModelContext(c)
+        let meso = try XCTUnwrap(try ctx.fetch(FetchDescriptor<MesoBlock>()).first { $0.status == .active })
+        XCTAssertEqual(meso.style, .fixed)
+        let start = try XCTUnwrap(Calendar.current.date(from: DateComponents(year: 2026, month: 12, day: 27, hour: 9)))
+        try MaintenanceProgramSeeder.seed(from: meso, trainingWeekdays: [1, 2, 3, 4, 6, 7], totalWeeks: 4, startDate: start, context: ctx)
+        let block = try XCTUnwrap(try ctx.fetch(FetchDescriptor<MesoBlock>()).first { $0.status == .active })
+        XCTAssertTrue(block.isMaintenance)
+        let sessions = block.sessions.sorted { $0.date < $1.date }
+        XCTAssertEqual(Set(sessions.compactMap(\.dayLabel)), ["Push A", "Legs A", "Pull A", "Push B", "Legs B", "Pull B"])
+        XCTAssertEqual(sessions.prefix(6).compactMap(\.dayLabel), ["Push A", "Legs A", "Pull A", "Push B", "Legs B", "Pull B"])
+        XCTAssertEqual(sessions.count, 24)
+        XCTAssertTrue(sessions.allSatisfy { !$0.items.isEmpty })
+    }
+}

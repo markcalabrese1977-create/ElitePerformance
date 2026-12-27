@@ -31,8 +31,10 @@ enum MaintenanceProgramSeeder {
             throw ScheduledBlockService.StartedSessionError()
         }
         let sessionsToDelete = sessionsReplaced(in: allSessions, from: startDay, calendar: calendar)
-        // A Flexible source is read before its remaining sessions are deleted, in program order.
-        let flexibleSource = sourceMeso.style == .flexible ? daySlots(of: ProgramOrder.listed(sourceMeso.sessions)) : nil
+        // 3) Build day structure from source meso, BEFORE its remaining sessions are deleted: a day nobody has trained yet is still
+        // a day of the program. Program order for a Flexible block, date order for a Fixed one.
+        let source = daySlots(of: sourceMeso.style == .flexible ? ProgramOrder.listed(sourceMeso.sessions)
+                                                                : sourceMeso.sessions.sorted { $0.date < $1.date })
 
         // Archive active mesos
         for block in try context.fetch(FetchDescriptor<MesoBlock>()) where block.status == .active {
@@ -43,9 +45,6 @@ enum MaintenanceProgramSeeder {
         }
         try context.save()
 
-        // 3) Build day structure from source meso
-        // Group completed+planned sessions by dayLabel to recover the exercise roster per day
-        let source = flexibleSource ?? daySlots(of: sourceMeso.sessions.sorted { $0.date < $1.date })
         let seenDayLabels = source.labels
         let dayRosters = source.rosters
         let daysPerWeek = seenDayLabels.count
