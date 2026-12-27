@@ -261,6 +261,14 @@ enum HealthKitWorkoutSummarySyncService {
         }
     }
 
+    /// Run at app open: a recent session with nothing attached is searched for again, by the same rule as at completion.
+    @MainActor
+    static func retryRecentUnlinked(in context: ModelContext, now: Date = Date(), source: HealthKitDataSource = LiveDataSource()) async {
+        for session in recentlyCompleted(in: context, now: now) where session.hkWorkoutUUID == nil {
+            await syncForCompletedSession(session, in: context, source: source)
+        }
+    }
+
     /// Run at app open and when History opens.
     @MainActor
     static func refreshRecentRecovery(in context: ModelContext, now: Date = Date(), source: HealthKitDataSource = LiveDataSource()) async {

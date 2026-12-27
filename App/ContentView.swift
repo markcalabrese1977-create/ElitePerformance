@@ -85,6 +85,7 @@ struct ContentView: View {
     /// App open: what Health did not have yet when a recent session was completed.
     private func lookAtHealthAgain() {
         Task { @MainActor in
+            await HealthKitWorkoutSummarySyncService.retryRecentUnlinked(in: modelContext)
             await HealthKitWorkoutSummarySyncService.refreshRecentRecovery(in: modelContext)
         }
     }

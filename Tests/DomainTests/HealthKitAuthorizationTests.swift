@@ -430,6 +430,31 @@ final class HealthKitLinkKeptTests: XCTestCase {
         XCTAssertTrue(try HealthKitSource.text("Features/History/HistoryView.swift").contains("refreshRecentRecovery(in: modelContext)"))
     }
 
+    private func unlinked(_ ctx: ModelContext, completed: Date) -> Session {
+        let s = Session(date: completed, status: .completed, weekIndex: 1, dayLabel: "Push", items: [])
+        s.startedAt = completed.addingTimeInterval(-45 * 60); s.completedAt = completed
+        ctx.insert(s)
+        return s
+    }
+
+    func test_anUnlinkedSessionFromTheLastTwoDays_isSearchedAgain_byTheSameRule() async throws {
+        let ctx = try makeContext()
+        let found = unlinked(ctx, completed: end)
+        let old = unlinked(ctx, completed: end.addingTimeInterval(-3 * 3600))
+        let now = end.addingTimeInterval(46 * 3600)
+        let source = FakeSource(workouts: [workout()], samples: beats([10, 60], bpm: 118))
+        await HealthKitWorkoutSummarySyncService.retryRecentUnlinked(in: ctx, now: now, source: source)
+        XCTAssertNotNil(found.hkWorkoutUUID, "completed 46 hours ago")
+        XCTAssertNil(old.hkWorkoutUUID, "completed 49 hours ago")
+
+        let ctx2 = try makeContext()
+        let apart = unlinked(ctx2, completed: end.addingTimeInterval(3 * 3600))
+        await HealthKitWorkoutSummarySyncService.retryRecentUnlinked(in: ctx2, now: end.addingTimeInterval(4 * 3600),
+                                                                     source: FakeSource(workouts: [workout()], samples: []))
+        XCTAssertNil(apart.hkWorkoutUUID, "the workout ended before the session began")
+        XCTAssertTrue(try HealthKitSource.text("App/ContentView.swift").contains("retryRecentUnlinked(in: modelContext)"))
+    }
+
     /// The path of a second Complete and of the launch auto-finish: both call this.
     func test_syncingALinkedSession_keepsTheLink_andFillsOnlyRecovery() async throws {
         let ctx = try makeContext()
