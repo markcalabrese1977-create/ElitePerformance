@@ -99,6 +99,26 @@ enum LoadProjectionService {
         return true
     }
 
+    // MARK: - One fixed reading order
+
+    // A fetch without a sort, and `Session.items`, come back in no set order: without these the same history could give two answers.
+
+    /// Oldest first; sessions on the same date by when they were finished, then week, day and id.
+    static func inHistoryOrder(_ sessions: [Session]) -> [Session] {
+        sessions.sorted { a, b in
+            if a.date != b.date { return a.date < b.date }     // the rest is read only for two sessions at the same moment
+            return (a.completedAt ?? .distantPast, a.weekIndex, a.dayLabel ?? "", a.id?.uuidString ?? "")
+                < (b.completedAt ?? .distantPast, b.weekIndex, b.dayLabel ?? "", b.id?.uuidString ?? "")
+        }
+    }
+
+    /// The session's entry for this lift (the first in the session's order when it holds two). Its week letter is the session's, for this lift.
+    static func entry(of canonicalId: String, in session: Session) -> SessionItem? {
+        session.items
+            .filter { ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) == canonicalId }
+            .min { ($0.order, $0.id?.uuidString ?? "") < ($1.order, $1.id?.uuidString ?? "") }
+    }
+
     /// Compute consecutive clean same-wave sessions for an exercise.
     /// Lightweight — used by CoachingEngine at call sites without needing full projection.
     static func consecutiveCleanCount(
@@ -112,7 +132,7 @@ enum LoadProjectionService {
         let canonicalId = ExerciseCatalog.canonicalExerciseId(for: exerciseId)
         let today = Calendar.current.startOfDay(for: referenceDate)
 
-        let sessionsWithWork = allSessions
+        let sessionsWithWork = inHistoryOrder(allSessions)
             .filter { Calendar.current.startOfDay(for: $0.date) < today }
             .filter { s in
                 s.items.contains { item in
@@ -124,16 +144,14 @@ enum LoadProjectionService {
         let sameWaveSessions: [Session] = {
             guard let wave = waveRaw?.lowercased(), !wave.isEmpty else { return sessionsWithWork }
             let filtered = sessionsWithWork.filter { s in
-                s.items.first?.waveRaw?.lowercased() == wave
+                entry(of: canonicalId, in: s)?.waveRaw?.lowercased() == wave
             }
             return filtered.isEmpty ? sessionsWithWork : filtered
         }()
 
         var count = 0
         for session in sameWaveSessions.suffix(3).reversed() {
-            guard let item = session.items.first(where: {
-                ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) == canonicalId
-            }) else { break }
+            guard let item = entry(of: canonicalId, in: session) else { break }
             if isCleanSession(item, prescribedMin: repMin, ratingsUninformative: ratingsUninformative) {
                 count += 1
             } else {
@@ -191,12 +209,10 @@ enum LoadProjectionService {
 
         typealias E1RMCandidate = (e1rm: Double, date: Date, sessionID: PersistentIdentifier)
 
-        let allCandidates: [E1RMCandidate] = allSessions
+        let allCandidates: [E1RMCandidate] = inHistoryOrder(allSessions)
             .filter { Calendar.current.startOfDay(for: $0.date) < today }
             .compactMap { s -> E1RMCandidate? in
-                guard let item = s.items.first(where: {
-                    ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) == canonicalId
-                }) else { return nil }
+                guard let item = entry(of: canonicalId, in: s) else { return nil }
 
                 if let reason = item.loadOverrideReason {
                     switch reason {
@@ -261,7 +277,7 @@ enum LoadProjectionService {
 
         // MARK: - Same-wave sessions with consecutive clean tracking
 
-        let sessionsWithWork = allSessions
+        let sessionsWithWork = inHistoryOrder(allSessions)
             .filter { Calendar.current.startOfDay(for: $0.date) < today }
             .filter { s in
                 s.items.contains { item in
@@ -273,16 +289,14 @@ enum LoadProjectionService {
         let sameWaveSessions: [Session] = {
             guard let wave = currentWaveRaw?.lowercased(), !wave.isEmpty else { return [] }
             return sessionsWithWork.filter { s in
-                s.items.first?.waveRaw?.lowercased() == wave
+                entry(of: canonicalId, in: s)?.waveRaw?.lowercased() == wave
             }
         }()
 
         let candidateSessions = sameWaveSessions.isEmpty ? sessionsWithWork : sameWaveSessions
 
         guard let lastSession = candidateSessions.last,
-              let lastItem = lastSession.items.first(where: {
-                  ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) == canonicalId
-              }) else {
+              let lastItem = entry(of: canonicalId, in: lastSession) else {
             if e1rmFloorLoad > 0 {
                 return LoadProjection(
                     suggestedLoad: e1rmFloorLoad,
@@ -332,9 +346,7 @@ enum LoadProjectionService {
         let recentSameWave = Array(candidateSessions.suffix(3))
         var consecutiveClean = 0
         for session in recentSameWave.reversed() {
-            guard let item = session.items.first(where: {
-                ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) == canonicalId
-            }) else { break }
+            guard let item = entry(of: canonicalId, in: session) else { break }
             if isCleanSession(item, prescribedMin: prescribedMin, ratingsUninformative: ratingsUninformative) {
                 consecutiveClean += 1
             } else {

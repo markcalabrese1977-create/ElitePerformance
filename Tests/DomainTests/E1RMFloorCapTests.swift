@@ -5,13 +5,10 @@ import SwiftData
 /// An EARNED bump steps off the load that was just lifted — never off a historical
 /// e1RM.
 ///
-/// `CoachingEngine.qualifyingBump` used to take `max(baseLoad + increment,
-/// e1rmFloorLoad)`, and the floor is derived from all-time RIR-weighted e1RM
-/// history (current-meso peak or cross-meso decay baseline, `LoadProjectionService`
-/// :245-255). So a lifter who once handled ~225 and is now working at 180 got
-/// "Next Week A: 220.0" off a clean 180 session — a 40 kg jump for hitting the top
-/// of a 10–12 range. Conservative by default: the floor may raise a bump UP TO
-/// baseLoad + one increment, never past it.
+/// `CoachingEngine.qualifyingBump` once let the all-time e1RM history raise the
+/// bump (180 → "Next Week A: 220.0"). The coach now takes no history value: an
+/// earned bump is one increment. The empty-plan seed still reads the lookup's own
+/// floor and is capped there (the write-site tests below).
 ///
 /// The second half covers the flagged-load rule: when the source session's load was
 /// temporarily or deliberately reduced, a top-of-range performance at that reduced
@@ -52,14 +49,12 @@ final class E1RMFloorCapTests: XCTestCase {
 
     private func recommend(
         _ item: SessionItem,
-        increment: Double,
-        e1rmFloorLoad: Double?
+        increment: Double
     ) throws -> CoachingRecommendation {
         try XCTUnwrap(
             CoachingEngine.recommend(
                 for: item,
                 minLoadIncrement: increment,
-                e1rmFloorLoad: e1rmFloorLoad,
                 carryForwardTarget: .exists
             ),
             "expected a recommendation for a complete, clean, top-of-range session"
@@ -68,14 +63,14 @@ final class E1RMFloorCapTests: XCTestCase {
 
     // MARK: - The reported bugs
 
-    /// leg_extension 180 × 12,12 @2 (top of 10–12) with a ~225 e1RM floor.
+    /// leg_extension 180 × 12,12 @2 (top of 10–12), a lifter who once handled ~225.
     /// Shipped: "Next Week A: 220.0". Expected: 185.
-    func test_legExtension_floorFarAboveLastLoad_capsAtOneIncrement() throws {
+    func test_legExtension_topOfRange_earnsOneIncrement() throws {
         let item = topOfRangeItem(
             exerciseId: "leg_extension",
             load: 180, reps: [12, 12], targetRIR: 2, repMin: 10, repMax: 12
         )
-        let rec = try recommend(item, increment: 5, e1rmFloorLoad: 225)
+        let rec = try recommend(item, increment: 5)
 
         XCTAssertEqual(
             try XCTUnwrap(rec.nextSuggestedLoad), 185.0, accuracy: 0.001,
@@ -87,45 +82,44 @@ final class E1RMFloorCapTests: XCTestCase {
         )
         XCTAssertFalse(
             rec.message.contains("220"),
-            "the uncapped floor value must not survive anywhere in the message: \(rec.message)"
+            "the history value must not appear anywhere in the message: \(rec.message)"
         )
     }
 
-    /// cable_tricep_rope_pushdown 50 × 12 ×3 @3 with a ~100 e1RM floor.
+    /// cable_tricep_rope_pushdown 50 × 12 ×3 @3, with ~100 in the history.
     /// Shipped: 95. Expected: 55.
-    func test_ropePushdown_floorNearDoubleLastLoad_capsAtOneIncrement() throws {
+    func test_ropePushdown_topOfRange_earnsOneIncrement() throws {
         let item = topOfRangeItem(
             exerciseId: "cable_tricep_rope_pushdown",
             load: 50, reps: [12, 12, 12], targetRIR: 3, repMin: 10, repMax: 12
         )
-        let rec = try recommend(item, increment: 5, e1rmFloorLoad: 100)
+        let rec = try recommend(item, increment: 5)
 
         XCTAssertEqual(try XCTUnwrap(rec.nextSuggestedLoad), 55.0, accuracy: 0.001)
         XCTAssertTrue(rec.message.contains("Next Week A: 55"), rec.message)
         XCTAssertFalse(rec.message.contains("95"), rec.message)
     }
 
-    // MARK: - The cap must not break the no-floor and low-floor cases
+    // MARK: - The one-increment bump
 
-    /// No history at all → baseLoad + one increment, exactly as before.
-    func test_noFloor_bumpIsBaseLoadPlusOneIncrement() throws {
+    /// baseLoad + one increment.
+    func test_bumpIsBaseLoadPlusOneIncrement() throws {
         let item = topOfRangeItem(
             exerciseId: "leg_extension",
             load: 180, reps: [12, 12], targetRIR: 2, repMin: 10, repMax: 12
         )
-        let rec = try recommend(item, increment: 5, e1rmFloorLoad: nil)
+        let rec = try recommend(item, increment: 5)
 
         XCTAssertEqual(try XCTUnwrap(rec.nextSuggestedLoad), 185.0, accuracy: 0.001)
     }
 
-    /// A floor at or BELOW the last load must still never collapse the bump — the
-    /// Farmer-Carry no-move bug the floor was introduced to fix stays fixed.
-    func test_floorBelowLastLoad_stillBumpsOneIncrement() throws {
+    /// The Farmer-Carry no-move bug (an "increase earned" that left the load where it was) stays fixed.
+    func test_farmerCarry_stillBumpsOneIncrement() throws {
         let item = topOfRangeItem(
             exerciseId: "farmer_carry",
             load: 100, reps: [12, 12, 12], targetRIR: 2, repMin: 10, repMax: 12
         )
-        let rec = try recommend(item, increment: 2.5, e1rmFloorLoad: 80)
+        let rec = try recommend(item, increment: 2.5)
 
         XCTAssertEqual(try XCTUnwrap(rec.nextSuggestedLoad), 102.5, accuracy: 0.001)
     }
@@ -136,7 +130,7 @@ final class E1RMFloorCapTests: XCTestCase {
             exerciseId: "leg_extension",
             load: 180, reps: [14, 14], targetRIR: 2, repMin: 10, repMax: 12
         )
-        let rec = try recommend(item, increment: 5, e1rmFloorLoad: 225)
+        let rec = try recommend(item, increment: 5)
 
         XCTAssertEqual(try XCTUnwrap(rec.nextSuggestedLoad), 185.0, accuracy: 0.001)
     }
@@ -152,7 +146,7 @@ final class E1RMFloorCapTests: XCTestCase {
             load: 180, reps: [12, 12], targetRIR: 2, repMin: 10, repMax: 12,
             overrideReason: .generalFatigue
         )
-        let rec = try recommend(item, increment: 5, e1rmFloorLoad: 225)
+        let rec = try recommend(item, increment: 5)
 
         XCTAssertNil(
             rec.nextSuggestedLoad,
@@ -180,7 +174,7 @@ final class E1RMFloorCapTests: XCTestCase {
                 load: 180, reps: [12, 12], targetRIR: 2, repMin: 10, repMax: 12,
                 overrideReason: reason
             )
-            let rec = try recommend(item, increment: 5, e1rmFloorLoad: 225)
+            let rec = try recommend(item, increment: 5)
             XCTAssertNil(rec.nextSuggestedLoad, "\(reason) is a reduced load: \(rec.message)")
             XCTAssertFalse(rec.message.contains("increase earned"), "\(reason): \(rec.message)")
         }
@@ -194,18 +188,18 @@ final class E1RMFloorCapTests: XCTestCase {
             load: 60, reps: [12, 12, 12], targetRIR: 3, repMin: 10, repMax: 12,
             overrideReason: .equipmentConstraint
         )
-        let rec = try recommend(item, increment: 5, e1rmFloorLoad: 100)
+        let rec = try recommend(item, increment: 5)
 
         XCTAssertEqual(try XCTUnwrap(rec.nextSuggestedLoad), 65.0, accuracy: 0.001)
     }
 
-    /// The addendum's second case: pushdown 60 × 12 ×3 @3, no override, floor ~100 → 65.
-    func test_ropePushdown_noOverride_floorNear100_bumpsTo65() throws {
+    /// The addendum's second case: pushdown 60 × 12 ×3 @3, no override → 65.
+    func test_ropePushdown_noOverride_bumpsTo65() throws {
         let item = topOfRangeItem(
             exerciseId: "cable_tricep_rope_pushdown",
             load: 60, reps: [12, 12, 12], targetRIR: 3, repMin: 10, repMax: 12
         )
-        let rec = try recommend(item, increment: 5, e1rmFloorLoad: 100)
+        let rec = try recommend(item, increment: 5)
 
         XCTAssertEqual(try XCTUnwrap(rec.nextSuggestedLoad), 65.0, accuracy: 0.001)
         XCTAssertTrue(rec.message.contains("Next Week A: 65"), rec.message)
@@ -219,7 +213,7 @@ final class E1RMFloorCapTests: XCTestCase {
             load: 180, reps: [8, 8], targetRIR: 2, repMin: 10, repMax: 12,
             overrideReason: .generalFatigue
         )
-        let rec = try recommend(item, increment: 5, e1rmFloorLoad: 225)
+        let rec = try recommend(item, increment: 5)
 
         XCTAssertNotNil(
             rec.nextSuggestedLoad,
@@ -404,7 +398,7 @@ final class FixedLoadExemptTests: XCTestCase {
         for reps in [[12, 12, 12], [14, 14, 14]] {   // top-of-range AND over-performed
             let i = item(pushdown, load: 50, reps: reps)
             let rec = try XCTUnwrap(CoachingEngine.recommend(
-                for: i, minLoadIncrement: 5, e1rmFloorLoad: 100,
+                for: i, minLoadIncrement: 5,
                 carryForwardTarget: .exists, isProgressionExempt: true))
             XCTAssertNil(rec.nextSuggestedLoad, "no load may be promised for a fixed-load exercise")
             XCTAssertEqual(rec.message, fixedText)
@@ -699,7 +693,7 @@ final class FixedLoadExemptTests: XCTestCase {
         var checked = 0
         for (name, i) in scenarios() {
             guard let rec = CoachingEngine.recommend(
-                for: i, minLoadIncrement: 5, e1rmFloorLoad: 100, carryForwardTarget: .exists,
+                for: i, minLoadIncrement: 5, carryForwardTarget: .exists,
                 isProgressionExempt: true) else { continue }   // nil = no string at all
             checked += 1
             let lower = rec.message.lowercased()

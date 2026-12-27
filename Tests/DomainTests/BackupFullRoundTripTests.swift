@@ -7938,3 +7938,129 @@ final class LoggedSetFloorTests: XCTestCase {
         XCTAssertEqual(i.actualReps.filter { $0 > 0 }.count, 5)
     }
 }
+
+// MARK: - A line that counts the sets follows the set count
+
+final class SetCountNoteTests: XCTestCase {
+
+    /// Three back-offs of which two are logged, and a logged top set: the note the session screen saved.
+    private func world(tops: Int, reps: [Int], note: String) throws -> (ModelContext, Session, SessionItem) {
+        let ctx = ModelContext(try ModelContainer(
+            for: Schema([Session.self, SessionItem.self, SetLog.self, MesoBlock.self, UserProfile.self, User.self, CustomExercise.self]),
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none)))
+        let i = SessionItem(order: 1, exerciseId: "bench_press", targetReps: 8, targetSets: 3, targetRIR: 2, suggestedLoad: 100)
+        i.plannedRepsBySet = Array(repeating: 8, count: 3 + tops)
+        i.plannedLoadsBySet = Array(repeating: 100, count: 3 + tops)
+        i.plannedRIRsBySet = Array(repeating: 2, count: 3 + tops)
+        i.actualReps = reps
+        i.actualLoads = reps.map { $0 > 0 ? 100 : 0 }
+        if tops > 0 { i.setRolesBySet = SessionItem.roles(backOffs: 3, tops: tops) }
+        i.coachNote = note
+        let session = Session(date: Date(), status: .inProgress, weekIndex: 1, items: [i])
+        ctx.insert(session)
+        try ctx.save()
+        return (ctx, session, i)
+    }
+
+    func test_theStepper_recountsTheBackOffLine() throws {
+        let (ctx, _, i) = try world(tops: 1, reps: [8, 8, 0, 6], note: "Top set: 100 x 6, needed 8 — hold. Back-offs: 2 of 3 logged.")
+        PlanStepperEdits.setSets(i, to: 2)
+        XCTAssertFalse(i.coachNote?.contains("2 of 3") ?? false, i.coachNote ?? "nil")
+        XCTAssertTrue(i.coachNote?.hasPrefix("Top set:") ?? false, i.coachNote ?? "nil")
+        _ = ctx
+    }
+
+    func test_theStepper_countingUp_namesTheNewCount() throws {
+        let (ctx, _, i) = try world(tops: 0, reps: [8, 8, 0], note: "2 of 3 planned sets logged.")
+        PlanStepperEdits.setSets(i, to: 4)
+        XCTAssertEqual(i.coachNote, "2 of 4 planned sets logged.")
+        _ = ctx
+    }
+
+    func test_addSet_recountsTheLine_onTheScreenAndTheItem() throws {
+        let (ctx, session, i) = try world(tops: 0, reps: [8, 8, 0], note: "2 of 3 planned sets logged.")
+        let vm = SessionScreenViewModel(session: session)
+        vm.refreshFromSession()
+        vm.addSet(toExerciseID: vm.exercises[0].id, context: ctx)
+        XCTAssertEqual(vm.exercises[0].coachMessage, "2 of 4 planned sets logged.")
+        XCTAssertEqual(i.coachNote, "2 of 4 planned sets logged.")
+    }
+
+    func test_aLineThatCountsNothing_isLeft() throws {
+        let (ctx, _, i) = try world(tops: 0, reps: [8, 8, 0], note: "Load is up. Own it.")
+        PlanStepperEdits.setSets(i, to: 2)
+        XCTAssertEqual(i.coachNote, "Load is up. Own it.")
+        _ = ctx
+    }
+}
+
+// MARK: - The load-history lookup gives one answer for one history
+
+final class LoadLookupOrderTests: XCTestCase {
+
+    private func context() throws -> ModelContext {
+        ModelContext(try ModelContainer(
+            for: Schema([Session.self, SessionItem.self, SetLog.self, MesoBlock.self, UserProfile.self, User.self, CustomExercise.self]),
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none)))
+    }
+
+    private func lift(_ id: String, order: Int, wave: String, load: Double, reps: Int = 8) -> SessionItem {
+        let i = SessionItem(order: order, exerciseId: id, targetReps: 8, targetSets: 1, targetRIR: 2, suggestedLoad: load)
+        i.waveRaw = wave
+        i.actualReps = [reps]
+        i.actualLoads = [load]
+        return i
+    }
+
+    @discardableResult
+    private func session(_ ctx: ModelContext, daysAgo: Int, _ items: [SessionItem]) -> Session {
+        let s = Session(date: Date(timeIntervalSinceNow: Double(-daysAgo) * 86_400), status: .completed, weekIndex: 1, items: items)
+        ctx.insert(s)
+        return s
+    }
+
+    private func lastLoad(_ sessions: [Session], wave: String) -> Double? {
+        LoadProjectionService.project(exerciseId: "bench_press", targetReps: 8, targetRIR: 2, repMin: 8, repMax: 10, currentWaveRaw: wave,
+                                      allSessions: sessions, activeMesoSessionIDs: [])?.lastLoad
+    }
+
+    func test_theLastLoad_doesNotDependOnTheOrderSessionsArriveIn() throws {
+        let ctx = try context()
+        let older = session(ctx, daysAgo: 14, [lift("bench_press", order: 1, wave: "a", load: 100)])
+        let newer = session(ctx, daysAgo: 7, [lift("bench_press", order: 1, wave: "a", load: 110)])
+        XCTAssertEqual(lastLoad([older, newer], wave: "a"), 110)
+        XCTAssertEqual(lastLoad([newer, older], wave: "a"), 110)
+    }
+
+    func test_theCleanCount_doesNotDependOnTheOrderSessionsArriveIn() throws {
+        let ctx = try context()
+        let short = session(ctx, daysAgo: 21, [lift("bench_press", order: 1, wave: "a", load: 100, reps: 3)])
+        let clean1 = session(ctx, daysAgo: 14, [lift("bench_press", order: 1, wave: "a", load: 100)])
+        let clean2 = session(ctx, daysAgo: 7, [lift("bench_press", order: 1, wave: "a", load: 100)])
+        for order in [[short, clean1, clean2], [clean2, clean1, short]] {
+            XCTAssertEqual(LoadProjectionService.consecutiveCleanCount(exerciseId: "bench_press", waveRaw: "a", repMin: 8, allSessions: order), 2)
+        }
+    }
+
+    /// The newer session's bench is week b, beside a week-a lift: whichever entry the store hands over first, it is not a week-a bench.
+    func test_theWeekLetter_isTheLiftsOwn() throws {
+        for _ in 0..<20 {
+            let ctx = try context()
+            session(ctx, daysAgo: 14, [lift("back_squat", order: 1, wave: "b", load: 200), lift("bench_press", order: 2, wave: "a", load: 100)])
+            session(ctx, daysAgo: 7, [lift("back_squat", order: 1, wave: "a", load: 200), lift("bench_press", order: 2, wave: "b", load: 120)])
+            try ctx.save()
+            let fetched = try ctx.fetch(FetchDescriptor<Session>())
+            XCTAssertEqual(lastLoad(fetched, wave: "a"), 100)
+            XCTAssertEqual(LoadProjectionService.consecutiveCleanCount(exerciseId: "bench_press", waveRaw: "b", repMin: 8, allSessions: fetched), 1)
+        }
+    }
+
+    func test_aLiftEnteredTwice_isReadFromItsFirstPlace() throws {
+        for _ in 0..<20 {
+            let ctx = try context()
+            session(ctx, daysAgo: 7, [lift("bench_press", order: 1, wave: "a", load: 100), lift("bench_press", order: 2, wave: "a", load: 60)])
+            try ctx.save()
+            XCTAssertEqual(lastLoad(try ctx.fetch(FetchDescriptor<Session>()), wave: "a"), 100)
+        }
+    }
+}
