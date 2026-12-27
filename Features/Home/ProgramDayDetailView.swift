@@ -338,7 +338,8 @@ struct ProgramDayDetailView: View {
         }
     }
 
-    private func addExercise(from catalog: CatalogExercise) {
+    /// Builds the added exercise and attaches it to the session; the caller propagates and saves.
+    static func attachExercise(_ catalog: CatalogExercise, to session: Session, context modelContext: ModelContext) {
         let nextOrder = (session.items.map { $0.order }.max() ?? 0) + 1
 
         // Maintenance sessions need the deload-style prescription so the coaching
@@ -347,6 +348,13 @@ struct ProgramDayDetailView: View {
         // through to normal progression coaching instead of the retention message.
         let isMaintenanceSession = session.meso?.isMaintenance == true
         print("🔍 addExercise debug — session.meso name: \(session.meso?.name ?? "nil"), isMaintenanceSession: \(isMaintenanceSession)")
+
+        // The lift's last load, as the session screen's "Add exercise" takes it; 0 (no history, bodyweight) leaves it unplanned.
+        let defaultLoad = UserProfile.clampedLoad(
+            LoadProjectionService.lastKnownLoad(for: catalog.id, currentSession: session, context: modelContext),
+            exerciseId: catalog.id,
+            profile: try? modelContext.fetch(FetchDescriptor<UserProfile>()).first
+        )
 
         let newItem: SessionItem
         let setCount: Int
@@ -360,7 +368,7 @@ struct ProgramDayDetailView: View {
                 targetReps: 10,
                 targetSets: setCount,
                 targetRIR: 3,
-                suggestedLoad: 0,
+                suggestedLoad: defaultLoad,
                 waveRaw: WaveType.deload.rawValue,
                 priorityRaw: ExercisePriority.standard.rawValue,
                 setMin: 2,
@@ -382,12 +390,12 @@ struct ProgramDayDetailView: View {
                 targetReps: 10,
                 targetSets: 3,
                 targetRIR: 2,
-                suggestedLoad: 0
+                suggestedLoad: defaultLoad
             )
         }
 
         newItem.plannedRepsBySet       = Array(repeating: newItem.targetReps, count: setCount)
-        newItem.plannedLoadsBySet      = Array(repeating: 0.0,               count: setCount)
+        newItem.plannedLoadsBySet      = Array(repeating: defaultLoad,       count: setCount)
         newItem.plannedRIRsBySet       = Array(repeating: newItem.targetRIR, count: setCount)
         newItem.actualReps             = Array(repeating: 0,                 count: setCount)
         newItem.actualLoads            = Array(repeating: 0.0,               count: setCount)
@@ -402,6 +410,10 @@ struct ProgramDayDetailView: View {
         session.items.append(newItem)
         // The new item takes its load now by the startup rules (held, estimated, cross-day), not at the next launch.
         if !isMaintenanceSession { PlaceholderRefresh.refreshNewItem(newItem, in: modelContext) }
+    }
+
+    private func addExercise(from catalog: CatalogExercise) {
+        Self.attachExercise(catalog, to: session, context: modelContext)
 
         if propagatesToFutureSessions {
                     requestPropagation()

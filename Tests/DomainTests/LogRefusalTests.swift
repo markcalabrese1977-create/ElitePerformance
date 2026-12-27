@@ -162,3 +162,102 @@ final class AddedSetLoadTests: XCTestCase {
         XCTAssertEqual(item.actualReps.count > 3 ? item.actualReps[3] : -1, 8)
     }
 }
+
+/// A lift added mid-session takes its load by the same rule as a normal open, from either screen.
+@MainActor
+final class AddedExerciseLoadTests: XCTestCase {
+    private var keep: [ModelContainer] = []
+
+    private enum Path: CaseIterable { case sessionScreen, programTab }
+
+    private struct Added {
+        let ctx: ModelContext
+        let session: Session
+        let item: SessionItem
+        let vm: SessionScreenViewModel
+        /// The added lift as the card shows it right after the add.
+        var exercise: UISessionExercise { vm.exercises.last! }
+        var shown: [UISessionSet] { exercise.sets.filter { exercise.isPlannedRow($0) } }
+    }
+
+    /// A session to add `exerciseId` to; `history` is the load of a finished session that trained it, `maintenance` the block.
+    private func add(_ exerciseId: String, via path: Path, history: Double? = nil, maintenance: Bool = false) throws -> Added {
+        let c = try ModelContainer(for: AppSchema.makeSchema(), configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none))
+        keep.append(c)
+        let ctx = ModelContext(c)
+        if let history {
+            let past = SessionItem(order: 1, exerciseId: exerciseId, targetReps: 8, targetSets: 3, targetRIR: 2, suggestedLoad: history)
+            past.actualReps = [8, 8, 8]
+            past.actualLoads = [history, history, history]
+            ctx.insert(Session(date: Date().addingTimeInterval(-7 * 86_400), status: .completed, weekIndex: 1, items: [past]))
+        }
+        let base = SessionItem(order: 1, exerciseId: "leg_extension", targetReps: 10, targetSets: 3, targetRIR: 2, suggestedLoad: 50)
+        let session = Session(date: Date(), status: .planned, weekIndex: 2, items: [base])
+        ctx.insert(session)
+        if maintenance {
+            let meso = MesoBlock(name: "Maintenance", startDate: Date(), isMaintenance: true)
+            ctx.insert(meso)
+            session.meso = meso
+        }
+        try ctx.save()
+        let catalog = try XCTUnwrap(ExerciseCatalog.all.first { $0.id == exerciseId })
+        let vm: SessionScreenViewModel
+        switch path {
+        case .sessionScreen:
+            vm = SessionScreenViewModel(session: session)
+            vm.addExercise(catalog, context: ctx)
+        case .programTab:
+            ProgramDayDetailView.attachExercise(catalog, to: session, context: ctx)
+            try ctx.save()
+            vm = SessionScreenViewModel(session: session)
+        }
+        let item = try XCTUnwrap(session.items.first { $0.exerciseId == exerciseId })
+        return Added(ctx: ctx, session: session, item: item, vm: vm)
+    }
+
+    private func loads(_ vm: SessionScreenViewModel) -> [String] {
+        let ex = vm.exercises.last!
+        return ex.sets.filter { ex.isPlannedRow($0) }.map(\.actualLoadText)
+    }
+
+    func test_weightedLiftWithNoHistory_startsEmpty_andLogAsks_beforeAndAfterReopening() throws {
+        for path in Path.allCases {
+            for maintenance in [false, true] {
+                let a = try add("bench_press", via: path, maintenance: maintenance)
+                let rows = maintenance ? 2 : 3
+                XCTAssertEqual(loads(a.vm), Array(repeating: "", count: rows), "\(path) maintenance \(maintenance)")
+                XCTAssertEqual(loads(SessionScreenViewModel(session: a.session)), loads(a.vm), "\(path)")
+                for set in a.shown {
+                    a.vm.logRefusal = nil
+                    a.vm.handleSetLogged(exerciseID: a.exercise.id, setIndex: set.index, context: a.ctx)
+                    XCTAssertEqual(a.vm.logRefusal, LogRefusalText.noLoad, "\(path) set \(set.index)")
+                }
+                XCTAssertNil(a.item.actualReps.first { $0 > 0 }, "\(path)")
+            }
+        }
+    }
+
+    func test_weightedLiftWithHistory_showsTheLastLoad_beforeAndAfterReopening() throws {
+        for path in Path.allCases {
+            for maintenance in [false, true] {
+                let a = try add("bench_press", via: path, history: 100, maintenance: maintenance)
+                XCTAssertEqual(loads(a.vm), Array(repeating: "100", count: maintenance ? 2 : 3), "\(path) maintenance \(maintenance)")
+                XCTAssertEqual(loads(SessionScreenViewModel(session: a.session)), loads(a.vm), "\(path) maintenance \(maintenance)")
+                a.vm.handleSetLogged(exerciseID: a.exercise.id, setIndex: 1, context: a.ctx)
+                XCTAssertNil(a.vm.logRefusal, "\(path)")
+                XCTAssertEqual(a.item.actualLoads.first, 100, "\(path)")
+            }
+        }
+    }
+
+    func test_bodyweightLift_needsNoLoad_beforeAndAfterReopening() throws {
+        for path in Path.allCases {
+            let a = try add("push_up", via: path)
+            XCTAssertFalse(a.shown.contains { $0.requiresLoadEntry }, "\(path)")
+            XCTAssertEqual(loads(SessionScreenViewModel(session: a.session)), loads(a.vm), "\(path)")
+            a.vm.handleSetLogged(exerciseID: a.exercise.id, setIndex: 1, context: a.ctx)
+            XCTAssertNil(a.vm.logRefusal, "\(path)")
+            XCTAssertEqual(a.item.actualReps.first, a.shown[0].plannedReps, "\(path)")
+        }
+    }
+}

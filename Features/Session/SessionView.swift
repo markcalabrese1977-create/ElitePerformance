@@ -2541,19 +2541,18 @@ final class SessionScreenViewModel: ObservableObject {
         }
 
         // A wave block: the slot's wave letter and prescription (same-letter template or previous exposure), not the
-        // waveless defaults. The screen below is built from what the item ended up with.
-        let allSessions = (try? context.fetch(FetchDescriptor<Session>())) ?? []
-        let restoredWave = !isMaintenanceSession && WaveSlotRestore.restore(newItem, in: session, allSessions: allSessions, entry: "Today")
-        let shownSets = restoredWave ? newItem.targetSets : defaultSets
-        let shownReps = restoredWave ? newItem.targetReps : defaultReps
-        let shownRIR = restoredWave ? newItem.targetRIR : defaultRIR
+        // waveless defaults.
+        if !isMaintenanceSession {
+            let allSessions = (try? context.fetch(FetchDescriptor<Session>())) ?? []
+            WaveSlotRestore.restore(newItem, in: session, allSessions: allSessions, entry: "Today")
+        }
 
         // Attach to session + persist
         session.items.append(newItem)
         context.insert(newItem)
 
         // The new item takes its load now by the startup rules (held, estimated, cross-day), not at the next launch.
-        let refreshed = !isMaintenanceSession && !PlaceholderRefresh.refreshNewItem(newItem, in: context).isEmpty
+        if !isMaintenanceSession { PlaceholderRefresh.refreshNewItem(newItem, in: context) }
 
         do {
             try context.save()
@@ -2561,49 +2560,9 @@ final class SessionScreenViewModel: ObservableObject {
             print("⚠️ Failed to add exercise: \(error)")
         }
 
-        // Build UI model immediately so it appears instantly (no backing out).
-        let uiSets: [UISessionSet] = (1...max(4, newItem.plannedRepsBySet.count)).map { idx in
-            UISessionSet(
-                index: idx,
-                exerciseId: catalogExercise.id,
-                plannedLoad: (idx <= shownSets) ? ((refreshed && idx - 1 < newItem.plannedLoadsBySet.count) ? newItem.plannedLoadsBySet[idx - 1] : defaultLoad) : 0,
-                plannedReps: shownReps,
-                plannedRIR: shownRIR,
-                actualLoad: nil,
-                actualReps: nil,
-                actualRIR: nil,
-                status: .notStarted,
-                unit: loadUnit
-            )
-        }
-
-        let detail = EffortTracking.joined(["Week \(session.weekIndex)", catalogExercise.primaryMuscle.rawValue.capitalized, "\(shownSets) sets", "\(shownReps) reps", EffortTracking.plannedText(shownRIR)])
-
-        let uiExercise = UISessionExercise(
-            exerciseId: catalogExercise.id,
-            name: catalogExercise.name,
-            detail: detail,
-            weekInMeso: session.weekIndex,
-
-            waveRaw: restoredWave ? newItem.waveRaw : nil,
-            priorityRaw: restoredWave ? newItem.priorityRaw : nil,
-            setMin: restoredWave ? newItem.setMin : nil,
-            setMax: restoredWave ? newItem.setMax : nil,
-            repMin: restoredWave ? newItem.repMin : nil,
-            repMax: restoredWave ? newItem.repMax : nil,
-            targetRIRMin: restoredWave ? newItem.targetRIRMin : nil,
-            targetRIRMax: restoredWave ? newItem.targetRIRMax : nil,
-            intensifierRaw: restoredWave ? newItem.intensifierRaw : nil,
-            intensifierNotes: restoredWave ? newItem.intensifierNotes : nil,
-            prescriptionNotes: restoredWave ? newItem.prescriptionNotes : nil,
-
-            targetSets: shownSets,
-            sets: uiSets,
-            coachMessage: "",
-            itemID: newItem.id
-        )
-
-        exercises.append(uiExercise)
+        // On screen at once (no backing out), built as the next open will build it.
+        let customExercises = (try? context.fetch(FetchDescriptor<CustomExercise>())) ?? []
+        exercises.append(Self.makeExercise(newItem, in: session, unit: loadUnit, customExercises: customExercises))
     }
     
     /// False on a wave-based block, where `propagateAddedExerciseForward` would do nothing.
@@ -3252,6 +3211,215 @@ final class SessionScreenViewModel: ObservableObject {
 // MARK: - Integration with real Session model
 
 extension SessionScreenViewModel {
+    /// The card for one item: its rows, their plan and what each Load field starts with. A normal open and "Add exercise" both use it.
+    static func makeExercise(_ item: SessionItem, in session: Session, unit: LoadUnit,
+                             customExercises: [CustomExercise]) -> UISessionExercise {
+        let isBodyweight = ExerciseCatalog.isBodyweight(exerciseId: item.exerciseId, customExercises: customExercises)
+        let catalogExercise = ExerciseCatalog.all.first(where: { $0.id == item.exerciseId })
+        let name = {
+            if let snapshot = item.exerciseNameSnapshot?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               !snapshot.isEmpty {
+                return snapshot
+            }
+            return catalogExercise?.name ?? ExerciseCatalog.displayName(for: item.exerciseId)
+        }()
+
+        // Clamp to 3–4 working sets for now
+        let targetSets = max(1, min(item.targetSets, 6))
+        let baseReps = item.targetReps
+        let baseLoad = item.suggestedLoad
+        let baseRIR = item.targetRIR
+
+        // We currently support up to 4 sets in the logger UI
+        let drafts = SetDraft.decode(item.setDrafts)
+        // Keeps “3-to-grow, 1-to-know” UI baseline; top rows ride at the tail. A typed-in row is always shown again.
+        let setCount = max(4, targetSets + item.topCount, drafts.keys.max() ?? 0)
+        var uiSets: [UISessionSet] = []
+        uiSets.reserveCapacity(setCount)
+
+        for idx in 0..<setCount {
+            let setIndex = idx + 1
+            let isTop = item.isTopRow(idx)
+            let isPlannedWorkingSet = setIndex <= targetSets || isTop
+
+            // ---- Planned values ----
+            let plannedReps: Int = {
+                if idx < item.plannedRepsBySet.count, item.plannedRepsBySet[idx] > 0 {
+                    return item.plannedRepsBySet[idx]
+                } else {
+                    return isTop ? (item.topRepMin ?? baseReps) : baseReps
+                }
+            }()
+
+            let plannedLoad: Double = {
+                if idx < item.plannedLoadsBySet.count, item.plannedLoadsBySet[idx] > 0 {
+                    return item.plannedLoadsBySet[idx]
+                } else {
+                    // A top row never borrows the back-off load: no plan = no suggestion.
+                    return isPlannedWorkingSet && !isTop ? baseLoad : 0.0
+                }
+            }()
+
+            // A stored 0 is the Program tab's array padding, not a prescription: treat it as
+            // unset and show the base RIR (same rule as ProgramDayDetailView's RIR binding).
+            let plannedRIR: Int? = {
+                if idx < item.plannedRIRsBySet.count, item.plannedRIRsBySet[idx] > 0 {
+                    return item.plannedRIRsBySet[idx]
+                }
+                return isTop ? (item.topRIR ?? baseRIR) : baseRIR
+            }()
+
+            // ---- Actual values (read back from SwiftData) ----
+            let actualReps: Int? = {
+                if idx < item.actualReps.count, item.actualReps[idx] > 0 {
+                    return item.actualReps[idx]
+                }
+                return nil
+            }()
+
+            let actualLoad: Double? = {
+                guard idx < item.actualLoads.count else { return nil }
+                let stored = item.actualLoads[idx]
+                if stored > 0 { return stored }
+                // If reps exist, allow BW/no-load work to be represented as 0
+                if stored == 0, actualReps != nil { return 0 }
+                return nil
+            }()
+
+            let actualRIR: Int? = {
+                // Only treat actual RIR as real if the set itself was actually logged.
+                guard actualReps != nil || actualLoad != nil else { return nil }
+
+                return RIREntry.recorded(item, at: idx)
+            }()
+
+            // ---- RP flags/patterns ----
+            let rpUsed: Bool = {
+                if idx < item.usedRestPauseFlags.count { return item.usedRestPauseFlags[idx] }
+                return false
+            }()
+
+            let rpPatternRaw: String = {
+                if idx < item.restPausePatternsBySet.count { return item.restPausePatternsBySet[idx] }
+                return ""
+            }()
+
+            let isSkipped = (rpPatternRaw == "SKIP")
+            let rpPattern = isSkipped ? "" : rpPatternRaw
+            // ---- Drop set flags/patterns ----
+            let dropUsed: Bool = {
+                if idx < item.dropSetPatternsBySet.count {
+                    return !item.dropSetPatternsBySet[idx].isEmpty
+                }
+                return false
+            }()
+
+            let dropEntries: [DropSetEntry] = {
+                if idx < item.dropSetPatternsBySet.count {
+                    return DropSetEntry.parse(from: item.dropSetPatternsBySet[idx], unit: unit)
+                }
+                return []
+            }()
+
+            // ---- Feedback + pump ----
+                            let feedback: SetFeedback = {
+                                guard idx < item.setFeedbackBySet.count else { return .none }
+                                return SetFeedback(rawValue: item.setFeedbackBySet[idx]) ?? .none
+                            }()
+
+                            let pumpRating: PumpRating = {
+                                guard idx < item.pumpRatingsBySet.count else { return .none }
+                                return PumpRating(rawValue: item.pumpRatingsBySet[idx]) ?? .none
+                            }()
+
+                            // ---- Status ----
+                            let status: SetStatus = {
+                                if isSkipped {
+                                    switch feedback {
+                                    case .pain: return .skippedPain
+                                    case .soreness: return .skippedSoreness
+                                    case .disruption: return .skippedDisruption
+                                    case .fatigue: return .skippedFatigue
+                                    case .none: return .skipped
+                                    }
+                                } else if let reps = actualReps, reps > 0 {
+                                    return .completed
+                                } else {
+                                    return .notStarted
+                                }
+                            }()
+
+            var uiSet = UISessionSet(
+                                    index: setIndex,
+                                    exerciseId: item.exerciseId,
+                                    plannedLoad: plannedLoad,
+                                    plannedReps: plannedReps,
+                                    plannedRIR: plannedRIR,
+                                    actualLoad: actualLoad,
+                                    actualReps: actualReps,
+                                    actualRIR: actualRIR,
+                                    status: status,
+                                    usedRestPause: rpUsed,
+                                    restPausePattern: rpPattern,
+                                    usedDropSet: dropUsed,
+                                    dropSets: dropEntries,
+                                    pumpRating: pumpRating,
+                                    isTop: isTop,
+                                    unit: unit,
+                                    emptyLoadWhenUnplanned: isPlannedWorkingSet && !isBodyweight,
+                                    isBodyweight: isBodyweight
+                                )
+            if uiSet.isOpen {
+                // Switches an earlier build stored on a set it never logged are drafts too.
+                if uiSet.usedRestPause { uiSet.draft.restPause = true }
+                if !uiSet.restPausePattern.isEmpty { uiSet.draft.restPausePattern = uiSet.restPausePattern }
+                if uiSet.usedDropSet {
+                    uiSet.draft.dropSet = true
+                    uiSet.draft.drops = uiSet.dropSets.map { .init(load: $0.loadText, reps: $0.repsText) }
+                    uiSet.draft.unit = unit.rawValue
+                }
+                if let stored = drafts[setIndex] { uiSet.apply(stored) }
+            }
+            uiSets.append(uiSet)
+        }
+
+        let detail: String
+
+        let setsText = "\(item.targetSets) sets"
+        let repsText = "\(baseReps) reps"
+        let rirText = EffortTracking.aimText(baseRIR)
+
+        detail = EffortTracking.joined(["Week \(session.weekIndex)", catalogExercise?.primaryMuscle.rawValue.capitalized, setsText, repsText, rirText])
+
+        return UISessionExercise(
+            exerciseId: item.exerciseId,
+            name: name,
+            detail: detail,
+            weekInMeso: session.weekIndex,
+
+            waveRaw: item.waveRaw,
+            priorityRaw: item.priorityRaw,
+            setMin: item.setMin,
+            setMax: item.setMax,
+            repMin: item.repMin,
+            repMax: item.repMax,
+            targetRIRMin: item.targetRIRMin,
+            targetRIRMax: item.targetRIRMax,
+            intensifierRaw: item.intensifierRaw,
+            intensifierNotes: item.intensifierNotes,
+            prescriptionNotes: item.prescriptionNotes,
+
+            targetSets: item.targetSets,
+            sets: uiSets,
+            coachMessage: CoachNoteHygiene.visibleNote(of: item, unit: unit) ?? "",
+            itemID: item.id,
+            topRepMin: item.topRepMin,
+            topRepMax: item.topRepMax,
+            sessionNote: item.sessionNote ?? ""
+        )
+    }
+
     convenience init(session: Session) {
         let unit: LoadUnit = session.modelContext.flatMap { try? $0.fetch(FetchDescriptor<UserProfile>()).first?.loadUnit } ?? .lb
         let title = session.date.formatted(date: .abbreviated, time: .omitted)
@@ -3264,212 +3432,7 @@ extension SessionScreenViewModel {
         // The saved records, read once: whether a row waits for a load is decided by them, as on the card.
         let customExercises = session.modelContext.flatMap { try? $0.fetch(FetchDescriptor<CustomExercise>()) } ?? []
 
-        let exercises: [UISessionExercise] = items.map { item in
-            let isBodyweight = ExerciseCatalog.isBodyweight(exerciseId: item.exerciseId, customExercises: customExercises)
-            let catalogExercise = ExerciseCatalog.all.first(where: { $0.id == item.exerciseId })
-            let name = {
-                if let snapshot = item.exerciseNameSnapshot?
-                    .trimmingCharacters(in: .whitespacesAndNewlines),
-                   !snapshot.isEmpty {
-                    return snapshot
-                }
-                return catalogExercise?.name ?? ExerciseCatalog.displayName(for: item.exerciseId)
-            }()
-
-            // Clamp to 3–4 working sets for now
-            let targetSets = max(1, min(item.targetSets, 6))
-            let baseReps = item.targetReps
-            let baseLoad = item.suggestedLoad
-            let baseRIR = item.targetRIR
-
-            // We currently support up to 4 sets in the logger UI
-            let drafts = SetDraft.decode(item.setDrafts)
-            // Keeps “3-to-grow, 1-to-know” UI baseline; top rows ride at the tail. A typed-in row is always shown again.
-            let setCount = max(4, targetSets + item.topCount, drafts.keys.max() ?? 0)
-            var uiSets: [UISessionSet] = []
-            uiSets.reserveCapacity(setCount)
-
-            for idx in 0..<setCount {
-                let setIndex = idx + 1
-                let isTop = item.isTopRow(idx)
-                let isPlannedWorkingSet = setIndex <= targetSets || isTop
-
-                // ---- Planned values ----
-                let plannedReps: Int = {
-                    if idx < item.plannedRepsBySet.count, item.plannedRepsBySet[idx] > 0 {
-                        return item.plannedRepsBySet[idx]
-                    } else {
-                        return isTop ? (item.topRepMin ?? baseReps) : baseReps
-                    }
-                }()
-
-                let plannedLoad: Double = {
-                    if idx < item.plannedLoadsBySet.count, item.plannedLoadsBySet[idx] > 0 {
-                        return item.plannedLoadsBySet[idx]
-                    } else {
-                        // A top row never borrows the back-off load: no plan = no suggestion.
-                        return isPlannedWorkingSet && !isTop ? baseLoad : 0.0
-                    }
-                }()
-
-                // A stored 0 is the Program tab's array padding, not a prescription: treat it as
-                // unset and show the base RIR (same rule as ProgramDayDetailView's RIR binding).
-                let plannedRIR: Int? = {
-                    if idx < item.plannedRIRsBySet.count, item.plannedRIRsBySet[idx] > 0 {
-                        return item.plannedRIRsBySet[idx]
-                    }
-                    return isTop ? (item.topRIR ?? baseRIR) : baseRIR
-                }()
-
-                // ---- Actual values (read back from SwiftData) ----
-                let actualReps: Int? = {
-                    if idx < item.actualReps.count, item.actualReps[idx] > 0 {
-                        return item.actualReps[idx]
-                    }
-                    return nil
-                }()
-
-                let actualLoad: Double? = {
-                    guard idx < item.actualLoads.count else { return nil }
-                    let stored = item.actualLoads[idx]
-                    if stored > 0 { return stored }
-                    // If reps exist, allow BW/no-load work to be represented as 0
-                    if stored == 0, actualReps != nil { return 0 }
-                    return nil
-                }()
-
-                let actualRIR: Int? = {
-                    // Only treat actual RIR as real if the set itself was actually logged.
-                    guard actualReps != nil || actualLoad != nil else { return nil }
-
-                    return RIREntry.recorded(item, at: idx)
-                }()
-
-                // ---- RP flags/patterns ----
-                let rpUsed: Bool = {
-                    if idx < item.usedRestPauseFlags.count { return item.usedRestPauseFlags[idx] }
-                    return false
-                }()
-
-                let rpPatternRaw: String = {
-                    if idx < item.restPausePatternsBySet.count { return item.restPausePatternsBySet[idx] }
-                    return ""
-                }()
-
-                let isSkipped = (rpPatternRaw == "SKIP")
-                let rpPattern = isSkipped ? "" : rpPatternRaw
-                // ---- Drop set flags/patterns ----
-                let dropUsed: Bool = {
-                    if idx < item.dropSetPatternsBySet.count {
-                        return !item.dropSetPatternsBySet[idx].isEmpty
-                    }
-                    return false
-                }()
-
-                let dropEntries: [DropSetEntry] = {
-                    if idx < item.dropSetPatternsBySet.count {
-                        return DropSetEntry.parse(from: item.dropSetPatternsBySet[idx], unit: unit)
-                    }
-                    return []
-                }()
-
-                // ---- Feedback + pump ----
-                                let feedback: SetFeedback = {
-                                    guard idx < item.setFeedbackBySet.count else { return .none }
-                                    return SetFeedback(rawValue: item.setFeedbackBySet[idx]) ?? .none
-                                }()
-
-                                let pumpRating: PumpRating = {
-                                    guard idx < item.pumpRatingsBySet.count else { return .none }
-                                    return PumpRating(rawValue: item.pumpRatingsBySet[idx]) ?? .none
-                                }()
-
-                                // ---- Status ----
-                                let status: SetStatus = {
-                                    if isSkipped {
-                                        switch feedback {
-                                        case .pain: return .skippedPain
-                                        case .soreness: return .skippedSoreness
-                                        case .disruption: return .skippedDisruption
-                                        case .fatigue: return .skippedFatigue
-                                        case .none: return .skipped
-                                        }
-                                    } else if let reps = actualReps, reps > 0 {
-                                        return .completed
-                                    } else {
-                                        return .notStarted
-                                    }
-                                }()
-
-                var uiSet = UISessionSet(
-                                        index: setIndex,
-                                        exerciseId: item.exerciseId,
-                                        plannedLoad: plannedLoad,
-                                        plannedReps: plannedReps,
-                                        plannedRIR: plannedRIR,
-                                        actualLoad: actualLoad,
-                                        actualReps: actualReps,
-                                        actualRIR: actualRIR,
-                                        status: status,
-                                        usedRestPause: rpUsed,
-                                        restPausePattern: rpPattern,
-                                        usedDropSet: dropUsed,
-                                        dropSets: dropEntries,
-                                        pumpRating: pumpRating,
-                                        isTop: isTop,
-                                        unit: unit,
-                                        emptyLoadWhenUnplanned: isPlannedWorkingSet && !isBodyweight,
-                                        isBodyweight: isBodyweight
-                                    )
-                if uiSet.isOpen {
-                    // Switches an earlier build stored on a set it never logged are drafts too.
-                    if uiSet.usedRestPause { uiSet.draft.restPause = true }
-                    if !uiSet.restPausePattern.isEmpty { uiSet.draft.restPausePattern = uiSet.restPausePattern }
-                    if uiSet.usedDropSet {
-                        uiSet.draft.dropSet = true
-                        uiSet.draft.drops = uiSet.dropSets.map { .init(load: $0.loadText, reps: $0.repsText) }
-                        uiSet.draft.unit = unit.rawValue
-                    }
-                    if let stored = drafts[setIndex] { uiSet.apply(stored) }
-                }
-                uiSets.append(uiSet)
-            }
-
-            let detail: String
-
-            let setsText = "\(item.targetSets) sets"
-            let repsText = "\(baseReps) reps"
-            let rirText = EffortTracking.aimText(baseRIR)
-
-            detail = EffortTracking.joined(["Week \(session.weekIndex)", catalogExercise?.primaryMuscle.rawValue.capitalized, setsText, repsText, rirText])
-
-            return UISessionExercise(
-                exerciseId: item.exerciseId,
-                name: name,
-                detail: detail,
-                weekInMeso: session.weekIndex,
-
-                waveRaw: item.waveRaw,
-                priorityRaw: item.priorityRaw,
-                setMin: item.setMin,
-                setMax: item.setMax,
-                repMin: item.repMin,
-                repMax: item.repMax,
-                targetRIRMin: item.targetRIRMin,
-                targetRIRMax: item.targetRIRMax,
-                intensifierRaw: item.intensifierRaw,
-                intensifierNotes: item.intensifierNotes,
-                prescriptionNotes: item.prescriptionNotes,
-
-                targetSets: item.targetSets,
-                sets: uiSets,
-                coachMessage: CoachNoteHygiene.visibleNote(of: item, unit: unit) ?? "",
-                itemID: item.id,
-                topRepMin: item.topRepMin,
-                topRepMax: item.topRepMax,
-                sessionNote: item.sessionNote ?? ""
-            )
-        }
+        let exercises = items.map { Self.makeExercise($0, in: session, unit: unit, customExercises: customExercises) }
 
         self.init(
             session: session,
