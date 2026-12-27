@@ -59,7 +59,7 @@ struct PreparedProgramSheet: View {
                         }
                     } else if !scheduling && !plan.toSkip.isEmpty {
                         // Planned sessions of the current block between today and the start: they can be skipped to load now.
-                        Section("\(plan.toSkip.count) unfinished session\(plan.toSkip.count == 1 ? "" : "s") before the start") {
+                        Section("\(plan.toSkip.count) \(plan.replace.byProgramOrder ? "session\(plan.toSkip.count == 1 ? "" : "s") still to do" : "unfinished session\(plan.toSkip.count == 1 ? "" : "s") before the start")") {
                             ForEach(plan.toSkip, id: \.persistentModelID) { s in
                                 Text("\(s.date.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day())) · \(s.dayLabel ?? "Session")")
                             }
@@ -112,7 +112,7 @@ struct PreparedProgramSheet: View {
                 Button("Cancel", role: .cancel) { skipIDs = nil }
             } message: {
                 Text(skipIDs == nil ? "\(plan.replace.message) A backup is taken first."
-                     : "The \(skipIDs?.count ?? 0) unfinished sessions before the start are marked skipped. \(plan.replace.message) A backup is taken first.")
+                     : "The \(skipIDs?.count ?? 0) \(plan.replace.byProgramOrder ? "sessions still to do" : "unfinished sessions before the start") are marked skipped. \(plan.replace.message) A backup is taken first.")
             }
             .alert("Schedule this program?", isPresented: $scheduleConfirm) {
                 Button("Schedule") { scheduleBlock() }

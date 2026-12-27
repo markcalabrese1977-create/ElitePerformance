@@ -10,6 +10,8 @@ enum DUPProgramReplaceService {
         let sessionsToDelete: [Session]
         /// Sessions that block the replacement: one in progress, or a planned one that already has logged sets.
         let blockers: [Session]
+        /// The current block is Flexible: what goes is what is still to do in it, not what is dated from the start day on.
+        let byProgramOrder: Bool
 
         var isAllowed: Bool { blockers.isEmpty }
         var dateRange: (first: Date, last: Date)? {
@@ -23,10 +25,16 @@ enum DUPProgramReplaceService {
             let f = Date.FormatStyle(date: .abbreviated, time: .omitted)
             if !blockers.isEmpty {
                 let n = blockers.count
+                if byProgramOrder {
+                    return "\(n) session\(n == 1 ? "" : "s") of your current block \(n == 1 ? "is" : "are") in progress or already \(n == 1 ? "has" : "have") logged sets. Finish \(n == 1 ? "it" : "them") first; nothing was changed. Logged work is never deleted."
+                }
                 return "\(n) session\(n == 1 ? "" : "s") on or after \(startDay.formatted(f)) \(n == 1 ? "is" : "are") in progress or already \(n == 1 ? "has" : "have") logged sets. Finish \(n == 1 ? "it" : "them") first; nothing was changed. Logged work is never deleted."
             }
             guard let range = dateRange else { return "No planned sessions will be deleted. The new program starts \(startDay.formatted(f)); your completed history is kept." }
             let n = sessionsToDelete.count
+            if byProgramOrder {
+                return "\(n) session\(n == 1 ? "" : "s") not yet done in your current block will be deleted and replaced by the new program. Your completed history is kept, and a backup is taken first."
+            }
             return "\(n) planned session\(n == 1 ? "" : "s") (\(range.first.formatted(f)) – \(range.last.formatted(f))) will be deleted and replaced by the new program. Your completed history is kept, and a backup is taken first."
         }
     }
@@ -42,11 +50,13 @@ enum DUPProgramReplaceService {
         let all = (try? context.fetch(FetchDescriptor<Session>(sortBy: [SortDescriptor(\.date, order: .forward)]))) ?? []
         // Guard 2: never hard-delete maintenance sessions: they ride their archived maintenance block.
         let affected = all.filter {
-            calendar.startOfDay(for: $0.date) >= startDay && $0.status != .completed && $0.meso?.isMaintenance != true
+            ProgramOrder.isReplaced($0, byDate: calendar.startOfDay(for: $0.date) >= startDay && $0.status != .completed)
+                && $0.meso?.isMaintenance != true
         }
         let blockers = affected.filter { $0.status == .inProgress || SessionEditSafety.hasLoggedData($0) }
         let deletable = affected.filter { $0.status == .planned && !SessionEditSafety.hasLoggedData($0) }
-        return Plan(startDay: startDay, sessionsToDelete: deletable, blockers: blockers)
+        return Plan(startDay: startDay, sessionsToDelete: deletable, blockers: blockers,
+                    byProgramOrder: all.contains { $0.meso?.status == .active && $0.meso?.isMaintenance != true && $0.meso?.style == .flexible })
     }
     /// The day this service will actually seed from, for a requested start date:
     /// normalized to the start of its day, then clamped forward to today because

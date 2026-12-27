@@ -32,6 +32,9 @@ enum PreparedProgramSeeder {
         var issues: [String] {
             guard let first = toSkip.first else { return hardIssues }
             let n = toSkip.count
+            if replace.byProgramOrder {
+                return hardIssues + ["Your current block still has \(n) session\(n == 1 ? "" : "s") to do. Finish \(n == 1 ? "it" : "them") first; nothing was changed."]
+            }
             return hardIssues + ["Your current block still has \(n) unfinished session\(n == 1 ? "" : "s") before \(startDay.formatted(startFormat)) (the first is \(first.date.formatted(startFormat))). Finish or move \(n == 1 ? "it" : "them") first; nothing was changed."]
         }
 
@@ -95,7 +98,11 @@ enum PreparedProgramSeeder {
         let today = calendar.startOfDay(for: now)
         let unfinished = blocks.filter { $0.status == .active && !$0.isMaintenance }
             .flatMap(\.sessions)
-            .filter { $0.status != .completed && $0.skippedAt == nil && calendar.startOfDay(for: $0.date) >= today && calendar.startOfDay(for: $0.date) < startDay }
+            .filter {
+                // Fixed days: the unfinished ones between today and the start. Flexible: everything still to do, whatever its date.
+                ProgramOrder.isReplaced($0, byDate: $0.status != .completed && $0.skippedAt == nil
+                    && calendar.startOfDay(for: $0.date) >= today && calendar.startOfDay(for: $0.date) < startDay)
+            }
             .sorted { $0.date < $1.date }
         // Only a planned session with nothing logged can be skipped; one that is started (in progress) or has logged data stays a hard stop.
         let skippable = unfinished.filter { $0.status == .planned && SessionEditSafety.isSafeToModify($0) }
@@ -103,7 +110,8 @@ enum PreparedProgramSeeder {
         if let first = started.first {
             let f = Date.FormatStyle(date: .abbreviated, time: .omitted)
             let n = started.count
-            hard.append("Your current block has \(n) session\(n == 1 ? "" : "s") before \(startDay.formatted(f)) that \(n == 1 ? "is" : "are") started or logged (the first is \(first.date.formatted(f))). Finish \(n == 1 ? "it" : "them") first; nothing was changed.")
+            let which = first.meso?.style == .flexible ? "of its sessions still to do" : "session\(n == 1 ? "" : "s") before \(startDay.formatted(f))"
+            hard.append("Your current block has \(n) \(which) that \(n == 1 ? "is" : "are") started or logged (the first is \(first.date.formatted(f))). Finish \(n == 1 ? "it" : "them") first; nothing was changed.")
         }
 
         if let waiting = ScheduledBlockService.refusalMessage(in: context) { hard.append(waiting) }

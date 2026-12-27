@@ -1401,3 +1401,80 @@ final class FlexibleScheduledBlockTests: FlexibleOrderTestCase {
         }
     }
 }
+
+/// Loading or replacing a program over a Flexible block goes by program order, not by date. "Today" is Tue Dec 22; Dec 14 and 21 are
+/// past-dated and still to do.
+@MainActor
+final class FlexibleProgramLoadTests: FlexibleOrderTestCase {
+    private var sandbox: DefaultsSandbox!
+    override func setUp() { super.setUp(); sandbox = DefaultsSandbox() }
+    override func tearDown() { sandbox.restore(); super.tearDown() }
+
+    /// `next` (Dec 28) skipped, so the one future-dated session is not still to do.
+    private func world(_ style: ScheduleStyle = .flexible) throws -> Block {
+        let b = try make(style)
+        b.next.skippedAt = at(12, 20)
+        try b.ctx.save()
+        return b
+    }
+
+    private func dates(_ sessions: [Session]) -> [Int] { sessions.map { cal.component(.day, from: $0.date) }.sorted() }
+
+    func test_replacing_takesWhatIsStillToDo_whateverItsDate_andKeepsASkippedOne() throws {
+        for (style, gone) in [(ScheduleStyle.flexible, [14, 21]), (.fixed, [28])] {
+            let b = try world(style)
+            let plan = DUPProgramReplaceService.plan(startDate: at(12, 25), context: b.ctx, now: now)
+            XCTAssertEqual(dates(plan.sessionsToDelete), gone, "\(style)")
+            XCTAssertEqual(plan.byProgramOrder, style == .flexible)
+            XCTAssertEqual(plan.message.hasPrefix("2 sessions not yet done"), style == .flexible, plan.message)
+        }
+    }
+
+    func test_aStartedSession_stopsTheReplacement_evenThoughItsDateIsPast() throws {
+        let b = try world()
+        b.first.items[0].actualReps = [8]; b.first.items[0].actualLoads = [100]
+        try b.ctx.save()
+        let plan = DUPProgramReplaceService.plan(startDate: at(12, 25), context: b.ctx, now: now)
+        XCTAssertEqual(dates(plan.blockers), [14])
+        XCTAssertTrue(plan.message.contains("of your current block is in progress"), plan.message)
+    }
+
+    func test_thePreparedProgram_offersToSkipEverythingStillToDo_andDeletesNone() throws {
+        let b = try world()
+        let plan = PreparedProgramSeeder.plan(startDate: at(12, 25), deloadFirst: false, context: b.ctx, now: now)
+        XCTAssertEqual(dates(plan.toSkip), [14, 21])
+        XCTAssertEqual(plan.issues, ["Your current block still has 2 sessions to do. Finish them first; nothing was changed."])
+        try PreparedProgramSeeder.apply(startDate: at(12, 25), deloadFirst: false, skipping: Set(plan.toSkip.compactMap(\.id)), context: b.ctx, now: now)
+        XCTAssertEqual(dates(b.meso.sessions), [7, 14, 21, 28])
+        XCTAssertNotNil(b.first.skippedAt); XCTAssertNotNil(b.second.skippedAt)
+    }
+
+    func test_aMaintenanceBlock_takesWhatIsStillToDo_keepsTheRest_andItsDayFromTheDeletedOnes() throws {
+        for fromSource in [true, false] {
+            let b = try world()
+            b.first.dayLabel = "Lower A"
+            let logged = try added(b, day: 26); logged.items[0].actualReps = [8]
+            try b.ctx.save()
+            if fromSource {
+                try MaintenanceProgramSeeder.seed(from: b.meso, trainingWeekdays: [2, 6], totalWeeks: 1, startDate: at(12, 25), context: b.ctx)
+            } else {
+                try MaintenanceProgramSeeder.seedFromNewProgram(template: PPL3WeekTemplate.template, totalWeeks: 1, startDate: at(12, 25), context: b.ctx)
+            }
+            let all = try b.ctx.fetch(FetchDescriptor<Session>())
+            let left = all.filter { $0.meso?.name == b.meso.name }
+            XCTAssertEqual(dates(left), fromSource ? [7, 28] : [7, 28], "\(fromSource): the added one, dated from the start, goes by date as before")
+            if fromSource {
+                let labels = Set(all.filter { $0.meso?.isMaintenance == true }.compactMap(\.dayLabel))
+                XCTAssertTrue(labels.contains("Lower A"), "read before it was deleted: \(labels)")
+            }
+        }
+    }
+
+    func test_aMaintenanceBlock_neverDeletesALoggedSessionOfAFlexibleBlock() throws {
+        let b = try world()
+        b.first.items[0].actualReps = [8]; b.first.items[0].actualLoads = [100]
+        try b.ctx.save()
+        try MaintenanceProgramSeeder.seed(from: b.meso, trainingWeekdays: [2, 6], totalWeeks: 1, startDate: at(12, 25), context: b.ctx)
+        XCTAssertTrue(try b.ctx.fetch(FetchDescriptor<Session>()).contains { cal.component(.day, from: $0.date) == 14 })
+    }
+}

@@ -20,22 +20,19 @@ enum MaintenanceProgramSeeder {
     ) throws {
         let startDay = calendar.startOfDay(for: startDate)
 
-        // 1) Archive active mesos
-        let mesoDescriptor = FetchDescriptor<MesoBlock>()
-        let existingBlocks = try context.fetch(mesoDescriptor)
-        for block in existingBlocks where block.status == .active {
-            block.status = .archived
-        }
-
         // 2) Delete non-completed sessions on or after startDate. A block scheduled ahead (status .draft) is not being replaced by
         // this: its sessions stay, and ScheduledBlockService ends this maintenance block when the draft's start day comes.
         let sessionDescriptor = FetchDescriptor<Session>(
             sortBy: [SortDescriptor(\.date, order: .forward)]
         )
         let allSessions = try context.fetch(sessionDescriptor)
-        let sessionsToDelete = allSessions.filter { session in
-            let sessionDay = calendar.startOfDay(for: session.date)
-            return sessionDay >= startDay && session.status != .completed && session.meso?.status != .draft
+        let sessionsToDelete = sessionsReplaced(in: allSessions, from: startDay, calendar: calendar)
+        // A Flexible source is read before its remaining sessions are deleted, in program order.
+        let flexibleSource = sourceMeso.style == .flexible ? daySlots(of: ProgramOrder.listed(sourceMeso.sessions)) : nil
+
+        // Archive active mesos
+        for block in try context.fetch(FetchDescriptor<MesoBlock>()) where block.status == .active {
+            block.status = .archived
         }
         for session in sessionsToDelete {
             context.delete(session)
@@ -44,39 +41,13 @@ enum MaintenanceProgramSeeder {
 
         // 3) Build day structure from source meso
         // Group completed+planned sessions by dayLabel to recover the exercise roster per day
-        let sourceSessions = sourceMeso.sessions.sorted { $0.date < $1.date }
-
-        // Collect unique day slots in order (by programIndex / dayLabel)
-        var seenDayLabels: [String] = []
-        var seenSet = Set<String>()
-        for session in sourceSessions {
-            let label = session.dayLabel ?? "Day \(session.programIndex)"
-            if !seenSet.contains(label) {
-                seenSet.insert(label)
-                seenDayLabels.append(label)
-            }
-        }
-
+        let source = flexibleSource ?? daySlots(of: sourceMeso.sessions.sorted { $0.date < $1.date })
+        let seenDayLabels = source.labels
+        let dayRosters = source.rosters
         let daysPerWeek = seenDayLabels.count
         guard daysPerWeek > 0 else {
             print("MaintenanceProgramSeeder: source meso has no sessions, aborting.")
             return
-        }
-
-        // Build exercise roster per day label — use the most recent session for that label
-        // so we get the latest exercise swap state
-        var dayRosters: [String: [(exerciseId: String, name: String?, order: Int)]] = [:]
-        for label in seenDayLabels {
-            let matchingSessions = sourceSessions.filter {
-                ($0.dayLabel ?? "Day \($0.programIndex)") == label
-            }
-            // Most recent session for this day label
-            if let latest = matchingSessions.last {
-                let roster = latest.items
-                    .sorted { $0.order < $1.order }
-                    .map { (exerciseId: $0.exerciseId, name: $0.exerciseNameSnapshot, order: $0.order) }
-                dayRosters[label] = roster
-            }
         }
 
         // 4) Build normalized weekdays
@@ -165,22 +136,16 @@ enum MaintenanceProgramSeeder {
         let goal = (try? context.fetch(FetchDescriptor<UserProfile>()).first).flatMap { Goal(rawValue: $0.primaryGoalRaw) } ?? .hypertrophy
         let template = GoalModifier.apply(template, goal: goal).0
 
-        // 1) Archive active mesos
-        let mesoDescriptor = FetchDescriptor<MesoBlock>()
-        let existingBlocks = try context.fetch(mesoDescriptor)
-        for block in existingBlocks where block.status == .active {
-            block.status = .archived
-        }
-
         // 2) Delete non-completed sessions on or after startDate. A block scheduled ahead (status .draft) is not being replaced by
         // this: its sessions stay, and ScheduledBlockService ends this maintenance block when the draft's start day comes.
         let sessionDescriptor = FetchDescriptor<Session>(
             sortBy: [SortDescriptor(\.date, order: .forward)]
         )
         let allSessions = try context.fetch(sessionDescriptor)
-        let sessionsToDelete = allSessions.filter { session in
-            let sessionDay = calendar.startOfDay(for: session.date)
-            return sessionDay >= startDay && session.status != .completed && session.meso?.status != .draft
+        let sessionsToDelete = sessionsReplaced(in: allSessions, from: startDay, calendar: calendar)
+        // Archive active mesos
+        for block in try context.fetch(FetchDescriptor<MesoBlock>()) where block.status == .active {
+            block.status = .archived
         }
         for session in sessionsToDelete {
             context.delete(session)
@@ -268,6 +233,29 @@ enum MaintenanceProgramSeeder {
 
     // MARK: - Path C: Extend an Active Maintenance Block
 
+    /// The day labels of `sessions` in their order, and each label's roster from its last one (so the latest exercise swap is kept).
+    private static func daySlots(of sessions: [Session]) -> (labels: [String], rosters: [String: [(exerciseId: String, name: String?, order: Int)]]) {
+        func label(_ s: Session) -> String { s.dayLabel ?? "Day \(s.programIndex)" }
+        var labels: [String] = []
+        var rosters: [String: [(exerciseId: String, name: String?, order: Int)]] = [:]
+        for session in sessions {
+            let name = label(session)
+            if rosters[name] == nil { labels.append(name) }
+            rosters[name] = session.items.sorted { $0.order < $1.order }
+                .map { (exerciseId: $0.exerciseId, name: $0.exerciseNameSnapshot, order: $0.order) }
+        }
+        return (labels, rosters)
+    }
+
+    /// What a maintenance start from `startDay` deletes. Read before the current block is archived. A block scheduled ahead stays. A
+    /// Flexible block loses what is still to do in it, whatever the dates, and never a session with something logged.
+    private static func sessionsReplaced(in sessions: [Session], from startDay: Date, calendar: Calendar) -> [Session] {
+        sessions.filter { s in
+            ProgramOrder.isReplaced(s, byDate: calendar.startOfDay(for: s.date) >= startDay && s.status != .completed && s.meso?.status != .draft)
+                && (!ProgramOrder.applies(to: s) || SessionEditSafety.isSafeToModify(s))
+        }
+    }
+
     /// Appends `additionalWeeks` more weeks of the SAME structure onto an
     /// existing, in-progress maintenance block, starting the day AFTER the last
     /// currently-seeded session.
@@ -297,7 +285,7 @@ enum MaintenanceProgramSeeder {
         // 3) Recover ordered day slots + roster per day label from the block's
         //    existing sessions (same pattern as seed()): most recent session
         //    per label so we inherit the latest exercise-swap state.
-        let sourceSessions = block.sessions.sorted { $0.date < $1.date }
+        let sourceSessions = block.style == .flexible ? ProgramOrder.listed(block.sessions) : block.sessions.sorted { $0.date < $1.date }
 
         // Day slots come from the MOST RECENT week only (weekInMeso ==
         // currentMaxWeekIndex). Walking all block sessions would union every
