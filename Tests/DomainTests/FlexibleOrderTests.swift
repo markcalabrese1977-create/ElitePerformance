@@ -1515,6 +1515,23 @@ final class MaintenanceKeepsLoggedTests: FlexibleOrderTestCase {
             }
         }
     }
+
+    func test_repairingAnExtension_refusesWhenOneOfItsSessionsHasALoggedSet() throws {
+        for style in ScheduleStyle.allCases {
+            let b = try make(style)
+            b.meso.totalWeeks = 4
+            b.next.items[0].actualReps = [8]; b.next.items[0].actualLoads = [100]
+            try b.ctx.save()
+            let before = try b.ctx.fetch(FetchDescriptor<Session>()).count
+            XCTAssertThrowsError(try MaintenanceProgramSeeder.repairExtension(block: b.meso, originalWeeks: 2, additionalWeeks: 1, context: b.ctx)) {
+                XCTAssertTrue($0.localizedDescription.contains("has logged sets"), $0.localizedDescription)
+            }
+            let all = try b.ctx.fetch(FetchDescriptor<Session>())
+            XCTAssertEqual(all.count, before, "\(style): nothing deleted, the unlogged week 3 included")
+            XCTAssertEqual(b.next.items[0].actualReps.first, 8)
+            XCTAssertEqual(b.meso.totalWeeks, 4)
+        }
+    }
 }
 
 /// Start next meso over a Flexible block. "Today" is Tue Dec 22; Dec 14 and 21 are past-dated and still to do.

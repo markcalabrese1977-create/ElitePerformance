@@ -418,6 +418,10 @@ enum MaintenanceProgramSeeder {
 
     // MARK: - Path C Repair: Re-seed a Bad Extension
 
+    struct LoggedExtensionError: LocalizedError {
+        var errorDescription: String? { "An extension session has logged sets. Finish it first; nothing was changed. Logged work is never deleted." }
+    }
+
     /// One-shot repair for a maintenance block whose extension was seeded by the
     /// PRE-FIX `extend()` (wrong week numbers / collapsed days). Removes the
     /// not-yet-performed extension sessions (weekInMeso > originalWeeks) and
@@ -431,6 +435,8 @@ enum MaintenanceProgramSeeder {
         let badSessions = block.sessions.filter {
             ($0.weekInMeso ?? 0) > originalWeeks && $0.status != .completed
         }
+        // Deleting around a kept one would re-seed the weeks after it, so the whole repair is refused.
+        guard !badSessions.contains(where: SessionEditSafety.hasLoggedData) else { throw LoggedExtensionError() }
         for session in badSessions {
             context.delete(session)
         }
