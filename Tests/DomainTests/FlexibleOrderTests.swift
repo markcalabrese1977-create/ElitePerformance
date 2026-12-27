@@ -1393,7 +1393,7 @@ final class FlexibleScheduledBlockTests: FlexibleOrderTestCase {
         XCTAssertTrue(ScheduledBlockService.hasStartedSession(in: w.b.ctx))
         let r = activate(w.b, ending: true)
         XCTAssertEqual(r.outcome, .waiting)
-        XCTAssertEqual(r.notice, "Finish or skip your session in progress first.")
+        XCTAssertEqual(r.notice, "Finish your session in progress first: log or skip its remaining sets.")
         XCTAssertNil(w.b.second.skippedAt)
         XCTAssertEqual(w.b.meso.status, .active)
     }
@@ -1506,7 +1506,7 @@ final class MaintenanceRefusesStartedTests: FlexibleOrderTestCase {
     override func setUp() { super.setUp(); sandbox = DefaultsSandbox() }
     override func tearDown() { sandbox.restore(); super.tearDown() }
 
-    private let message = "Finish or skip your session in progress first."
+    private let message = "Finish your session in progress first: log or skip its remaining sets."
 
     private func load(_ b: Block, fromSource: Bool) throws {
         if fromSource {

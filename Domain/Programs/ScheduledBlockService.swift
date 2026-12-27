@@ -98,7 +98,7 @@ enum ScheduledBlockService {
         return !left.isEmpty
     }
 
-    static let startedRefusal = "Finish or skip your session in progress first."
+    static let startedRefusal = "Finish your session in progress first: log or skip its remaining sets."
 
     struct StartedSessionError: LocalizedError {
         var errorDescription: String? { ScheduledBlockService.startedRefusal }
