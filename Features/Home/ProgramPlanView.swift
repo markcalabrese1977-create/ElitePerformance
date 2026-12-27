@@ -16,6 +16,7 @@ struct ProgramPlanView: View {
     // Sessions missed more than two days ago (the Missed row): Do today / Move / Skip.
     @State private var placingMissed: OverdueRequest?
     @State private var skippingMissed: Session?
+    @State private var unskipping: SessionItemEditService.UndoSkipPlan?
 
     // Swipe delete (surgical)
     @State private var sessionPendingDelete: Session?
@@ -154,6 +155,25 @@ struct ProgramPlanView: View {
     
     private var olderMissed: [Session] { SessionItemEditService.olderMissed(in: sessions) }
 
+    private var skippedSessions: [Session] { ProgramListSessions.skipped(sessions) }
+
+    private var skippedSection: some View {
+        Section("Skipped") {
+            ForEach(skippedSessions) { session in
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(session.dayLabel ?? "Session").font(.subheadline)
+                        Text("Week \(session.weekIndex) · \(session.date.formatted(date: .abbreviated, time: .omitted))")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Undo skip") { unskipping = SessionItemEditService.planUndoSkip(session, context: modelContext) }
+                        .buttonStyle(.borderless)
+                }
+            }
+        }
+    }
+
     private var content: some View {
         List {
             ScheduledBlockSection()
@@ -214,6 +234,21 @@ struct ProgramPlanView: View {
                     }
                 }
             }
+
+            if !skippedSessions.isEmpty {
+                skippedSection
+            }
+        }
+        .alert(unskipping.map(UndoSkipText.title) ?? "", isPresented: Binding(get: { unskipping != nil }, set: { if !$0 { unskipping = nil } }),
+               presenting: unskipping) { plan in
+            if plan.blockedByNextStart == nil {
+                Button("Undo skip") { _ = try? SessionItemEditService.undoSkip(plan.session, context: modelContext) }
+                Button("Cancel", role: .cancel) {}
+            } else {
+                Button("OK", role: .cancel) {}
+            }
+        } message: { plan in
+            Text(UndoSkipText.message(plan))
         }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
@@ -745,6 +780,11 @@ enum ProgramListSessions {
         return ProgramOrder.applies(to: session) && BlockReschedule.isUnstarted(session) ? "Earliest \(date)" : date
     }
 
+    /// The current block's skipped sessions, in program order.
+    static func skipped(_ sessions: [Session]) -> [Session] {
+        sessions.filter { $0.skippedAt != nil && $0.status != .completed && $0.meso?.status == .active }.sorted(by: ProgramOrder.precedes)
+    }
+
     /// Unfinished, not skipped sessions of the active block from today on, without the ones a scheduled block replaces.
     /// A Flexible block's are all listed, whatever their dates.
     static func activeBlockFuture(_ sessions: [Session], now: Date = Date(), calendar: Calendar = .current) -> [Session] {
@@ -756,6 +796,46 @@ enum ProgramListSessions {
             session.meso?.status == .active &&
             !ScheduledBlockService.isReplaced(session, scheduledStart: start, calendar: calendar)
         }
+    }
+}
+
+/// What the Undo skip question says: where the session goes, and what happens to the loads the skip moved on.
+enum UndoSkipText {
+    static func title(_ plan: SessionItemEditService.UndoSkipPlan) -> String {
+        plan.blockedByNextStart == nil ? "Undo skip?" : "Can't undo this skip"
+    }
+
+    static func message(_ plan: SessionItemEditService.UndoSkipPlan, now: Date = Date(), calendar: Calendar = .current) -> String {
+        func day(_ d: Date) -> String { d.formatted(date: .abbreviated, time: .omitted) }
+        func named(_ s: Session) -> String { "\(s.dayLabel ?? "a session") (\(day(s.date)))" }
+        let session = plan.session
+        let name = session.dayLabel ?? "This session"
+        if let start = plan.blockedByNextStart {
+            return "\(name) would go to \(day(plan.date)), and the next block starts \(day(start))."
+        }
+        var lines: [String] = []
+        if let other = plan.occupant {
+            lines.append("\(other.dayLabel ?? "Another session") is on \(day(session.date)), so \(name) goes to \(day(plan.date)).")
+        } else {
+            lines.append("\(name) goes back to \(day(plan.date)).")
+        }
+        if ProgramOrder.applies(to: session), let meso = session.meso {
+            let first = (ProgramOrder.unfinished(in: meso) + [session]).min(by: ProgramOrder.precedes)
+            lines.append(first === session ? "It is next in line." : "It takes its place in the program order again.")
+        } else if calendar.startOfDay(for: plan.date) < calendar.startOfDay(for: now) {
+            lines.append("That day has passed.")
+        }
+        if !plan.restores.isEmpty {
+            lines.append("The loads the skip moved to \(plan.restores.map(named).formatted(.list(type: .and))) go back.")
+        }
+        if !plan.keeps.isEmpty {
+            let one = plan.keeps.count == 1
+            lines.append("\(plan.keeps.map(named).formatted(.list(type: .and))) \(one ? "has" : "have") been started or changed since, so \(one ? "it keeps its" : "they keep their") loads.")
+        }
+        if !plan.onRecord {
+            lines.append("What this skip moved to later sessions isn't on record, so they stay as they are.")
+        }
+        return lines.joined(separator: " ")
     }
 }
 

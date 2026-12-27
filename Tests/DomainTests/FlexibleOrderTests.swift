@@ -2124,6 +2124,29 @@ final class UndoSkipPlanTests: SkipHandForwardTestCase {
         XCTAssertEqual(b.second.items[0].suggestedLoad, coach)
     }
 
+    func test_theSkippedList_isTheCurrentBlocks_inProgramOrder() throws {
+        let (b, _) = try written()
+        XCTAssertTrue(ProgramListSessions.skipped([b.next, b.second, b.first, b.done]).isEmpty)
+        b.next.skippedAt = now; b.first.skippedAt = now; b.done.skippedAt = now
+        XCTAssertEqual(ProgramListSessions.skipped([b.next, b.second, b.first, b.done]).map(\.date), [b.first.date, b.next.date])
+    }
+
+    func test_theQuestion_saysWhereItGoes_andWhatHappensToTheLoads() throws {
+        func day(_ d: Date) -> String { d.formatted(date: .abbreviated, time: .omitted) }
+        for style in ScheduleStyle.allCases {
+            let (b, _) = try written(style)
+            try skip(b.first, b)
+            let name = try XCTUnwrap(b.first.dayLabel)
+            let moved = "The loads the skip moved to \(name) (\(day(b.second.date))) go back."
+            let flex = style == .flexible ? " It is next in line." : ""
+            XCTAssertEqual(UndoSkipText.message(try XCTUnwrap(plan(b.first, b)), now: at(12, 8, 10)),
+                           "\(name) goes back to \(day(b.first.date)).\(flex) \(moved)", "\(style)")
+            b.second.items[0].planEdited = true
+            XCTAssertTrue(UndoSkipText.message(try XCTUnwrap(plan(b.first, b)), now: at(12, 8, 10))
+                .hasSuffix("has been started or changed since, so it keeps its loads."), "\(style)")
+        }
+    }
+
     func test_onlyASkippedUnfinishedSessionOfTheCurrentBlock() throws {
         let (b, _) = try written()
         XCTAssertNil(plan(b.first, b), "not skipped")
