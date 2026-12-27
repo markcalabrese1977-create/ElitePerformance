@@ -97,7 +97,22 @@ enum ScheduledBlockService {
         return !left.isEmpty && !active.flatMap(\.sessions).contains(where: isStarted)
     }
 
-    private static func isStarted(_ s: Session) -> Bool {
+    static let startedRefusal = "Finish or skip your session in progress first."
+
+    struct StartedSessionError: LocalizedError {
+        var errorDescription: String? { ScheduledBlockService.startedRefusal }
+    }
+
+    /// True when a session that a load from `day` would end is started: one of an active block, or a block-less one from `day` on.
+    static func hasStartedSession(in context: ModelContext, from day: Date = Date(), calendar: Calendar = .current) -> Bool {
+        let start = calendar.startOfDay(for: day)
+        return ((try? context.fetch(FetchDescriptor<Session>())) ?? []).contains { s in
+            isStarted(s) && (s.meso?.status == .active || (s.meso == nil && calendar.startOfDay(for: s.date) >= start))
+        }
+    }
+
+    /// In progress or with something logged, and neither finished nor skipped.
+    static func isStarted(_ s: Session) -> Bool {
         s.status != .completed && s.skippedAt == nil && (s.status == .inProgress || SessionEditSafety.hasLoggedData(s))
     }
 

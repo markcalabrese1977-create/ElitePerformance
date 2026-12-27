@@ -1476,7 +1476,7 @@ final class FlexibleProgramLoadTests: FlexibleOrderTestCase {
         for fromSource in [true, false] {
             let b = try world()
             b.first.dayLabel = "Lower A"
-            let logged = try added(b, day: 26); logged.items[0].actualReps = [8]
+            let logged = try added(b, day: 26); logged.items[0].actualReps = [8]; logged.status = .completed
             try b.ctx.save()
             if fromSource {
                 try MaintenanceProgramSeeder.seed(from: b.meso, trainingWeekdays: [2, 6], totalWeeks: 1, startDate: at(12, 25), context: b.ctx)
@@ -1485,7 +1485,7 @@ final class FlexibleProgramLoadTests: FlexibleOrderTestCase {
             }
             let all = try b.ctx.fetch(FetchDescriptor<Session>())
             let left = all.filter { $0.meso?.name == b.meso.name }
-            XCTAssertEqual(dates(left), [7, 26, 28], "\(fromSource): the added one has a logged set, so it stays")
+            XCTAssertEqual(dates(left), [7, 26, 28], "\(fromSource): the added one was finished, so it stays")
             if fromSource {
                 let labels = Set(all.filter { $0.meso?.isMaintenance == true }.compactMap(\.dayLabel))
                 XCTAssertTrue(labels.contains("Lower A"), "read before it was deleted: \(labels)")
@@ -1493,53 +1493,63 @@ final class FlexibleProgramLoadTests: FlexibleOrderTestCase {
         }
     }
 
-    func test_aMaintenanceBlock_neverDeletesALoggedSessionOfAFlexibleBlock() throws {
-        let b = try world()
-        b.first.items[0].actualReps = [8]; b.first.items[0].actualLoads = [100]
-        try b.ctx.save()
-        try MaintenanceProgramSeeder.seed(from: b.meso, trainingWeekdays: [2, 6], totalWeeks: 1, startDate: at(12, 25), context: b.ctx)
-        XCTAssertTrue(try b.ctx.fetch(FetchDescriptor<Session>()).contains { cal.component(.day, from: $0.date) == 14 })
-    }
 }
 
-/// No maintenance load deletes a session with a logged set, in either style. "Today" is Tue Dec 22.
+/// No maintenance load ends a block that holds a started session: it refuses and changes nothing. "Today" is Tue Dec 22.
 @MainActor
-final class MaintenanceKeepsLoggedTests: FlexibleOrderTestCase {
+final class MaintenanceRefusesStartedTests: FlexibleOrderTestCase {
     private var sandbox: DefaultsSandbox!
     override func setUp() { super.setUp(); sandbox = DefaultsSandbox() }
     override func tearDown() { sandbox.restore(); super.tearDown() }
 
-    func test_aLoggedSessionSurvives_withItsSet_andAnUnloggedOneStillGoes() throws {
+    private let message = "Finish or skip your session in progress first."
+
+    private func load(_ b: Block, fromSource: Bool) throws {
+        if fromSource {
+            try MaintenanceProgramSeeder.seed(from: b.meso, trainingWeekdays: [2, 6], totalWeeks: 1, startDate: at(12, 25), context: b.ctx)
+        } else {
+            try MaintenanceProgramSeeder.seedFromNewProgram(template: PPL3WeekTemplate.template, totalWeeks: 1, startDate: at(12, 25), context: b.ctx)
+        }
+    }
+
+    func test_aStartedSession_refusesTheLoad_andNothingChanges() throws {
         for style in ScheduleStyle.allCases {
             for fromSource in [true, false] {
-                for status in [SessionStatus.inProgress, .planned] {
+                for (status, logged) in [(SessionStatus.inProgress, true), (.planned, true), (.inProgress, false)] {
                     let b = try make(style)
-                    // Dated after the maintenance start: the date alone would take it.
-                    b.next.items[0].actualReps = [8]; b.next.items[0].actualLoads = [100]
+                    if logged { b.next.items[0].actualReps = [8]; b.next.items[0].actualLoads = [100] }
                     b.next.status = status
-                    let empty = try added(b, day: 26)
-                    let emptyID = empty.persistentModelID
                     try b.ctx.save()
-                    if fromSource {
-                        try MaintenanceProgramSeeder.seed(from: b.meso, trainingWeekdays: [2, 6], totalWeeks: 1, startDate: at(12, 25), context: b.ctx)
-                    } else {
-                        try MaintenanceProgramSeeder.seedFromNewProgram(template: PPL3WeekTemplate.template, totalWeeks: 1, startDate: at(12, 25), context: b.ctx)
-                    }
-                    let what = "\(style) \(fromSource) \(status)"
-                    let all = try b.ctx.fetch(FetchDescriptor<Session>())
-                    let kept = try XCTUnwrap(all.first { $0.persistentModelID == b.next.persistentModelID }, what)
-                    XCTAssertEqual(kept.items[0].actualReps.first, 8, what)
-                    XCTAssertEqual(kept.items[0].actualLoads.first, 100, what)
-                    XCTAssertEqual(kept.status, status, what)
-                    XCTAssertEqual(kept.meso?.persistentModelID, b.meso.persistentModelID, what)
-                    XCTAssertEqual(kept.meso?.status, .archived, what)
-                    XCTAssertFalse(all.contains { $0.persistentModelID == emptyID }, what)
+                    let what = "\(style) \(fromSource) \(status) \(logged)"
+                    let sessions = try b.ctx.fetch(FetchDescriptor<Session>()).count
+                    XCTAssertThrowsError(try load(b, fromSource: fromSource), what) { XCTAssertEqual($0.localizedDescription, message) }
+                    XCTAssertEqual(try b.ctx.fetch(FetchDescriptor<Session>()).count, sessions, what)
+                    XCTAssertEqual(try b.ctx.fetch(FetchDescriptor<MesoBlock>()).count, 1, what)
+                    XCTAssertEqual(b.meso.status, .active, what)
                 }
             }
         }
     }
 
-    func test_repairingAnExtension_refusesWhenOneOfItsSessionsHasALoggedSet() throws {
+    func test_onceFinished_orSkippedWithNothingLogged_theLoadGoesAhead() throws {
+        for style in ScheduleStyle.allCases {
+            for finish in [true, false] {
+                let b = try make(style)
+                b.next.status = .inProgress
+                if finish {
+                    b.next.items[0].actualReps = [8]; b.next.items[0].actualLoads = [100]
+                    b.next.status = .completed
+                } else {
+                    try SessionItemEditService.skipUnlogged(b.next, in: b.ctx)
+                }
+                try b.ctx.save()
+                XCTAssertNoThrow(try load(b, fromSource: true), "\(style) \(finish)")
+                XCTAssertEqual(b.meso.status, .archived)
+            }
+        }
+    }
+
+    func test_repairingAnExtension_refusesWhenOneOfItsSessionsIsStarted() throws {
         for style in ScheduleStyle.allCases {
             let b = try make(style)
             b.meso.totalWeeks = 4
@@ -1547,7 +1557,7 @@ final class MaintenanceKeepsLoggedTests: FlexibleOrderTestCase {
             try b.ctx.save()
             let before = try b.ctx.fetch(FetchDescriptor<Session>()).count
             XCTAssertThrowsError(try MaintenanceProgramSeeder.repairExtension(block: b.meso, originalWeeks: 2, additionalWeeks: 1, context: b.ctx)) {
-                XCTAssertTrue($0.localizedDescription.contains("has logged sets"), $0.localizedDescription)
+                XCTAssertEqual($0.localizedDescription, message)
             }
             let all = try b.ctx.fetch(FetchDescriptor<Session>())
             XCTAssertEqual(all.count, before, "\(style): nothing deleted, the unlogged week 3 included")

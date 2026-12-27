@@ -26,6 +26,10 @@ enum MaintenanceProgramSeeder {
             sortBy: [SortDescriptor(\.date, order: .forward)]
         )
         let allSessions = try context.fetch(sessionDescriptor)
+        // Ending a block with a started session would strand it there: refused before anything is changed.
+        guard !ScheduledBlockService.hasStartedSession(in: context, from: startDay, calendar: calendar) else {
+            throw ScheduledBlockService.StartedSessionError()
+        }
         let sessionsToDelete = sessionsReplaced(in: allSessions, from: startDay, calendar: calendar)
         // A Flexible source is read before its remaining sessions are deleted, in program order.
         let flexibleSource = sourceMeso.style == .flexible ? daySlots(of: ProgramOrder.listed(sourceMeso.sessions)) : nil
@@ -142,6 +146,10 @@ enum MaintenanceProgramSeeder {
             sortBy: [SortDescriptor(\.date, order: .forward)]
         )
         let allSessions = try context.fetch(sessionDescriptor)
+        // Ending a block with a started session would strand it there: refused before anything is changed.
+        guard !ScheduledBlockService.hasStartedSession(in: context, from: startDay, calendar: calendar) else {
+            throw ScheduledBlockService.StartedSessionError()
+        }
         let sessionsToDelete = sessionsReplaced(in: allSessions, from: startDay, calendar: calendar)
         // Archive active mesos
         for block in try context.fetch(FetchDescriptor<MesoBlock>()) where block.status == .active {
@@ -249,8 +257,7 @@ enum MaintenanceProgramSeeder {
 
     /// What a maintenance start from `startDay` deletes. Read before the current block is archived. A block scheduled ahead stays. A
     /// Flexible block loses what is still to do in it, whatever the dates. In both styles a session with something logged is never
-    /// deleted: it stays on the block being ended, as it is. It is not finished for the lifter, because finishing needs every planned
-    /// set logged or skipped.
+    /// deleted. (A started one on the block being ended has already refused the load.)
     private static func sessionsReplaced(in sessions: [Session], from startDay: Date, calendar: Calendar) -> [Session] {
         sessions.filter { s in
             ProgramOrder.isReplaced(s, byDate: calendar.startOfDay(for: s.date) >= startDay && s.status != .completed && s.meso?.status != .draft)
@@ -418,10 +425,6 @@ enum MaintenanceProgramSeeder {
 
     // MARK: - Path C Repair: Re-seed a Bad Extension
 
-    struct LoggedExtensionError: LocalizedError {
-        var errorDescription: String? { "An extension session has logged sets. Finish it first; nothing was changed. Logged work is never deleted." }
-    }
-
     /// One-shot repair for a maintenance block whose extension was seeded by the
     /// PRE-FIX `extend()` (wrong week numbers / collapsed days). Removes the
     /// not-yet-performed extension sessions (weekInMeso > originalWeeks) and
@@ -436,7 +439,9 @@ enum MaintenanceProgramSeeder {
             ($0.weekInMeso ?? 0) > originalWeeks && $0.status != .completed
         }
         // Deleting around a kept one would re-seed the weeks after it, so the whole repair is refused.
-        guard !badSessions.contains(where: SessionEditSafety.hasLoggedData) else { throw LoggedExtensionError() }
+        guard !badSessions.contains(where: { ScheduledBlockService.isStarted($0) || SessionEditSafety.hasLoggedData($0) }) else {
+            throw ScheduledBlockService.StartedSessionError()
+        }
         for session in badSessions {
             context.delete(session)
         }
