@@ -1970,3 +1970,25 @@ final class MaintenanceDaysTests: XCTestCase {
         XCTAssertTrue(sessions.allSatisfy { !$0.items.isEmpty })
     }
 }
+
+/// Undo skip: what the skip moved on is recorded beside the store, and put back only where nothing has touched it since.
+@MainActor
+final class UndoSkipTests: SkipHandForwardTestCase {
+
+    func test_skipRecordsWhatItHandedForward_inBothStyles() throws {
+        for style in ScheduleStyle.allCases {
+            let (b, coach) = try written(style)
+            let held = b.second.items[0].suggestedLoad
+            try skip(b.first, b)
+            let record = try XCTUnwrap(SessionItemEditService.skipRecord(of: b.first), "\(style)")
+            XCTAssertEqual(record.items.map(\.before.suggestedLoad), [held], "\(style)")
+            XCTAssertEqual(record.items.map(\.after.suggestedLoad), [coach], "\(style)")
+        }
+    }
+
+    func test_theNothingLoggedSkip_recordsItToo() throws {
+        let (b, coach) = try written()
+        try SessionItemEditService.skipUnlogged(b.first, now: at(12, 14, 9), in: b.ctx)
+        XCTAssertEqual(SessionItemEditService.skipRecord(of: b.first)?.items.map(\.after.suggestedLoad), [coach])
+    }
+}

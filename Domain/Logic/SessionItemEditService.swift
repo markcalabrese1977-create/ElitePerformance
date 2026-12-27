@@ -2458,12 +2458,16 @@ extension SessionItemEditService {
 
     /// "Skip": the lifter chose not to train it. It stays planned and dated where it was, so the missed-session and fatigue signals still
     /// count it; `skippedAt` only takes it off the overdue surfaces.
-    static func skip(_ session: Session, now: Date = Date(), in context: ModelContext) throws {
+    static func skip(_ session: Session, now: Date = Date(), in context: ModelContext,
+                     recordDirectory: URL = skipRecordDirectory()) throws {
         guard session.status == .planned, SessionEditSafety.isSafeToModify(session) else { return }
+        let firstSkip = session.skippedAt == nil
         session.skippedAt = now
         session.clearSetDrafts()
+        let before = itemSnapshots(besides: session, in: context)
         handForward(session, in: context)
         try context.save()
+        if firstSkip { writeSkipRecord(of: session, before: before, in: context, to: recordDirectory) }
     }
 
     /// The skip's own carry-forward (`PlanMemoryEngine.handForward`), saved by the caller with the skip.
@@ -2476,8 +2480,10 @@ extension SessionItemEditService {
     /// planned on its planned date, with `skippedAt`. The skipped rows are unlogged again, except the ones skipped for pain: those keep
     /// their mark and reason, which hold the next load (`PlaceholderRefresh`). No history row, Health link or carry-forward.
     /// Nothing happens when a set was logged or the session is completed.
-    static func skipUnlogged(_ session: Session, now: Date = Date(), in context: ModelContext) throws {
+    static func skipUnlogged(_ session: Session, now: Date = Date(), in context: ModelContext,
+                             recordDirectory: URL = skipRecordDirectory()) throws {
         guard session.status != .completed, !session.hasLoggedSet else { return }
+        let firstSkip = session.skippedAt == nil
         for item in session.items {
             let fingerprint = item.writeFingerprint()
             defer { item.stampIfChanged(since: fingerprint) }
@@ -2498,8 +2504,10 @@ extension SessionItemEditService {
         session.startedAt = nil
         session.skippedAt = now
         session.clearSetDrafts()
+        let before = itemSnapshots(besides: session, in: context)
         handForward(session, in: context)
         do { try context.save() } catch { context.rollback(); throw error }
+        if firstSkip { writeSkipRecord(of: session, before: before, in: context, to: recordDirectory) }
     }
 
     // MARK: Do today / Move
@@ -2975,5 +2983,59 @@ extension SessionItemEditService {
         try context.save()
         try? FileManager.default.removeItem(at: undoURL(forMeso: record.mesoID, in: undoDirectory))
         return (restored, left)
+    }
+}
+
+// MARK: - What a skip moved on (read by Undo skip)
+
+/// The hand-forward of one skip, item by item: what each later item held before it and after it. Kept in a file beside the store, not in
+/// it, so a backup is the same with or without it.
+extension SessionItemEditService {
+
+    struct SkipRecord: Codable {
+        struct Entry: Codable { let sessionID: String; let itemID: String; let before: SameWeekSnapshot; let after: SameWeekSnapshot }
+        let skippedAt: Date
+        let items: [Entry]
+    }
+
+    static func skipRecordDirectory() -> URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first ?? FileManager.default.temporaryDirectory
+        return base.appendingPathComponent("SkipUndo", isDirectory: true)
+    }
+
+    private static func skipKey(_ s: Session) -> String { s.id?.uuidString ?? "\(s.persistentModelID)" }
+    private static func skipKey(_ i: SessionItem) -> String { i.id?.uuidString ?? "\(i.persistentModelID)" }
+
+    private static func skipRecordURL(_ session: Session, in dir: URL) -> URL {
+        dir.appendingPathComponent("skip-\(skipKey(session).filter { $0.isLetter || $0.isNumber || $0 == "-" }).json")
+    }
+
+    /// The record of this skip of `session`: nil when it was not skipped here (another device, a restored backup, an earlier version).
+    static func skipRecord(of session: Session, in dir: URL = skipRecordDirectory()) -> SkipRecord? {
+        guard let skippedAt = session.skippedAt, let data = try? Data(contentsOf: skipRecordURL(session, in: dir)),
+              let record = try? JSONDecoder().decode(SkipRecord.self, from: data),
+              abs(record.skippedAt.timeIntervalSince(skippedAt)) < 1 else { return nil }
+        return record
+    }
+
+    private static func itemSnapshots(besides session: Session, in context: ModelContext) -> [(Session, SessionItem, SameWeekSnapshot)] {
+        ((try? context.fetch(FetchDescriptor<Session>())) ?? []).filter { $0 !== session }
+            .flatMap { s in s.items.map { (s, $0, SameWeekSnapshot($0)) } }
+    }
+
+    /// A record that cannot be written only costs Undo skip the way back for the later loads, which it then says.
+    private static func writeSkipRecord(of session: Session, before: [(Session, SessionItem, SameWeekSnapshot)],
+                                        in context: ModelContext, to dir: URL) {
+        guard let skippedAt = session.skippedAt else { return }
+        let entries = before.compactMap { s, item, old -> SkipRecord.Entry? in
+            let new = SameWeekSnapshot(item)
+            return new == old ? nil : SkipRecord.Entry(sessionID: skipKey(s), itemID: skipKey(item), before: old, after: new)
+        }
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try JSONEncoder().encode(SkipRecord(skippedAt: skippedAt, items: entries)).write(to: skipRecordURL(session, in: dir), options: .atomic)
+        } catch {
+            print("⚠️ Could not record what the skip moved on: \(error)")
+        }
     }
 }
