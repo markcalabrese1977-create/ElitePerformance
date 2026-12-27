@@ -104,3 +104,61 @@ final class CustomExerciseNameTests: XCTestCase {
         XCTAssertEqual(ExerciseCatalog.displayName(for: orphan), "Custom exercise")
     }
 }
+
+/// The row Add Set brings onto the card is a planned row like the others: it takes the lift's load, or asks for one.
+/// Every assertion is about the row the card shows, not the row `addSet` appends.
+@MainActor
+final class AddedSetLoadTests: XCTestCase {
+    private var keep: [ModelContainer] = []
+
+    private func open(_ exerciseId: String, load: Double) throws -> (ModelContext, Session, SessionItem, SessionScreenViewModel) {
+        let c = try ModelContainer(for: AppSchema.makeSchema(), configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none))
+        keep.append(c)
+        let ctx = ModelContext(c)
+        let item = SessionItem(order: 1, exerciseId: exerciseId, targetReps: 8, targetSets: 3, targetRIR: 2, suggestedLoad: load)
+        item.plannedLoadsBySet = [load, load, load]
+        let session = Session(date: Date(), status: .planned, weekIndex: 1, dayLabel: "Upper A", items: [item])
+        ctx.insert(session)
+        try ctx.save()
+        return (ctx, session, item, SessionScreenViewModel(session: session))
+    }
+
+    /// The fourth row the card shows, after Add Set on a three-set lift.
+    private func added(_ vm: SessionScreenViewModel) throws -> UISessionSet {
+        let ex = vm.exercises[0]
+        let shown = ex.sets.filter { ex.isPlannedRow($0) }
+        XCTAssertEqual(shown.map(\.index), [1, 2, 3, 4])
+        return try XCTUnwrap(shown.last)
+    }
+
+    func test_addedSet_onAWeightedLiftWithNoLoad_startsEmpty_andLogAsks_beforeAndAfterReopening() throws {
+        let (ctx, session, item, vm) = try open("bench_press", load: 0)
+        vm.addSet(toExerciseID: vm.exercises[0].id, context: ctx)
+        XCTAssertEqual(try added(vm).actualLoadText, "")
+        XCTAssertTrue(try added(vm).requiresLoadEntry)
+        vm.handleSetLogged(exerciseID: vm.exercises[0].id, setIndex: 4, context: ctx)
+        XCTAssertEqual(vm.logRefusal, LogRefusalText.noLoad)
+        XCTAssertNil(item.actualReps.first { $0 > 0 })
+        XCTAssertEqual(try added(SessionScreenViewModel(session: session)).actualLoadText, "")
+    }
+
+    func test_addedSet_onALiftWithALoad_takesIt_andLogSavesIt_beforeAndAfterReopening() throws {
+        let (ctx, session, item, vm) = try open("bench_press", load: 100)
+        vm.addSet(toExerciseID: vm.exercises[0].id, context: ctx)
+        XCTAssertEqual(try added(vm).plannedLoad, 100)
+        XCTAssertEqual(try added(vm).actualLoadText, "100")
+        XCTAssertEqual(try added(SessionScreenViewModel(session: session)).actualLoadText, "100")
+        vm.handleSetLogged(exerciseID: vm.exercises[0].id, setIndex: 4, context: ctx)
+        XCTAssertEqual(item.actualLoads.count > 3 ? item.actualLoads[3] : -1, 100)
+    }
+
+    func test_addedSet_onABodyweightLift_isUnchanged() throws {
+        let (ctx, _, item, vm) = try open("push_up", load: 0)
+        vm.addSet(toExerciseID: vm.exercises[0].id, context: ctx)
+        XCTAssertEqual(try added(vm).actualLoadText, "0")
+        XCTAssertFalse(try added(vm).requiresLoadEntry)
+        vm.handleSetLogged(exerciseID: vm.exercises[0].id, setIndex: 4, context: ctx)
+        XCTAssertNil(vm.logRefusal)
+        XCTAssertEqual(item.actualReps.count > 3 ? item.actualReps[3] : -1, 8)
+    }
+}
