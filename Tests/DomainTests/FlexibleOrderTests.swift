@@ -1523,3 +1523,32 @@ final class FlexibleNextMesoDateTests: FlexibleOrderTestCase {
         }
     }
 }
+
+/// The Meso Summary of a Flexible block counts sessions, not dates. "Today" is Tue Dec 22.
+@MainActor
+final class FlexibleSummaryTests: FlexibleOrderTestCase {
+    func test_theHeader_isDoneOutOfTheBlocksTotal() throws {
+        for (style, text) in [(ScheduleStyle.flexible, "Week 2 of 4 · 1/4 sessions"), (.fixed, "Week 4 of 4 · 1/3 sessions")] {
+            let b = try make(style)
+            b.meso.totalWeeks = 4
+            _ = try added(b, day: 30)
+            b.meso.sessions.first { $0.programIndex == nil }?.date = at(12, 30, 12)
+            try b.ctx.save()
+            let h = MesoHeader.of(b.meso, now: now)
+            if style == .flexible { XCTAssertEqual("\(h.weekText) · \(h.sessionsText)", text) }
+            else { XCTAssertNotEqual("\(h.sessionsText)", "1/4 sessions", "Fixed days still counts what is due") }
+        }
+    }
+
+    func test_whatIsLeft_isACount_andAPastDateDoesNotMakeItTheFinalWeek() throws {
+        let b = try make(.flexible)
+        for s in [b.first, b.second, b.next] { s.date = at(12, 1, 12) }
+        try b.ctx.save()
+        let r = MesoRemaining.of(b.meso, now: now)
+        XCTAssertEqual(r.remainingSessions, 3); XCTAssertEqual(r.weeksRemaining, 3); XCTAssertFalse(r.isFinalWeekOrOver)
+        XCTAssertNil(r.lastPlannedDate)
+        XCTAssertEqual(r.defaultStart, at(12, 23))
+        XCTAssertEqual(r.cardHeadline(week: 2, totalWeeks: 4, finalWeekGuidance: "x"),
+                       "Week 2 of 4 · 3 sessions left. Pick the next block when this one is nearly done.")
+    }
+}
