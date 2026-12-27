@@ -126,6 +126,7 @@ enum DUPProgramReplaceService {
         }
 
         try context.save()
+        SessionItemEditService.pruneSkipRecords(in: context)
 
         // 3) Seed the replacement block as the new active meso
         try DUPProgramSeeder.seed(

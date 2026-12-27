@@ -767,6 +767,7 @@ extension SessionItemEditService {
             abandon()
             throw NextMesoError.saveFailed("\(error)")
         }
+        pruneSkipRecords(in: context)
 
         // Saved: the lifecycle follows.
         MesoLifecycle.clearScheduledNextMeso()

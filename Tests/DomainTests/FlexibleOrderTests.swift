@@ -2187,3 +2187,104 @@ final class UndoSkipPlanTests: SkipHandForwardTestCase {
         XCTAssertNil(plan(b.first, b), "block over")
     }
 }
+
+/// The skip record: what happens when it cannot be written, when it goes, and what it is named by and holds.
+@MainActor
+final class SkipRecordLifeTests: SkipHandForwardTestCase {
+
+    private var dir: URL { SessionItemEditService.skipRecordDirectory() }
+    private func file(_ s: Session) throws -> URL { dir.appendingPathComponent("skip-\(try XCTUnwrap(s.id).uuidString).json") }
+    private func exists(_ url: URL) -> Bool { FileManager.default.fileExists(atPath: url.path) }
+
+    func test_aRecordThatCannotBeWritten_leavesTheSkip_andUndoTakesTheNoRecordPath() throws {
+        let (b, coach) = try written()
+        let blocked = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data().write(to: blocked)                                   // a file where the directory should go
+        defer { try? FileManager.default.removeItem(at: blocked) }
+        try SessionItemEditService.skip(b.first, now: at(12, 8, 9), in: b.ctx, recordDirectory: blocked)
+        XCTAssertEqual(b.first.skippedAt, at(12, 8, 9))
+        XCTAssertFalse(b.ctx.hasChanges, "saved")
+        XCTAssertEqual(loads(b.second), [coach])
+        let p = try XCTUnwrap(SessionItemEditService.planUndoSkip(b.first, context: b.ctx, now: at(12, 8, 10), recordDirectory: blocked))
+        XCTAssertFalse(p.onRecord)
+        XCTAssertTrue(p.restores.isEmpty && p.keeps.isEmpty)
+        XCTAssertTrue(UndoSkipText.message(p, now: at(12, 8, 10)).hasSuffix("isn't on record, so they stay as they are."))
+        XCTAssertTrue(try SessionItemEditService.undoSkip(b.first, context: b.ctx, now: at(12, 8, 10), recordDirectory: blocked))
+        XCTAssertNil(b.first.skippedAt)
+        XCTAssertEqual(loads(b.second), [coach])
+    }
+
+    func test_theRecordGoes_whenTheSkipIsUndone() throws {
+        let (b, _) = try written()
+        try skip(b.first, b)
+        let url = try file(b.first)
+        XCTAssertTrue(exists(url))
+        try SessionItemEditService.undoSkip(b.first, context: b.ctx, now: at(12, 8, 10))
+        XCTAssertFalse(exists(url))
+    }
+
+    /// A waiting block discarded: the session and its record both go.
+    func test_theRecordGoes_whenItsSessionIsDeleted() throws {
+        let ctx = try context(), next = MesoBlock(name: "Next", startDate: at(12, 28), status: .draft, totalWeeks: 4)
+        ctx.insert(next)
+        let s = session(ctx, next, at(12, 28, 9), item())
+        try ctx.save()
+        try SessionItemEditService.skip(s, now: at(12, 26, 9), in: ctx)
+        let url = try file(s)
+        XCTAssertTrue(exists(url), "control")
+        XCTAssertTrue(ScheduledBlockService.discard(next, context: ctx))
+        XCTAssertFalse(exists(url))
+    }
+
+    /// A new program replaces the block: a skipped session before the start stays in the archived block, its record does not.
+    func test_theRecordGoes_whenItsBlockEnds() throws {
+        let (b, _) = try written()
+        try skip(b.first, b)
+        let url = try file(b.first)
+        XCTAssertTrue(exists(url), "control")
+        let start = at(12, 18)
+        try DUPProgramReplaceService.replacePlannedProgram(startDate: start, trainingWeekdays: [1, 2, 3, 4, 6, 7], context: b.ctx, now: start)
+        XCTAssertEqual(b.first.meso?.status, .archived, "control: the session is still there")
+        XCTAssertNotNil(b.first.skippedAt)
+        XCTAssertFalse(exists(url))
+    }
+
+    func test_launchRemovesARecordNothingCanUse_andKeepsALiveOne() throws {
+        let (b, _) = try written()
+        try skip(b.first, b)
+        let live = try file(b.first), stray = dir.appendingPathComponent("skip-\(UUID().uuidString).json")
+        try Data("{}".utf8).write(to: stray)
+        SessionItemEditService.pruneSkipRecords(in: b.ctx)
+        XCTAssertTrue(exists(live))
+        XCTAssertFalse(exists(stray))
+    }
+
+    /// Every file that deletes a session or ends a block clears the records after its save; a new one has to be listed here.
+    func test_everyPlaceThatDeletesOrEnds_clearsTheRecords() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        for (path, calls) in [("Domain/Logic/SessionItemEditService.swift", 1), ("Domain/Logic/SessionItemEditService+NextMeso.swift", 1),
+                              ("Domain/Programs/MaintenanceProgramSeeder.swift", 3), ("Domain/Programs/DUPProgramReplaceService.swift", 1),
+                              ("Domain/Programs/ScheduledBlockService.swift", 2), ("Features/Home/ProgramPlanView.swift", 1),
+                              ("Domain/Backup/BackupSnapshotImporter.swift", 1), ("App/ElitePerformanceApp.swift", 1)] {
+            let text = try String(contentsOf: root.appendingPathComponent(path), encoding: .utf8)
+            let found = text.components(separatedBy: "\n").filter { $0.contains("pruneSkipRecords(in:") && !$0.contains("static func") }
+            XCTAssertEqual(found.count, calls, path)
+        }
+    }
+
+    /// Named by the session's id; inside, ids, numbers and the plan notes, with no exercise id or name; in the app's own container, not the
+    /// app group.
+    func test_theRecord_isNamedByTheSessionId_holdsNoExercise_andStaysInTheAppsContainer() throws {
+        let (b, _) = try written()
+        b.second.items[0].exerciseNameSnapshot = "Barbell Bench Press"
+        try b.ctx.save()
+        try skip(b.first, b)
+        let url = try file(b.first)
+        let text = try String(contentsOf: url, encoding: .utf8)
+        XCTAssertFalse(text.contains("Barbell Bench Press"))
+        XCTAssertFalse(text.contains(b.second.items[0].exerciseId))
+        XCTAssertEqual(url.lastPathComponent, "skip-\(try XCTUnwrap(b.first.id).uuidString).json")
+        XCTAssertTrue(url.path.hasPrefix(NSHomeDirectory()))
+        XCTAssertFalse(url.path.contains("AppGroup"))
+    }
+}

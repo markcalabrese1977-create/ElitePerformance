@@ -1718,6 +1718,7 @@ extension SessionItemEditService {
             abandon()
             throw RemoveDeloadError.saveFailed("\(error)")
         }
+        pruneSkipRecords(in: context)
 
         if let next = MesoLifecycle.scheduledStartDate,
            let moved = calendar.date(byAdding: .day, value: -7, to: next) {
@@ -3003,16 +3004,25 @@ extension SessionItemEditService {
         return base.appendingPathComponent("SkipUndo", isDirectory: true)
     }
 
-    private static func skipKey(_ s: Session) -> String { s.id?.uuidString ?? "\(s.persistentModelID)" }
-    private static func skipKey(_ i: SessionItem) -> String { i.id?.uuidString ?? "\(i.persistentModelID)" }
+    /// Named by the session's id and nothing else. A session or item without one (the launch backfill gives every stored one an id) is not
+    /// recorded.
+    private static func skipRecordURL(_ session: Session, in dir: URL) -> URL? {
+        session.id.map { dir.appendingPathComponent("skip-\($0.uuidString).json") }
+    }
 
-    private static func skipRecordURL(_ session: Session, in dir: URL) -> URL {
-        dir.appendingPathComponent("skip-\(skipKey(session).filter { $0.isLetter || $0.isNumber || $0 == "-" }).json")
+    /// Removes every record that can no longer be used: its session is deleted, is not skipped any more, or its block has ended. Call it
+    /// after a save that does any of those; launch calls it too.
+    static func pruneSkipRecords(in context: ModelContext, directory: URL = skipRecordDirectory()) {
+        let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+        guard !files.isEmpty, let sessions = try? context.fetch(FetchDescriptor<Session>()) else { return }
+        let live = Set(sessions.filter { $0.skippedAt != nil && $0.meso.map { $0.status != .archived } == true }
+            .compactMap { skipRecordURL($0, in: directory)?.lastPathComponent })
+        for file in files where !live.contains(file.lastPathComponent) { try? FileManager.default.removeItem(at: file) }
     }
 
     /// The record of this skip of `session`: nil when it was not skipped here (another device, a restored backup, an earlier version).
     static func skipRecord(of session: Session, in dir: URL = skipRecordDirectory()) -> SkipRecord? {
-        guard let skippedAt = session.skippedAt, let data = try? Data(contentsOf: skipRecordURL(session, in: dir)),
+        guard let skippedAt = session.skippedAt, let url = skipRecordURL(session, in: dir), let data = try? Data(contentsOf: url),
               let record = try? JSONDecoder().decode(SkipRecord.self, from: data),
               abs(record.skippedAt.timeIntervalSince(skippedAt)) < 1 else { return nil }
         return record
@@ -3026,14 +3036,17 @@ extension SessionItemEditService {
     /// A record that cannot be written only costs Undo skip the way back for the later loads, which it then says.
     private static func writeSkipRecord(of session: Session, before: [(Session, SessionItem, SameWeekSnapshot)],
                                         in context: ModelContext, to dir: URL) {
-        guard let skippedAt = session.skippedAt else { return }
-        let entries = before.compactMap { s, item, old -> SkipRecord.Entry? in
+        guard let skippedAt = session.skippedAt, let url = skipRecordURL(session, in: dir) else { return }
+        var entries: [SkipRecord.Entry] = []
+        for (s, item, old) in before {
             let new = SameWeekSnapshot(item)
-            return new == old ? nil : SkipRecord.Entry(sessionID: skipKey(s), itemID: skipKey(item), before: old, after: new)
+            guard new != old else { continue }
+            guard let sessionID = s.id?.uuidString, let itemID = item.id?.uuidString else { return }     // part of a record is no record
+            entries.append(SkipRecord.Entry(sessionID: sessionID, itemID: itemID, before: old, after: new))
         }
         do {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            try JSONEncoder().encode(SkipRecord(skippedAt: skippedAt, items: entries)).write(to: skipRecordURL(session, in: dir), options: .atomic)
+            try JSONEncoder().encode(SkipRecord(skippedAt: skippedAt, items: entries)).write(to: url, options: .atomic)
         } catch {
             print("⚠️ Could not record what the skip moved on: \(error)")
         }
@@ -3083,11 +3096,11 @@ extension SessionItemEditService {
 
         let record = skipRecord(of: session, in: recordDirectory)
         let all = (try? context.fetch(FetchDescriptor<Session>())) ?? []
-        let sessionsByKey = Dictionary(all.map { (skipKey($0), $0) }, uniquingKeysWith: { a, _ in a })
+        let sessionsByKey = Dictionary(all.compactMap { s in s.id.map { ($0.uuidString, s) } }, uniquingKeysWith: { a, _ in a })
         var restores: [Session] = [], keeps: [Session] = [], entries: [(item: SessionItem, before: SameWeekSnapshot)] = []
         for (key, written) in Dictionary(grouping: record?.items ?? [], by: \.sessionID) {
             guard let target = sessionsByKey[key] else { continue }        // deleted since: nothing to put back
-            let items = Dictionary(target.items.map { (skipKey($0), $0) }, uniquingKeysWith: { a, _ in a })
+            let items = Dictionary(target.items.compactMap { i in i.id.map { ($0.uuidString, i) } }, uniquingKeysWith: { a, _ in a })
             // All of the session or none of it: every item must still hold exactly what the skip wrote.
             let matched = written.compactMap { entry -> (item: SessionItem, before: SameWeekSnapshot)? in
                 guard let item = items[entry.itemID], !item.planEdited else { return nil }
@@ -3119,7 +3132,7 @@ extension SessionItemEditService {
             if session.plannedDate != nil { session.plannedDate = plan.date }
         }
         do { try context.save() } catch { context.rollback(); throw error }
-        try? FileManager.default.removeItem(at: skipRecordURL(session, in: recordDirectory))
+        if let url = skipRecordURL(session, in: recordDirectory) { try? FileManager.default.removeItem(at: url) }
         return true
     }
 }

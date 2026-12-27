@@ -558,6 +558,7 @@ struct ProgramPlanView: View {
 
         do {
             try modelContext.save()
+            SessionItemEditService.pruneSkipRecords(in: modelContext)
             Haptics.success()
         } catch {
             print("⚠️ Delete failed: \(error)")
