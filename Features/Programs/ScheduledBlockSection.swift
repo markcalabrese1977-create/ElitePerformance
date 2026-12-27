@@ -24,7 +24,7 @@ struct ScheduledBlockSection: View {
                     Button("End current block and start \(d.name)", role: .destructive) { confirmEnd = true }
                         .confirmationDialog("End your current block?", isPresented: $confirmEnd, titleVisibility: .visible) {
                             Button("Back up, end it and start", role: .destructive) { endCurrent() }
-                        } message: { Text("Its sessions not yet done are marked skipped and stay in History. Nothing is deleted.") }
+                        } message: { Text(ScheduledBlockService.endCurrentMessage) }
                 }
             }
         }

@@ -75,6 +75,9 @@ enum ScheduledBlockService {
         return "Starts \(day). Your current block runs until then"
     }
 
+    /// What the lifter confirms before ending a Flexible block to start the scheduled one.
+    static let endCurrentMessage = "Its sessions not yet done are marked skipped. Nothing is deleted, and History doesn't change."
+
     /// True when a due block is held back only by the unfinished sessions of a Flexible block, so the lifter may end that block.
     static func canEndCurrent(in context: ModelContext, calendar: Calendar = .current, now: Date = Date()) -> Bool {
         guard let d = draft(in: context), calendar.startOfDay(for: d.startDate) <= calendar.startOfDay(for: now) else { return false }

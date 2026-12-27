@@ -1321,6 +1321,14 @@ final class FlexibleScheduledBlockTests: FlexibleOrderTestCase {
         XCTAssertTrue(ScheduledBlockService.canEndCurrent(in: w.b.ctx, now: at(12, 22, 9)))
     }
 
+    func test_endingTheCurrentBlock_doesNotPromiseItsSkippedSessionsAreInHistory() throws {
+        let w = try world(.flexible)
+        let before = try w.b.ctx.fetch(FetchDescriptor<SessionHistory>()).count
+        XCTAssertEqual(activate(w.b, ending: true).outcome, .activated)
+        XCTAssertEqual(try w.b.ctx.fetch(FetchDescriptor<SessionHistory>()).count, before)
+        XCTAssertEqual(ScheduledBlockService.endCurrentMessage, "Its sessions not yet done are marked skipped. Nothing is deleted, and History doesn't change.")
+    }
+
     func test_aFixedBlock_startsOnItsDate_asBefore() throws {
         let w = try world(.fixed)
         XCTAssertFalse(ScheduledBlockService.canEndCurrent(in: w.b.ctx, now: at(12, 22, 9)))
