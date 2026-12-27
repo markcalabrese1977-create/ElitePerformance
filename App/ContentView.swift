@@ -59,12 +59,14 @@ struct ContentView: View {
                 }
 
                 requestHealthKitAccessIfNeeded()
+                lookAtHealthAgain()
                 AutoBackupService.shared.foregrounded(container: modelContext.container)
             }
             .onChange(of: scenePhase) { phase in
                 if phase == .active {
                     ScheduledBlockService.activateIfDue(context: modelContext)
                     requestHealthKitAccessIfNeeded()
+                    lookAtHealthAgain()
                     AutoBackupService.shared.foregrounded(container: modelContext.container)
                 }
             }
@@ -78,6 +80,14 @@ struct ContentView: View {
             .onChange(of: showFirstRunOnboarding) { showing in
                 if !showing { requestHealthKitAccessIfNeeded() }
             }
+    }
+
+    /// App open: what Health did not have yet when a recent session was completed.
+    private func lookAtHealthAgain() {
+        Task { @MainActor in
+            await HealthKitWorkoutSummarySyncService.retryRecentUnlinked(in: modelContext)
+            await HealthKitWorkoutSummarySyncService.refreshRecentLinked(in: modelContext)
+        }
     }
 
     /// HealthKit permissions are requested from here (never from workout completion): after

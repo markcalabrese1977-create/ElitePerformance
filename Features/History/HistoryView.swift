@@ -8,6 +8,7 @@ struct HistoryView: View {
     private var sessions: [SessionHistory]
     @Query private var blocks: [MesoBlock]
     @State private var showBlockRecap = false
+    @Environment(\.modelContext) private var modelContext
 
     /// The block the recap opens: the active regular block (a maintenance block is a recap target too when it is the active one).
     private var activeMeso: MesoBlock? {
@@ -84,6 +85,7 @@ struct HistoryView: View {
             }
             .clearsFloatingTabBar()
             .navigationTitle("History")
+            .task { await HealthKitWorkoutSummarySyncService.refreshRecentLinked(in: modelContext) }
             .sheet(isPresented: $showBlockRecap) {
                 if let meso = activeMeso {
                     // "New program from template" needs the Today tab's onboarding flow, so it is not offered from here.

@@ -7,12 +7,81 @@ import SwiftData
 /// whatever is already granted (see `HealthKitAuthorizationCoordinator`).
 protocol HealthKitDataSource {
     func workoutCandidates(from start: Date, to end: Date) async throws -> [HKWorkout]
-    func basalCalories(from start: Date, to end: Date) async throws -> Double
+    /// The one workout with this id, or nil if Health no longer has it.
+    func workout(id: UUID) async throws -> HKWorkout?
+    /// Every resting-energy sample that touches the interval, whole; `BasalEnergy` takes the part inside it.
+    func basalSamples(from start: Date, to end: Date) async throws -> [BasalEnergy.Sample]
     func heartRateStats(from start: Date, to end: Date) async throws -> (avg: Double, max: Double)
     func heartRateSamples(from start: Date, to end: Date) async throws -> [HKQuantitySample]
     func restingHeartRateAverage(endingAt end: Date, lookbackDays: Int) async throws -> Double?
     /// Throws when Health has no date of birth or access is denied.
     func dateOfBirthComponents() throws -> DateComponents
+}
+
+/// Resting energy for a workout: only the part of each sample that falls inside the workout counts. A sample reaching back to
+/// midnight adds its share of the workout's minutes, not the whole day so far.
+enum BasalEnergy {
+    struct Sample: Equatable {
+        /// Which app or device wrote it.
+        let source: String
+        let start: Date
+        let end: Date
+        let kilocalories: Double
+    }
+
+    /// Each sample is spread evenly over its own duration. Sources measure the same body, so at any moment only one counts (the
+    /// larger rate): a watch and an app covering the same minutes are not added together.
+    static func kilocalories(_ samples: [Sample], from: Date, to: Date) -> Double {
+        // An instant sample stands for one second, so it has a rate.
+        let spans = samples.map { (source: $0.source, start: $0.start, end: max($0.end, $0.start.addingTimeInterval(1)), kcal: $0.kilocalories) }
+        let cuts = Set(spans.flatMap { [$0.start, $0.end] }.map { min(max($0, from), to) } + [from, to]).sorted()
+        var total = 0.0
+        for (a, b) in zip(cuts, cuts.dropFirst()) {
+            var rate: [String: Double] = [:]
+            for s in spans where s.start <= a && s.end >= b {
+                rate[s.source, default: 0] += s.kcal / s.end.timeIntervalSince(s.start)
+            }
+            total += (rate.values.max() ?? 0) * b.timeIntervalSince(a)
+        }
+        return total
+    }
+}
+
+/// Which Health workout may be attached to a session without being asked for: one that happened during it.
+enum WorkoutMatch {
+    struct Candidate: Equatable {
+        let start: Date
+        let end: Date
+        /// 2 traditional strength training, 1 functional, 0 anything else.
+        let strength: Int
+    }
+
+    /// For a session with no recorded start: how far from completion a workout may end.
+    static let nearCompletion: TimeInterval = 15 * 60
+
+    /// The time a workout has to touch. From the first logged set to completion; with no recorded start (or one that isn't before
+    /// completion), the minutes either side of completion. nil with no completion: nothing to match against.
+    static func window(startedAt: Date?, completedAt: Date?) -> (start: Date, end: Date, hasStart: Bool)? {
+        guard let completedAt else { return nil }
+        if let startedAt, startedAt < completedAt { return (startedAt, completedAt, true) }
+        return (completedAt.addingTimeInterval(-nearCompletion), completedAt.addingTimeInterval(nearCompletion), false)
+    }
+
+    /// The candidate to attach: with a start, the workout must overlap the session; without one, it must contain completion or end
+    /// within `nearCompletion` of it. Several: the longest overlap, then strength training, then the earlier. None: nil.
+    static func best(_ candidates: [Candidate], startedAt: Date?, completedAt: Date?) -> Int? {
+        guard let completedAt, let w = window(startedAt: startedAt, completedAt: completedAt) else { return nil }
+        func overlap(_ c: Candidate) -> Int { Int(min(c.end, w.end).timeIntervalSince(max(c.start, w.start)).rounded()) }
+        let qualifying = candidates.indices.filter { i in
+            let c = candidates[i]
+            if w.hasStart { return overlap(c) > 0 }
+            return (c.start <= completedAt && c.end >= completedAt) || abs(c.end.timeIntervalSince(completedAt)) <= nearCompletion
+        }
+        return qualifying.max { a, b in
+            let x = candidates[a], y = candidates[b]
+            return (overlap(x), x.strength, y.start) < (overlap(y), y.strength, x.start)
+        }
+    }
 }
 
 enum HealthKitWorkoutSummarySyncService {
@@ -46,8 +115,11 @@ enum HealthKitWorkoutSummarySyncService {
         func workoutCandidates(from start: Date, to end: Date) async throws -> [HKWorkout] {
             try await HealthKitWorkoutSummarySyncService.fetchWorkoutCandidates(from: start, to: end)
         }
-        func basalCalories(from start: Date, to end: Date) async throws -> Double {
-            try await HealthKitWorkoutSummarySyncService.sumBasalCalories(from: start, to: end)
+        func workout(id: UUID) async throws -> HKWorkout? {
+            try await HealthKitWorkoutSummarySyncService.fetchWorkout(id: id)
+        }
+        func basalSamples(from start: Date, to end: Date) async throws -> [BasalEnergy.Sample] {
+            try await HealthKitWorkoutSummarySyncService.fetchBasalSamples(from: start, to: end)
         }
         func heartRateStats(from start: Date, to end: Date) async throws -> (avg: Double, max: Double) {
             try await HealthKitWorkoutSummarySyncService.heartRateStats(from: start, to: end)
@@ -65,11 +137,8 @@ enum HealthKitWorkoutSummarySyncService {
 
     // MARK: - Public API
 
-    /// Pull metrics for the most likely workout for this session date.
-    /// Bulletproof behavior:
-    /// - If session.completedAt is missing (common when logging later), we fall back to a full-day search.
-    /// - If multiple workouts exist, we score candidates and pick the best.
-    /// - We use a non-strict predicate so workouts that overlap the window are still returned.
+    /// Attach the workout that happened during this session (`WorkoutMatch`) and pull its metrics; attach nothing otherwise.
+    /// The query is non-strict, so a workout that only partly overlaps the window is still returned.
     @MainActor
     static func syncForCompletedSession(
         _ session: Session,
@@ -82,108 +151,46 @@ enum HealthKitWorkoutSummarySyncService {
             // foreground moment with nothing presented.
             print("ℹ️ HK sync: using existing grants (authorization is not requested here)")
 
-            // TEMP: Force recompute so existing sessions pick up the new HRR zone model.
-            // TODO: store a zone-model version on Session once we add user-configurable settings.
-            let forceRecomputeZones = true
-
-            let hasPrettyHRAlready =
-                !session.hkHeartRateSeriesBPM.isEmpty &&
-                (session.hkZone1Seconds + session.hkZone2Seconds + session.hkZone3Seconds +
-                 session.hkZone4Seconds + session.hkZone5Seconds) > 0
-
-            if session.hkWorkoutUUID != nil && hasPrettyHRAlready && !forceRecomputeZones {
-                print("ℹ️ HK workout already linked + HR analysis present; skipping.")
+            // A linked session keeps its link: a save, a second Complete or the launch auto-finish only fills in what is empty.
+            if session.hkWorkoutUUID != nil {
+                await refreshLinked(session, in: context, source: source)
                 return
             }
 
-            let cal = Calendar.current
-
-            // If completedAt exists, use it as a precise anchor. Otherwise use the session day.
-            // ✅ Anchor logic
-            // If completedAt exists, use it.
-            // If not, anchor to MIDDAY of the session date (prevents “midnight anchor” rejecting real workouts).
-            let sessionDayStart = cal.startOfDay(for: session.date)
-            let sessionDayEnd = cal.date(byAdding: .day, value: 1, to: sessionDayStart) ?? sessionDayStart.addingTimeInterval(86400)
-
-            let anchor: Date
-            if let completed = session.completedAt {
-                anchor = completed
-            } else {
-                anchor = cal.date(byAdding: .hour, value: 12, to: sessionDayStart)
-                    ?? sessionDayStart.addingTimeInterval(12 * 3600)
-            }
-
-            // Day window should be based on the session day, not the anchor day.
-            let dayStart = sessionDayStart
-            let dayEnd = sessionDayEnd
-
-            // Build search strategy:
-            // 1) If completedAt exists -> narrow ±6h
-            // 2) Always -> day window (the key fix for "yesterday workout logged today")
-            // 3) Fallback -> broad ±24h
-            var windows: [(label: String, start: Date, end: Date)] = []
-
-            if session.completedAt != nil {
-                let start = cal.date(byAdding: .hour, value: -6, to: anchor) ?? anchor.addingTimeInterval(-6 * 3600)
-                let end = cal.date(byAdding: .hour, value: 6, to: anchor) ?? anchor.addingTimeInterval(6 * 3600)
-                windows.append(("narrow", start, end))
-            }
-
-            windows.append(("day", dayStart, dayEnd))
-
-            let broadStart = cal.date(byAdding: .hour, value: -24, to: anchor) ?? anchor.addingTimeInterval(-24 * 3600)
-            let broadEnd = cal.date(byAdding: .hour, value: 24, to: anchor) ?? anchor.addingTimeInterval(24 * 3600)
-            windows.append(("broad", broadStart, broadEnd))
-
-            var chosen: HKWorkout? = nil
-            var chosenFrom: String = ""
-            var lastCounts: [String: Int] = [:]
-
-            for w in windows {
-                let list = try await source.workoutCandidates(from: w.start, to: w.end)
-                print("🔎 HK candidates [\(w.label)] = \(list.count)")
-                for wk in list {
-                    let type = wk.workoutActivityType.rawValue
-                    let minutes = wk.duration / 60.0
-                    let source = wk.sourceRevision.source.name
-                    print("   • type=\(type) start=\(wk.startDate) end=\(wk.endDate) min=\(String(format: "%.1f", minutes)) source=\(source)")
-                }
-                lastCounts[w.label] = list.count
-
-                if let best = pickBestWorkout(
-                    from: list,
-                    anchor: anchor,
-                    dayStart: dayStart,
-                    dayEnd: dayEnd
-                ) {
-                    chosen = best
-                    chosenFrom = w.label
-                    break
-                }
-            }
-
-            guard let workout = chosen else {
-                print("ℹ️ No matching workout found. Counts: \(lastCounts)")
+            guard let window = WorkoutMatch.window(startedAt: session.startedAt, completedAt: session.completedAt) else {
+                print("ℹ️ HK sync: the session has no completion time; nothing is attached.")
                 return
             }
+            let list = try await source.workoutCandidates(from: window.start, to: window.end)
+            print("🔎 HK candidates = \(list.count)")
+            for wk in list {
+                print("   • type=\(wk.workoutActivityType.rawValue) start=\(wk.startDate) end=\(wk.endDate) min=\(String(format: "%.1f", wk.duration / 60)) source=\(wk.sourceRevision.source.name)")
+            }
+            let candidates = list.map { WorkoutMatch.Candidate(start: $0.startDate, end: $0.endDate, strength: strength($0.workoutActivityType)) }
+            guard let chosen = WorkoutMatch.best(candidates, startedAt: session.startedAt, completedAt: session.completedAt) else {
+                print("ℹ️ No matching workout found.")
+                return
+            }
+            let workout = list[chosen]
 
-            print("✅ HK match: \(workout.workoutActivityType) [\(chosenFrom)] start=\(workout.startDate) end=\(workout.endDate)")
+            print("✅ HK match: \(workout.workoutActivityType) start=\(workout.startDate) end=\(workout.endDate)")
 
-            // Core workout fields
+            let active = workout.totalEnergyBurned?.doubleValue(for: .kilocalorie()) ?? 0
+
+            // v1: “Total Calories” approximation (active + basal in interval)
+            let basal = BasalEnergy.kilocalories(try await source.basalSamples(from: workout.startDate, to: workout.endDate),
+                                                 from: workout.startDate, to: workout.endDate)
+
+            // HR metrics
+            let (avgHR, maxHR) = try await source.heartRateStats(from: workout.startDate, to: workout.endDate)
+
+            // Core workout fields, written together: a linked session is never matched again, so none is left half-filled.
             session.hkWorkoutUUID = workout.uuid.uuidString
             session.hkWorkoutStart = workout.startDate
             session.hkWorkoutEnd = workout.endDate
             session.hkDuration = workout.duration
-
-            let active = workout.totalEnergyBurned?.doubleValue(for: .kilocalorie()) ?? 0
             session.hkActiveCalories = active
-
-            // v1: “Total Calories” approximation (active + basal in interval)
-            let basal = try await source.basalCalories(from: workout.startDate, to: workout.endDate)
             session.hkTotalCalories = active + basal
-
-            // HR metrics
-            let (avgHR, maxHR) = try await source.heartRateStats(from: workout.startDate, to: workout.endDate)
             session.hkAvgHeartRate = avgHR
             session.hkMaxHeartRate = maxHR
 
@@ -202,6 +209,140 @@ enum HealthKitWorkoutSummarySyncService {
             print("✅ HK workout summary synced to Session")
         } catch {
             print("⚠️ HK sync failed: \(error)")
+        }
+    }
+
+    // MARK: - Recovery
+
+    static let recoveryLength: TimeInterval = 120
+
+    /// Heart rate over the two minutes after a workout ended; nil with fewer than two readings.
+    private static func recoverySeries(after end: Date, source: HealthKitDataSource) async throws -> (series: [Double], step: Double)? {
+        let until = end.addingTimeInterval(recoveryLength)
+        let samples = try await source.heartRateSamples(from: end, to: until)
+        guard samples.count >= 2 else { return nil }
+        let (series, step) = downsampleHRSeries(samples: samples, start: end, end: until, maxPoints: 24)
+        return (series, step)
+    }
+
+    /// What Health did not have yet when an already linked session was synced, read from the linked workout. Only empty values are
+    /// written and the link is never changed. Recovery heart rate at any age; the graph, zones and zero calories only for a session
+    /// completed within `recentAge`.
+    @MainActor
+    static func refreshLinked(_ session: Session, in context: ModelContext, now: Date = Date(),
+                              source: HealthKitDataSource = LiveDataSource()) async {
+        guard let id = session.hkWorkoutUUID.flatMap(UUID.init(uuidString:)) else { return }
+        let recent = session.completedAt.map { $0 >= now.addingTimeInterval(-recentAge) } ?? false
+        let needsSeries = recent && (session.hkHeartRateSeriesBPM.isEmpty || hasNoZones(session))
+        let needsRecovery = session.hkPostWorkoutHeartRateBPM.isEmpty
+        guard needsSeries || needsRecovery else { return }
+        do {
+            guard let workout = try await source.workout(id: id) else { return }
+            var changed = false
+            if needsSeries { changed = try await fillSeries(session, from: workout, in: context, source: source) }
+            // Before the two minutes are over the series would be kept short for good.
+            if needsRecovery, now >= workout.endDate.addingTimeInterval(recoveryLength),
+               let post = try await recoverySeries(after: workout.endDate, source: source),
+               session.hkPostWorkoutHeartRateBPM.isEmpty {
+                session.hkPostWorkoutHeartRateBPM = post.series
+                session.hkPostWorkoutHeartRateStepSeconds = post.step
+                changed = true
+            }
+            guard changed else { return }
+            try context.save()
+            print("✅ HK linked session filled in")
+        } catch {
+            print("⚠️ HK refresh failed: \(error)")
+        }
+    }
+
+    private static func hasNoZones(_ s: Session) -> Bool {
+        [s.hkZone1Seconds, s.hkZone2Seconds, s.hkZone3Seconds, s.hkZone4Seconds, s.hkZone5Seconds].allSatisfy { $0 == 0 }
+    }
+
+    /// The empty graph, empty zones and zero calories of a linked session. Every read happens before the first write.
+    /// Returns whether anything was written.
+    @MainActor
+    private static func fillSeries(_ session: Session, from workout: HKWorkout, in context: ModelContext,
+                                   source: HealthKitDataSource) async throws -> Bool {
+        let start = workout.startDate, end = workout.endDate
+        let active = workout.totalEnergyBurned?.doubleValue(for: .kilocalorie()) ?? 0
+        var total = 0.0
+        if session.hkTotalCalories == 0 {
+            total = active + BasalEnergy.kilocalories(try await source.basalSamples(from: start, to: end), from: start, to: end)
+        }
+        let samples = try await source.heartRateSamples(from: start, to: end)
+        var series: (series: [Double], step: Double)?
+        var zones: (z1: Double, z2: Double, z3: Double, z4: Double, z5: Double)?
+        if samples.count >= 2 {
+            let graph = downsampleHRSeries(samples: samples, start: start, end: end, maxPoints: 140)
+            series = (graph.0, graph.1)
+            if hasNoZones(session) {
+                var maxHR = session.hkMaxHeartRate
+                if maxHR <= 0 { maxHR = try await source.heartRateStats(from: start, to: end).max }
+                let birth = (try? context.fetch(FetchDescriptor<UserProfile>()))?.first?.birthDateOverride
+                zones = try await zoneDurations(samples, workoutStart: start, maxHR: maxHR, profileBirthDate: birth, source: source)
+            }
+        }
+
+        var changed = false
+        if session.hkActiveCalories == 0, active > 0 { session.hkActiveCalories = active; changed = true }
+        if session.hkTotalCalories == 0, total > 0 { session.hkTotalCalories = total; changed = true }
+        if session.hkHeartRateSeriesBPM.isEmpty, let series {
+            session.hkHeartRateSeriesBPM = series.series
+            session.hkHeartRateSeriesStepSeconds = series.step
+            changed = true
+        }
+        if let zones, hasNoZones(session), [zones.z1, zones.z2, zones.z3, zones.z4, zones.z5].contains(where: { $0 > 0 }) {
+            session.hkZone1Seconds = zones.z1
+            session.hkZone2Seconds = zones.z2
+            session.hkZone3Seconds = zones.z3
+            session.hkZone4Seconds = zones.z4
+            session.hkZone5Seconds = zones.z5
+            changed = true
+        }
+        return changed
+    }
+
+    // MARK: - Recent sessions
+
+    /// How long after completion Health is still looked at again.
+    static let recentAge: TimeInterval = 48 * 3600
+
+    /// Completed sessions whose completion is within `recentAge`, newest first.
+    @MainActor
+    static func recentlyCompleted(in context: ModelContext, now: Date) -> [Session] {
+        let all = (try? context.fetch(FetchDescriptor<Session>(sortBy: [SortDescriptor(\Session.date, order: .reverse)]))) ?? []
+        return all.filter { s in
+            guard s.status == .completed, let done = s.completedAt else { return false }
+            return done >= now.addingTimeInterval(-recentAge)
+        }
+    }
+
+    /// Run at app open: a recent session with nothing attached is searched for again, by the same rule as at completion.
+    @MainActor
+    static func retryRecentUnlinked(in context: ModelContext, now: Date = Date(), source: HealthKitDataSource = LiveDataSource()) async {
+        for session in recentlyCompleted(in: context, now: now) where session.hkWorkoutUUID == nil {
+            await syncForCompletedSession(session, in: context, source: source)
+        }
+    }
+
+    /// Run at app open and when History opens.
+    @MainActor
+    static func refreshRecentLinked(in context: ModelContext, now: Date = Date(), source: HealthKitDataSource = LiveDataSource()) async {
+        for session in recentlyCompleted(in: context, now: now) {
+            await refreshLinked(session, in: context, now: now, source: source)
+        }
+    }
+
+    private static func fetchWorkout(id: UUID) async throws -> HKWorkout? {
+        try await withCheckedThrowingContinuation { continuation in
+            let query = HKSampleQuery(sampleType: HKObjectType.workoutType(), predicate: HKQuery.predicateForObject(with: id),
+                                      limit: 1, sortDescriptors: nil) { _, samples, error in
+                if let error { return continuation.resume(throwing: error) }
+                continuation.resume(returning: (samples as? [HKWorkout])?.first)
+            }
+            store.execute(query)
         }
     }
 
@@ -229,77 +370,12 @@ enum HealthKitWorkoutSummarySyncService {
         }
     }
 
-    private static func pickBestWorkout(
-        from workouts: [HKWorkout],
-        anchor: Date,
-        dayStart: Date,
-        dayEnd: Date
-    ) -> HKWorkout? {
-
-        guard !workouts.isEmpty else { return nil }
-
-        // Prefer strength workouts, but don’t fail hard if user logged as “Other”.
-        // We score and pick the best overall candidate.
-        func typeScore(_ type: HKWorkoutActivityType) -> Double {
-            switch type {
-            case .traditionalStrengthTraining: return 120
-            case .functionalStrengthTraining: return 100
-            default: return 20
-            }
+    private static func strength(_ type: HKWorkoutActivityType) -> Int {
+        switch type {
+        case .traditionalStrengthTraining: return 2
+        case .functionalStrengthTraining: return 1
+        default: return 0
         }
-
-        func inSameDay(_ d: Date) -> Bool {
-            d >= dayStart && d < dayEnd
-        }
-
-        func clamp(_ x: Double, _ lo: Double, _ hi: Double) -> Double {
-            min(hi, max(lo, x))
-        }
-
-        // Compute best by score
-        var best: (workout: HKWorkout, score: Double)? = nil
-
-        for w in workouts {
-            let start = w.startDate
-            let end = w.endDate
-
-            // Distance to anchor (seconds)
-            let dist = abs(start.timeIntervalSince(anchor))
-
-            // Basic features
-            let tScore = typeScore(w.workoutActivityType)
-            let dayScore: Double = inSameDay(start) ? 40.0 : 0.0
-
-            // Longer workouts are more likely the real lift vs a 2-min accidental
-            let durationMinutes = w.duration / 60.0
-            let durationScore = clamp(durationMinutes, 0, 30) // cap at +30
-
-            // Penalize distance (0 penalty within ~30 min, then grows)
-            let distHours = dist / 3600.0
-            let distPenalty = clamp(distHours * 12, 0, 120) // max -120
-
-            // Overlap bonus if it overlaps the session day window
-            let overlapsDay = (start < dayEnd) && (end > dayStart)
-            let overlapScore: Double = overlapsDay ? 25.0 : 0.0
-
-            // Total
-            let score = tScore + dayScore + durationScore + overlapScore - distPenalty
-
-            if let cur = best {
-                if score > cur.score {
-                    best = (w, score)
-                }
-            } else {
-                best = (w, score)
-            }
-        }
-
-        // If we found a very low score across the board, still return nil (prevents linking random workouts)
-        guard let chosen = best, chosen.score >= 35 else {
-            return nil
-        }
-
-        return chosen.workout
     }
 
     // MARK: - Heart Rate Stats / Calories
@@ -344,19 +420,18 @@ enum HealthKitWorkoutSummarySyncService {
         }
     }
 
-    private static func sumBasalCalories(from start: Date, to end: Date) async throws -> Double {
-        guard let type = HKQuantityType.quantityType(forIdentifier: .basalEnergyBurned) else { return 0 }
+    private static func fetchBasalSamples(from start: Date, to end: Date) async throws -> [BasalEnergy.Sample] {
+        guard let type = HKQuantityType.quantityType(forIdentifier: .basalEnergyBurned) else { return [] }
         let predicate = HKQuery.predicateForSamples(withStart: start, end: end, options: [])
 
         return try await withCheckedThrowingContinuation { continuation in
-            let query = HKStatisticsQuery(
-                quantityType: type,
-                quantitySamplePredicate: predicate,
-                options: .cumulativeSum
-            ) { _, result, error in
+            let query = HKSampleQuery(sampleType: type, predicate: predicate, limit: HKObjectQueryNoLimit, sortDescriptors: nil) { _, samples, error in
                 if let error { return continuation.resume(throwing: error) }
-                let kcal = result?.sumQuantity()?.doubleValue(for: .kilocalorie()) ?? 0
-                continuation.resume(returning: kcal)
+                let found = (samples as? [HKQuantitySample]) ?? []
+                continuation.resume(returning: found.map {
+                    BasalEnergy.Sample(source: $0.sourceRevision.source.bundleIdentifier, start: $0.startDate, end: $0.endDate,
+                                       kilocalories: $0.quantity.doubleValue(for: .kilocalorie()))
+                })
             }
             store.execute(query)
         }
@@ -388,45 +463,19 @@ enum HealthKitWorkoutSummarySyncService {
             session.hkHeartRateSeriesBPM = series
             session.hkHeartRateSeriesStepSeconds = step
 
-            // ✅ v2 Zones: HRR (Karvonen) using 30-day resting HR average and an age from
-            // HealthKit (or the Settings birthdate). With no age there is no HRR model: the
-            // legacy %-of-max zones are used instead, never an assumed age.
-            let rhr30 = try await source.restingHeartRateAverage(endingAt: workoutStart, lookbackDays: 30)
-            let ageYears = HeartRateAge.ageYears(
-                healthKitBirth: try? source.dateOfBirthComponents(),
-                profileOverride: profileBirthDate,
-                at: workoutStart
-            )
-
-            if case .hrr(let age, let restingHR) = HeartRateAge.zoneModel(ageYears: ageYears, restingHR: rhr30) {
-                let hrMax = hrMaxFormula.estimate(ageYears: age)
-                let zones = computeZoneDurationsHRR(samples: samples, hrMax: hrMax, restingHR: restingHR)
-
-                session.hkZone1Seconds = zones.z1
-                session.hkZone2Seconds = zones.z2
-                session.hkZone3Seconds = zones.z3
-                session.hkZone4Seconds = zones.z4
-                session.hkZone5Seconds = zones.z5
-            } else {
-                let effectiveMax = maxHR > 0 ? maxHR : (session.hkMaxHeartRate > 0 ? session.hkMaxHeartRate : 180)
-                let zones = computeZoneDurationsPercentMax(samples: samples, maxHR: effectiveMax)
-
-                session.hkZone1Seconds = zones.z1
-                session.hkZone2Seconds = zones.z2
-                session.hkZone3Seconds = zones.z3
-                session.hkZone4Seconds = zones.z4
-                session.hkZone5Seconds = zones.z5
-            }
+            let zones = try await zoneDurations(samples, workoutStart: workoutStart,
+                                                maxHR: maxHR > 0 ? maxHR : session.hkMaxHeartRate,
+                                                profileBirthDate: profileBirthDate, source: source)
+            session.hkZone1Seconds = zones.z1
+            session.hkZone2Seconds = zones.z2
+            session.hkZone3Seconds = zones.z3
+            session.hkZone4Seconds = zones.z4
+            session.hkZone5Seconds = zones.z5
 
             // Post-workout HR (first 2 minutes after end)
-            let postStart = workoutEnd
-            let postEnd = workoutEnd.addingTimeInterval(120)
-
-            let postSamples = try await source.heartRateSamples(from: postStart, to: postEnd)
-            if postSamples.count >= 2 {
-                let (postSeries, postStep) = downsampleHRSeries(samples: postSamples, start: postStart, end: postEnd, maxPoints: 24)
-                session.hkPostWorkoutHeartRateBPM = postSeries
-                session.hkPostWorkoutHeartRateStepSeconds = postStep
+            if let post = try await recoverySeries(after: workoutEnd, source: source) {
+                session.hkPostWorkoutHeartRateBPM = post.series
+                session.hkPostWorkoutHeartRateStepSeconds = post.step
             } else {
                 session.hkPostWorkoutHeartRateBPM = []
                 session.hkPostWorkoutHeartRateStepSeconds = 0
@@ -435,6 +484,22 @@ enum HealthKitWorkoutSummarySyncService {
         } catch {
             print("⚠️ HK HR series/zones failed: \(error)")
         }
+    }
+
+    /// ✅ v2 Zones: HRR (Karvonen) using 30-day resting HR average and an age from HealthKit (or the Settings birthdate).
+    /// With no age there is no HRR model: the legacy %-of-max zones are used instead, never an assumed age.
+    private static func zoneDurations(_ samples: [HKQuantitySample], workoutStart: Date, maxHR: Double, profileBirthDate: Date?,
+                                      source: HealthKitDataSource) async throws -> (z1: Double, z2: Double, z3: Double, z4: Double, z5: Double) {
+        let rhr30 = try await source.restingHeartRateAverage(endingAt: workoutStart, lookbackDays: 30)
+        let ageYears = HeartRateAge.ageYears(
+            healthKitBirth: try? source.dateOfBirthComponents(),
+            profileOverride: profileBirthDate,
+            at: workoutStart
+        )
+        if case .hrr(let age, let restingHR) = HeartRateAge.zoneModel(ageYears: ageYears, restingHR: rhr30) {
+            return computeZoneDurationsHRR(samples: samples, hrMax: hrMaxFormula.estimate(ageYears: age), restingHR: restingHR)
+        }
+        return computeZoneDurationsPercentMax(samples: samples, maxHR: maxHR > 0 ? maxHR : 180)
     }
 
     private static func fetchHeartRateSamples(from start: Date, to end: Date) async throws -> [HKQuantitySample] {
