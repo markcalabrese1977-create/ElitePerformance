@@ -82,3 +82,25 @@ final class SwapConfirmTests: XCTestCase {
         XCTAssertNil(vm.swapQuestion(at: 5))
     }
 }
+
+/// "Remove exercise?" and the undo line name a custom exercise; its id is never shown.
+@MainActor
+final class CustomExerciseNameTests: XCTestCase {
+    private var keep: [ModelContainer] = []
+
+    func test_aCustomExerciseMissingFromTheCachedList_isNamed_neverShownByItsId() throws {
+        let c = try ModelContainer(for: AppSchema.makeSchema(), configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none))
+        keep.append(c)
+        let ctx = ModelContext(c)
+        let id = "custom_40d04047-05de-40eb-b5c5-f6a0f964e140"
+        let orphan = "custom_e6db68c8-8bfd-4f6a-9a11-000000000000"
+        ctx.insert(CustomExercise(id: id, name: "Tibialis test", primaryMuscleRaw: MuscleGroup.calves.rawValue, isCompound: false))
+        let named = SessionItem(order: 1, exerciseId: id, targetReps: 8, targetSets: 3, targetRIR: 2, suggestedLoad: 0)
+        let unknown = SessionItem(order: 2, exerciseId: orphan, targetReps: 8, targetSets: 3, targetRIR: 2, suggestedLoad: 0)
+        ctx.insert(Session(date: Date(), status: .planned, weekIndex: 1, dayLabel: "Lower A", items: [named, unknown]))
+        try ctx.save()
+        XCTAssertEqual(ExerciseCatalog.name(of: named), "Tibialis test")
+        XCTAssertEqual(ExerciseCatalog.name(of: unknown), "Custom exercise")
+        XCTAssertEqual(ExerciseCatalog.displayName(for: orphan), "Custom exercise")
+    }
+}
