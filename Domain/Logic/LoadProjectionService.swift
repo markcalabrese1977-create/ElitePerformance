@@ -105,9 +105,10 @@ enum LoadProjectionService {
 
     /// Oldest first; sessions on the same date by when they were finished, then week, day and id.
     static func inHistoryOrder(_ sessions: [Session]) -> [Session] {
-        sessions.sorted {
-            ($0.date, $0.completedAt ?? .distantPast, $0.weekIndex, $0.dayLabel ?? "", $0.id?.uuidString ?? "")
-                < ($1.date, $1.completedAt ?? .distantPast, $1.weekIndex, $1.dayLabel ?? "", $1.id?.uuidString ?? "")
+        sessions.sorted { a, b in
+            if a.date != b.date { return a.date < b.date }     // the rest is read only for two sessions at the same moment
+            return (a.completedAt ?? .distantPast, a.weekIndex, a.dayLabel ?? "", a.id?.uuidString ?? "")
+                < (b.completedAt ?? .distantPast, b.weekIndex, b.dayLabel ?? "", b.id?.uuidString ?? "")
         }
     }
 
