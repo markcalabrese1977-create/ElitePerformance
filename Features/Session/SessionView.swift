@@ -42,6 +42,16 @@ struct SessionView: View {
     @State private var finishReadinessContinues = false
     /// Finish with no set logged: "Nothing was logged. Skip this session?"
     @State private var showNothingLogged = false
+    /// Flexible, before a session's first set: "Lower C was yesterday. Start anyway?" and the log it holds back.
+    @State private var startQuestion: (question: String, log: () -> Void)?
+
+    private func askingFirst(_ exerciseID: UUID, _ setIndex: Int, _ log: @escaping () -> Void) {
+        if let question = viewModel.startQuestion(exerciseID: exerciseID, setIndex: setIndex, context: modelContext) {
+            startQuestion = (question, log)
+        } else {
+            log()
+        }
+    }
     @Environment(\.dismiss) private var dismiss
 
     // MARK: - Initializers
@@ -215,11 +225,13 @@ struct SessionView: View {
                             )
                         },
                         onLogTapped: { setIndex in
-                            viewModel.handleSetLogged(
-                                exerciseID: exercise.id,
-                                setIndex: setIndex,
-                                context: modelContext
-                            )
+                            askingFirst(exercise.id, setIndex) {
+                                viewModel.handleSetLogged(
+                                    exerciseID: exercise.id,
+                                    setIndex: setIndex,
+                                    context: modelContext
+                                )
+                            }
                         },
                         onSkipTapped: { setIndex, reason in
                                                     viewModel.skipSet(
@@ -245,7 +257,7 @@ struct SessionView: View {
                             )
                         },
                         onEditSaved: { setIndex in
-                            viewModel.saveEditedSet(exerciseID: exercise.id, setIndex: setIndex, context: modelContext)
+                            askingFirst(exercise.id, setIndex) { viewModel.saveEditedSet(exerciseID: exercise.id, setIndex: setIndex, context: modelContext) }
                         },
                         onEditCancelled: { setIndex in
                             viewModel.cancelEditSet(exerciseID: exercise.id, setIndex: setIndex)
@@ -347,6 +359,11 @@ struct SessionView: View {
                 finishReadinessContinues = true
                 showFinishReadiness = false
             }
+        }
+        .alert(startQuestion?.question ?? "", isPresented: Binding(get: { startQuestion != nil }, set: { if !$0 { startQuestion = nil } }),
+               presenting: startQuestion) { asked in
+            Button("Start anyway") { asked.log() }
+            Button("Cancel", role: .cancel) { }
         }
         .alert(NothingLoggedText.title, isPresented: $showNothingLogged) {
             Button(NothingLoggedText.skip, role: .destructive) {
@@ -1856,6 +1873,13 @@ final class SessionScreenViewModel: ObservableObject {
     }
 
     // MARK: - Set Logging Logic
+
+    /// The question to ask before this set is logged; nil when there is none, or when the row has no reps to log.
+    func startQuestion(exerciseID: UUID, setIndex: Int, context: ModelContext) -> String? {
+        guard let set = exercises.first(where: { $0.id == exerciseID })?.sets.first(where: { $0.index == setIndex }),
+              let reps = Int(set.actualRepsText.trimmingCharacters(in: .whitespacesAndNewlines)), reps > 0 else { return nil }
+        return BlockReschedule.startQuestion(for: session, context: context, now: Self.clock())
+    }
 
     func handleSetLogged(
         exerciseID: UUID,

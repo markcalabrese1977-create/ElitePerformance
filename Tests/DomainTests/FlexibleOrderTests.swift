@@ -1,5 +1,6 @@
 import XCTest
 import SwiftData
+import SwiftUI
 @testable import ElitePerformance
 
 /// A Flexible block is followed in program order, whatever the dates. Blocks as in `StillAheadTestCase`: Upper A done Dec 7, then
@@ -381,8 +382,8 @@ final class FlexibleOrderAngelaBackupTests: XCTestCase {
 
     private func pin(_ now: Date) { SessionScreenViewModel.clock = { now }; PlaceholderRefresh.clock = { now } }
 
-    private func restore(_ style: ScheduleStyle, launchedAt now: Date) throws -> Store {
-        guard let path = ProcessInfo.processInfo.environment["EP_ANGELA_1225"] else { throw XCTSkip("set TEST_RUNNER_EP_ANGELA_1225") }
+    private func restore(_ style: ScheduleStyle, launchedAt now: Date, backup: String = "EP_ANGELA_1225") throws -> Store {
+        guard let path = ProcessInfo.processInfo.environment[backup] else { throw XCTSkip("set TEST_RUNNER_\(backup)") }
         for k in UserDefaults.standard.dictionaryRepresentation().keys where k.hasSuffix(".completed") { UserDefaults.standard.removeObject(forKey: k) }
         pin(now)
         let c = try BackupTestSupport.makeContainer()
@@ -396,7 +397,7 @@ final class FlexibleOrderAngelaBackupTests: XCTestCase {
         return Store(container: c, ctx: fresh, all: try fresh.fetch(FetchDescriptor<Session>(sortBy: [SortDescriptor(\Session.date)])))
     }
 
-    private func session(_ index: Int, _ store: Store) throws -> Session { try XCTUnwrap(store.all.first { $0.programIndex == index }) }
+    private func session(_ index: Int, _ store: Store) throws -> Session { try XCTUnwrap(store.all.first { $0.programIndex == index && $0.meso?.status == .active }) }
 
     /// Every planned load of the block's other sessions, by program index and exercise.
     private func loads(_ store: Store, besides done: Int) -> [String: [Double]] {
@@ -514,6 +515,192 @@ final class FlexibleOrderAngelaBackupTests: XCTestCase {
     func test_lowerCFinishedAWeekLate_stillGoesToTheNextLowerC_onFlexible() throws {
         XCTAssertEqual(try lateLowerC(finishedOn: day(1, 2, year: 2027), .flexible), [30])
         XCTAssertEqual(try lateLowerC(finishedOn: day(1, 2, year: 2027), .fixed), [35])
+    }
+
+    // MARK: Suggest's advice about the switch
+
+    func test_switch_suggestRecommendsIt_forHerProgram_notForMarks_andNeverTurnsItOn() throws {
+        let sandbox = DefaultsSandbox()
+        defer { sandbox.restore(); SessionScreenViewModel.clock = { Date() }; PlaceholderRefresh.clock = { Date() } }
+        let now = day(12, 26, year: 2026)
+        for (backup, index, advice) in [("EP_ANGELA_1225", 25, RestPatternSuggestion.switchAdvice as String?), ("EP_MARK_1225", 3, nil)] {
+            let store = try restore(.flexible, launchedAt: now, backup: backup)
+            let meso = try XCTUnwrap(try session(index, store).meso)
+            let suggestion = try XCTUnwrap(RestPatternSuggestion.suggest(for: meso, context: store.ctx))
+            XCTAssertEqual(suggestion.switchAdvice, advice, backup)
+            XCTAssertNil(meso.noBackToBackHalves, backup); XCTAssertFalse(store.ctx.hasChanges, backup)
+        }
+    }
+
+    // MARK: Her block with "No same body half on back-to-back days" on
+
+    private func switchedOn(_ now: Date) throws -> Store {
+        let store = try restore(.flexible, launchedAt: now)
+        try session(25, store).meso?.noBackToBackHalves = true; try store.ctx.save()
+        return store
+    }
+
+    private func layout(_ store: Store) -> String {
+        let cal = Calendar.current
+        return store.all.filter { ($0.programIndex ?? 0) >= 25 && $0.meso?.status == .active }.sorted { $0.programIndex! < $1.programIndex! }
+            .map { let c = cal.dateComponents([.month, .day], from: $0.date); return "\($0.programIndex!):\(c.month!)/\(c.day!)" }.joined(separator: " ")
+    }
+
+    /// Lower B and Lower C share only about 41% of their work: only the switch keeps them apart.
+    func test_switch_herBlock_lowerBAndLowerC_conflictOnlyWithItOn() throws {
+        let sandbox = DefaultsSandbox()
+        defer { sandbox.restore(); SessionScreenViewModel.clock = { Date() }; PlaceholderRefresh.clock = { Date() } }
+        let now = day(12, 26, year: 2026)
+        for on in [true, false] {
+            let store = try on ? switchedOn(now) : restore(.flexible, launchedAt: now)
+            let days = RestPatternSuggestion.days(context: store.ctx)
+            let b = days(try session(28, store)), c = days(try session(30, store))
+            XCTAssertEqual([try session(28, store).dayLabel, try session(30, store).dayLabel], ["Lower B", "Lower C"])
+            XCTAssertLessThan(b.shared(with: c), RestPatternSuggestion.sharedWork)
+            XCTAssertEqual(b.conflicts(with: c, keepingHalvesApart: on), on)
+            pin(now)
+            BlockReschedule.followFirstSet(of: try session(28, store), context: store.ctx, now: now)
+            try session(28, store).items[0].actualReps = [8]
+            let asked = BlockReschedule.startQuestion(for: try session(30, store), context: store.ctx, now: day(12, 27, year: 2026))
+            XCTAssertEqual(asked, on ? "Lower B was yesterday. Start anyway?" : nil)
+            XCTAssertTrue(layout(store).hasPrefix(on ? "25:12/28 26:12/30 27:12/31 28:12/26" : "25:12/27 26:12/29 27:12/30 28:12/26"), layout(store))
+        }
+    }
+
+    func test_switch_herBlock_whicheverSessionIsDoneEarly_twoLowerOrTwoUpperDaysNeverLandTogether() throws {
+        let sandbox = DefaultsSandbox()
+        defer { sandbox.restore(); SessionScreenViewModel.clock = { Date() }; PlaceholderRefresh.clock = { Date() } }
+        let now = day(12, 26, year: 2026), cal = Calendar.current
+        for early in 25...35 {
+            let store = try switchedOn(now)
+            pin(now)
+            let started = try session(early, store)
+            BlockReschedule.followFirstSet(of: started, context: store.ctx, now: now)
+            let days = RestPatternSuggestion.days(context: store.ctx)
+            let line = [started] + (25...50).filter { $0 != early }.compactMap { n in store.all.first { $0.programIndex == n && $0.meso?.status == .active } }
+            for (a, b) in zip(line, line.dropFirst()) {
+                let gap = try XCTUnwrap(cal.dateComponents([.day], from: cal.startOfDay(for: a.date), to: cal.startOfDay(for: b.date)).day)
+                XCTAssertGreaterThan(gap, 0)
+                if gap == 1 { XCTAssertNotEqual(days(a).region, days(b).region, "\(early) early: \(a.dayLabel!) then \(b.dayLabel!)") }
+            }
+        }
+    }
+
+    // MARK: The Flexible rules on Mark's block
+
+    /// His upper days are a push and a pull: the same half of the body, but little of the same work.
+    func test_rules_marksBlock_aPullTheDayAfterAPush_isNotAskedAbout() throws {
+        let sandbox = DefaultsSandbox()
+        defer { sandbox.restore(); SessionScreenViewModel.clock = { Date() }; PlaceholderRefresh.clock = { Date() } }
+        let now = day(12, 26, year: 2026)
+        let store = try restore(.flexible, launchedAt: now, backup: "EP_MARK_1225")
+        let pushA = try session(1, store), pullA = try session(3, store)
+        XCTAssertEqual([pushA.dayLabel, pullA.dayLabel], ["Push A", "Pull A"]); XCTAssertEqual(pushA.status, .completed)
+        XCTAssertNil(BlockReschedule.startQuestion(for: pullA, context: store.ctx, now: now), "Pull A the day after Push A")
+
+        for (index, date) in [(2, now), (3, day(12, 27, year: 2026))] {
+            let s = try session(index, store)
+            BlockReschedule.followFirstSet(of: s, context: store.ctx, now: date)
+            s.items[0].actualReps = [8]
+        }
+        XCTAssertEqual(try session(4, store).dayLabel, "Push B")
+        XCTAssertNil(BlockReschedule.startQuestion(for: try session(4, store), context: store.ctx, now: day(12, 28, year: 2026)), "Push B the day after Pull A")
+    }
+
+    func test_rules_marksBlock_withTheSwitchOn_theQuestionAppears() throws {
+        let sandbox = DefaultsSandbox()
+        defer { sandbox.restore(); SessionScreenViewModel.clock = { Date() }; PlaceholderRefresh.clock = { Date() } }
+        let now = day(12, 26, year: 2026)
+        let store = try restore(.flexible, launchedAt: now, backup: "EP_MARK_1225")
+        let pullA = try session(3, store)
+        pullA.meso?.noBackToBackHalves = true; try store.ctx.save()
+        XCTAssertEqual(BlockReschedule.startQuestion(for: pullA, context: store.ctx, now: now), "Push A was yesterday. Start anyway?")
+    }
+
+    func test_rules_marksBlock_theLayoutIsHisStoredPattern_withNoRestAddedBetweenPushAndPull() throws {
+        let sandbox = DefaultsSandbox()
+        defer { sandbox.restore(); SessionScreenViewModel.clock = { Date() }; PlaceholderRefresh.clock = { Date() } }
+        let now = day(12, 26, year: 2026), cal = Calendar.current
+        func dates(_ indices: [Int], _ store: Store) throws -> [String] {
+            try indices.map { let c = cal.dateComponents([.month, .day], from: try session($0, store).date); return "\(c.month!)/\(c.day!)" }
+        }
+        var store = try restore(.flexible, launchedAt: now, backup: "EP_MARK_1225")
+        XCTAssertEqual(try session(2, store).meso?.dayGaps, [1, 1, 1, 1, 1, 2])
+        BlockReschedule.followFirstSet(of: try session(2, store), context: store.ctx, now: now)
+        XCTAssertEqual(try dates(Array(2...9), store), ["12/26", "12/27", "12/28", "12/29", "12/30", "1/1", "1/2", "1/3"], "the stored pattern")
+
+        // Push B first, Pull A passed over: a pull the day after a push needs no rest added.
+        store = try restore(.flexible, launchedAt: now, backup: "EP_MARK_1225")
+        try session(2, store).items[0].actualReps = [8]; try session(2, store).status = .completed
+        try session(2, store).date = day(12, 24, year: 2026); try store.ctx.save()
+        BlockReschedule.followFirstSet(of: try session(4, store), context: store.ctx, now: now)
+        XCTAssertEqual(try dates([4, 3], store), ["12/26", "12/27"], "Push B, then Pull A")
+
+        // Restore rest days, with Push A yesterday: Pull A is today, not a day later.
+        store = try restore(.flexible, launchedAt: now, backup: "EP_MARK_1225")
+        try session(2, store).items[0].actualReps = [8]; try session(2, store).status = .completed
+        try session(2, store).date = day(12, 24, year: 2026); try session(3, store).date = now; try store.ctx.save()
+        let plan = BlockReschedule.planRestore(try XCTUnwrap(try session(3, store).meso), context: store.ctx, now: now)
+        let first = try XCTUnwrap(plan.moves.first { $0.session.programIndex == 3 })
+        XCTAssertEqual(cal.component(.day, from: first.newDate), 26)
+    }
+
+    // MARK: The Flexible rules on her block
+
+    /// Upper B was trained Dec 25 and Lower C is next. A lower day the day after a lower day asks; her own next session does not.
+    func test_rules_herBlock_asksOnlyWhereThePatternOrTheHalfSays() throws {
+        let sandbox = DefaultsSandbox()
+        defer { sandbox.restore(); SessionScreenViewModel.clock = { Date() }; PlaceholderRefresh.clock = { Date() } }
+        let now = day(12, 26, year: 2026)
+        let store = try restore(.flexible, launchedAt: now)
+        func ask(_ index: Int, on date: Date) throws -> String? {
+            BlockReschedule.startQuestion(for: try session(index, store), context: store.ctx, now: date)
+        }
+        XCTAssertNil(try ask(25, on: now), "Lower C the day after Upper B")
+        XCTAssertEqual(try ask(27, on: now), "Upper B was yesterday. Start anyway?", "Upper A the day after Upper B")
+
+        pin(now)
+        let vm = SessionScreenViewModel(session: try session(25, store))
+        vm.handleSetLogged(exerciseID: try XCTUnwrap(vm.exercises.first).id, setIndex: 1, context: store.ctx)
+        XCTAssertEqual(try ask(26, on: day(12, 27, year: 2026)), "Lower C was yesterday. Start anyway?", "a rest day follows Lower C")
+        XCTAssertNil(try ask(26, on: day(12, 28, year: 2026)))
+    }
+
+    /// Any session of the next two weeks done early: no two similar days land together afterwards, the passed-over ones included.
+    func test_rules_herBlock_whicheverSessionIsDoneEarly_similarDaysStayApart() throws {
+        let sandbox = DefaultsSandbox()
+        defer { sandbox.restore(); SessionScreenViewModel.clock = { Date() }; PlaceholderRefresh.clock = { Date() } }
+        let now = day(12, 26, year: 2026), cal = Calendar.current
+        for early in 25...35 {
+            let store = try restore(.flexible, launchedAt: now)
+            pin(now)
+            let started = try session(early, store)
+            BlockReschedule.followFirstSet(of: started, context: store.ctx, now: now)
+            let similar = RestPatternSuggestion.days(context: store.ctx)
+            let line = [started] + (25...50).filter { $0 != early }.compactMap { n in store.all.first { $0.programIndex == n } }
+            for (a, b) in zip(line, line.dropFirst()) {
+                let gap = try XCTUnwrap(cal.dateComponents([.day], from: cal.startOfDay(for: a.date), to: cal.startOfDay(for: b.date)).day)
+                XCTAssertGreaterThan(gap, 0, "\(early) early: \(a.programIndex!) then \(b.programIndex!)")
+                if gap == 1 { XCTAssertFalse(similar(a).conflicts(with: similar(b), keepingHalvesApart: false), "\(early) early: \(a.dayLabel!) and \(b.dayLabel!) at \(a.programIndex!), \(b.programIndex!)") }
+            }
+        }
+    }
+
+    /// Repeating "Athletic" onto the day of her next Lower C: it takes the day, Lower C stays next and its plan is untouched.
+    func test_rules_herBlock_anAddedSessionTakesAPlannedDay() throws {
+        let sandbox = DefaultsSandbox()
+        defer { sandbox.restore(); SessionScreenViewModel.clock = { Date() }; PlaceholderRefresh.clock = { Date() } }
+        let now = day(12, 26, year: 2026)
+        let store = try restore(.flexible, launchedAt: now)
+        let lowerC = try session(25, store)
+        let planned = loads(store, besides: -1), date = lowerC.date
+        let option = try XCTUnwrap(AddedSessionRepeat.options(in: store.all).first { $0.name == "Athletic" })
+        let added = try AddedSessionRepeat.create(option, on: lowerC.date, week: lowerC.weekIndex, meso: lowerC.meso, in: store.ctx)
+        let all = try store.ctx.fetch(FetchDescriptor<Session>(sortBy: [SortDescriptor(\Session.date)]))
+        XCTAssertTrue(TodaySessions.today(all, now: now) === added)
+        XCTAssertEqual(TodaySessions.upcoming(all, now: now).first?.programIndex, 25)
+        XCTAssertEqual(lowerC.date, date); XCTAssertEqual(loads(store, besides: -1), planned)
+        XCTAssertNil(BlockReschedule.startQuestion(for: added, context: store.ctx, now: now), "added sessions are neutral")
     }
 
     /// Weeks 5 to 7, finished in an order the calendar never had, on days long past their own dates.
@@ -825,5 +1012,278 @@ final class SkipHandForwardBackupTests: XCTestCase {
         pin(at(2027, 1, 2, 9))                                     // Jan 1 is behind: skipped, not missed
         StartupBackfills.run(using: c)
         XCTAssertEqual(loads(try session("Lower C", on: (2027, 1, 7), ModelContext(c))), coach, "137.5 is not replaced by what was lifted")
+    }
+}
+
+// MARK: - Flexible rules
+
+/// Angela's pattern: Lower A, Upper A, Lower B, Upper B, Lower C, then a rest day. Week 1 starts Mon Dec 7, week 2 Sun Dec 13.
+@MainActor
+class FlexibleRulesTestCase: BlockRescheduleTestCase {
+    let names = ["Lower A", "Upper A", "Lower B", "Upper B", "Lower C"]
+
+    func rules(_ style: ScheduleStyle = .flexible, weeks: Int = 2) throws -> (ctx: ModelContext, meso: MesoBlock, s: [Session]) {
+        let ctx = try context(), b = block(ctx, start: at(12, 7))
+        b.scheduleStyle = style.rawValue; b.dayGaps = [1, 1, 1, 1, 2]
+        var all: [Session] = []
+        for w in 0..<weeks {
+            for (n, name) in names.enumerated() {
+                let id = name.hasPrefix("Lower") ? "bulgarian_split_squat" : "dumbbell_fly"
+                let x = session(ctx, b, at(12, 7 + 6 * w + n, 12), week: w + 1, label: name, item(id: id))
+                x.programIndex = all.count + 1
+                all.append(x)
+            }
+        }
+        try ctx.save()
+        return (ctx, b, all)
+    }
+
+    func train(_ x: Session, on day: Int, _ ctx: ModelContext) throws {
+        done(x.items[0], reps: 8); x.status = .completed; x.date = at(12, day, 12); x.completedAt = x.date
+        try ctx.save()
+    }
+}
+
+/// Before a session's first set: is it one the pattern or the body region says to wait with?
+@MainActor
+final class FlexibleStartQuestionTests: FlexibleRulesTestCase {
+
+    private func question(_ x: Session, on day: Int, _ ctx: ModelContext) -> String? {
+        BlockReschedule.startQuestion(for: x, context: ctx, now: at(12, day, 9))
+    }
+
+    func test_theSameHalfAsYesterday_asks_theOtherHalfDoesNot() throws {
+        let r = try rules()
+        try train(r.s[0], on: 7, r.ctx)                                    // Lower A, Monday
+        XCTAssertEqual(question(r.s[2], on: 8, r.ctx), "Lower A was yesterday. Start anyway?")
+        XCTAssertNil(question(r.s[1], on: 8, r.ctx), "Upper A is next in the pattern")
+        XCTAssertNil(question(r.s[2], on: 9, r.ctx), "a day between")
+    }
+
+    func test_thePatternsRestDay_isAskedAbout_thoughTheHalfDiffers() throws {
+        let r = try rules()
+        try train(r.s[4], on: 11, r.ctx)                                   // Lower C: a rest day follows it
+        XCTAssertEqual(question(r.s[6], on: 12, r.ctx), "Lower C was yesterday. Start anyway?", "Upper A on the rest day")
+        XCTAssertNil(question(r.s[6], on: 13, r.ctx))
+    }
+
+    func test_aSecondSessionTheSameDay_breaksThePattern() throws {
+        let r = try rules()
+        try train(r.s[0], on: 7, r.ctx)
+        XCTAssertEqual(question(r.s[1], on: 7, r.ctx), "Lower A was today. Start anyway?")
+    }
+
+    func test_addedSessions_areNeutral() throws {
+        let r = try rules()
+        let added = session(r.ctx, r.meso, at(12, 7, 12), label: "Athletic", item(id: "bulgarian_split_squat"))
+        try train(added, on: 7, r.ctx)
+        XCTAssertNil(question(r.s[0], on: 8, r.ctx), "an added session yesterday counts for nothing")
+        try train(r.s[0], on: 8, r.ctx)
+        let another = session(r.ctx, r.meso, at(12, 9, 12), label: "Athletic", item(id: "bulgarian_split_squat"))
+        try r.ctx.save()
+        XCTAssertNil(question(another, on: 9, r.ctx), "an added session is never asked about")
+    }
+
+    func test_fixedDays_andASessionAlreadyUnderWay_areNeverAsked() throws {
+        let fixed = try rules(.fixed)
+        try train(fixed.s[0], on: 7, fixed.ctx)
+        XCTAssertNil(question(fixed.s[2], on: 8, fixed.ctx))
+        let r = try rules()
+        try train(r.s[0], on: 7, r.ctx)
+        r.s[2].items[0].actualReps = [8, 0, 0]; try r.ctx.save()
+        XCTAssertNil(question(r.s[2], on: 8, r.ctx), "asked before the first set only")
+    }
+
+    /// The real screen: Log asks and stores nothing; "Start anyway" logs the set.
+    func test_theScreen_logAsksFirst_andStartAnywayLogs() async throws {
+        let r = try rules()
+        try train(r.s[0], on: 7, r.ctx)
+        pin(at(12, 8, 9))
+        let window = try show(SessionView(viewModel: SessionScreenViewModel(session: r.s[2])).modelContext(r.ctx))
+        defer { window.isHidden = true; window.rootViewController = nil }
+        try await until("Log") { self.button("Log", in: window) != nil }
+        XCTAssertTrue(button("Log", in: window)!.accessibilityActivate())
+        try await until("the question") { self.element("Lower A was yesterday. Start anyway?", in: window) != nil }
+        XCTAssertFalse(r.s[2].hasLoggedSet, "nothing is stored while it asks")
+        XCTAssertEqual(d(r.s[2].date), "12/9", "and nothing moves")
+        // A system alert's button can't be pressed by accessibility from inside the app: run its action.
+        let alert = try XCTUnwrap(window.rootViewController?.presentedViewController as? UIAlertController)
+        XCTAssertEqual(Set(alert.actions.compactMap(\.title)), ["Start anyway", "Cancel"])
+        typealias Handler = @convention(block) (UIAlertAction) -> Void
+        let action = try XCTUnwrap(alert.actions.first { $0.title == "Start anyway" })
+        let block = try XCTUnwrap(action.value(forKey: "handler"))
+        unsafeBitCast(block as AnyObject, to: Handler.self)(action)
+        try await until("the set") { r.s[2].hasLoggedSet }
+        XCTAssertEqual(d(r.s[2].date), "12/8")
+    }
+
+    /// The element whose label is exactly `text`.
+    private func button(_ text: String, in window: UIWindow) -> NSObject? {
+        var roots: [NSObject] = [], top = window.rootViewController
+        while let vc = top { roots.append(vc.view); top = vc.presentedViewController }
+        var seen = Set<ObjectIdentifier>()
+        func find(_ o: NSObject) -> NSObject? {
+            guard seen.insert(ObjectIdentifier(o)).inserted else { return nil }
+            if o.isAccessibilityElement, o.accessibilityLabel == text { return o }
+            for c in (o.accessibilityElements as? [NSObject] ?? []) + ((o as? UIView)?.subviews ?? []) { if let hit = find(c) { return hit } }
+            return nil
+        }
+        for root in roots.reversed() { if let hit = find(root) { return hit } }
+        return nil
+    }
+}
+
+/// Following a session never puts two similar days together that the pattern did not.
+@MainActor
+final class FlexibleLayoutRegionTests: FlexibleRulesTestCase {
+
+    private func first(_ x: Session, on day: Int, _ ctx: ModelContext) {
+        BlockReschedule.followFirstSet(of: x, context: ctx, now: at(12, day, 9))
+        x.items[0].actualReps = [8, 0, 0]
+    }
+
+    /// Lower A, Upper A done; Lower B done; then Lower C early, ahead of Upper B: Upper B is still next in line.
+    func test_doingASessionEarly_leavesTheSkippedOverOneNext_withTheOtherHalfRule() throws {
+        let r = try rules()
+        for (n, day) in [(0, 7), (1, 8), (2, 9)] { try train(r.s[n], on: day, r.ctx) }
+        first(r.s[4], on: 10, r.ctx)                                          // Lower C, a day early
+        XCTAssertEqual(days(Array(r.s[3...6])), ["12/11", "12/10", "12/13", "12/14"], "Upper B the day after; Lower A after it")
+    }
+
+    /// Lower B already done early, then Upper A: without the rule, Upper B would land the next day.
+    func test_aFilledSlotBetween_doesNotPutTwoUpperDaysTogether() throws {
+        let r = try rules()
+        try train(r.s[0], on: 6, r.ctx); try train(r.s[2], on: 7, r.ctx)      // Lower A, and Lower B early
+        first(r.s[1], on: 8, r.ctx)                                           // Upper A
+        XCTAssertEqual(d(r.s[3].date), "12/10", "Upper B keeps a day between: the pattern's Lower B is already done")
+        XCTAssertEqual(d(r.s[4].date), "12/11")
+    }
+
+    func test_thePatternsOwnNeighbours_keepThePatternsSpacing() throws {
+        let r = try rules()
+        r.meso.dayGaps = [1, 1, 1, 1, 2]
+        for x in [r.s[3], r.s[8]] { x.items[0].exerciseId = "bulgarian_split_squat" }        // Upper B trains legs: Lower B, Upper B, Lower C all lower
+        try r.ctx.save()
+        first(r.s[0], on: 7, r.ctx)
+        XCTAssertEqual(days(Array(r.s[1...4])), ["12/8", "12/9", "12/10", "12/11"], "the pattern itself puts them together")
+    }
+
+    func test_restoreRestDays_keepsTheHalvesApart_onFlexibleOnly() throws {
+        for (style, expected) in [(ScheduleStyle.flexible, "12/10"), (.fixed, "12/9")] {
+            let r = try rules(style)
+            try train(r.s[0], on: 4, r.ctx); try train(r.s[2], on: 5, r.ctx)      // Lower A and Lower B done: Upper A, Upper B are left
+            let p = BlockReschedule.planRestore(r.meso, context: r.ctx, now: at(12, 8, 9))
+            XCTAssertEqual(Array(new(p).prefix(2)), ["12/8", expected], "\(style)")
+        }
+    }
+
+    func test_restoreRestDays_countsTheSessionTrainedTheDayBefore_onFlexibleOnly() throws {
+        for (style, expected) in [(ScheduleStyle.flexible, "12/9"), (.fixed, "12/8")] {
+            let r = try rules(style)
+            try train(r.s[1], on: 6, r.ctx); try train(r.s[0], on: 7, r.ctx)      // Upper A, then Lower A yesterday
+            r.s[2].date = at(12, 8, 12); try r.ctx.save()                         // Lower B is dated today
+            let p = BlockReschedule.planRestore(r.meso, context: r.ctx, now: at(12, 8, 9))
+            XCTAssertEqual(new(p).first, expected, "\(style)")
+        }
+    }
+
+    func test_fixedDays_areNotLaidOut() throws {
+        let r = try rules(.fixed)
+        let before = days(r.s)
+        first(r.s[1], on: 8, r.ctx)
+        XCTAssertEqual(days(r.s), before)
+    }
+}
+
+/// A day that holds only an unstarted session of a Flexible block's program still takes a session the lifter adds or repeats.
+@MainActor
+final class FlexibleAddOnAPlannedDayTests: FlexibleRulesTestCase {
+
+    private func taken(_ x: Session, _ ctx: ModelContext) throws -> Bool {
+        AddedSessionRepeat.isTaken(x.date, by: try ctx.fetch(FetchDescriptor<Session>()), calendar: cal)
+    }
+
+    func test_anUnstartedPlannedSession_doesNotHoldItsDay_onFlexibleOnly() throws {
+        for (style, holds) in [(ScheduleStyle.flexible, false), (.fixed, true)] {
+            let r = try rules(style)
+            XCTAssertEqual(try taken(r.s[1], r.ctx), holds, "\(style)")
+        }
+    }
+
+    func test_aStartedDoneOrAddedSession_stillHoldsItsDay() throws {
+        let r = try rules()
+        try train(r.s[0], on: 7, r.ctx)
+        XCTAssertTrue(try taken(r.s[0], r.ctx), "done")
+        r.s[1].items[0].actualReps = [8, 0, 0]; r.s[1].status = .inProgress
+        let added = session(r.ctx, r.meso, at(12, 20, 12), label: "Athletic", item())
+        r.s[2].meso?.status = .draft
+        try r.ctx.save()
+        XCTAssertTrue(try taken(r.s[1], r.ctx), "under way")
+        XCTAssertTrue(try taken(added, r.ctx), "one added session a day")
+        XCTAssertTrue(try taken(r.s[2], r.ctx), "a block not yet active keeps its days")
+    }
+
+    func test_repeatingOntoAPlannedDay_addsIt_leavesThePlannedOne_andTodayShowsTheAdded() throws {
+        let r = try rules()
+        let athletic = session(r.ctx, r.meso, at(12, 3, 12), label: "Athletic", item(id: "bench_press"))
+        try train(athletic, on: 3, r.ctx)
+        try train(r.s[0], on: 7, r.ctx)
+        let planned = r.s[1], date = planned.date
+        let option = try XCTUnwrap(AddedSessionRepeat.options(in: try r.ctx.fetch(FetchDescriptor<Session>())).first)
+        let added = try AddedSessionRepeat.create(option, on: planned.date, week: 1, meso: r.meso, in: r.ctx)
+        XCTAssertEqual(planned.date, date, "the planned one is not moved")
+        XCTAssertEqual(planned.status, .planned); XCTAssertNil(planned.skippedAt)
+        let all = try r.ctx.fetch(FetchDescriptor<Session>(sortBy: [SortDescriptor(\Session.date)]))
+        XCTAssertTrue(TodaySessions.today(all, now: at(12, 8, 9)) === added, "the added one takes the day")
+        XCTAssertEqual(TodaySessions.upcoming(all, now: at(12, 8, 9)).first?.persistentModelID, planned.persistentModelID, "and the planned one is next in line")
+        try train(added, on: 8, r.ctx)
+        let after = try r.ctx.fetch(FetchDescriptor<Session>(sortBy: [SortDescriptor(\Session.date)]))
+        XCTAssertTrue(TodaySessions.today(after, now: at(12, 9, 9)) === planned)
+    }
+}
+
+/// The question and the layout use Suggest's test: the same half of the body AND about half or more of the same muscle work.
+@MainActor
+final class FlexibleSimilarDayTests: FlexibleRulesTestCase {
+
+    private func set(_ x: Session, _ ids: [String], _ ctx: ModelContext) throws {
+        x.items[0].exerciseId = ids[0]
+        for id in ids.dropFirst() { let i = item(id: id); i.order = 2; x.items.append(i) }
+        try ctx.save()
+    }
+
+    func test_theSameHalf_butLittleOfTheSameWork_isNotAskedAbout() throws {
+        let r = try rules()
+        try set(r.s[0], ["leg_extension"], r.ctx); try set(r.s[2], ["seated_leg_curl"], r.ctx)
+        try train(r.s[0], on: 7, r.ctx)
+        XCTAssertNil(BlockReschedule.startQuestion(for: r.s[2], context: r.ctx, now: at(12, 8, 9)))
+    }
+
+    func test_fullBodyDays_areNeverSimilar_evenWithTheSwitchOn() throws {
+        let r = try rules()
+        r.meso.noBackToBackHalves = true
+        for x in [r.s[0], r.s[2]] { try set(x, ["bulgarian_split_squat", "dumbbell_fly"], r.ctx) }
+        try train(r.s[0], on: 7, r.ctx)
+        XCTAssertNil(BlockReschedule.startQuestion(for: r.s[2], context: r.ctx, now: at(12, 8, 9)))
+    }
+
+    func test_restoreRestDays_andSuggestForTheBlock_readTheSwitch() throws {
+        let r = try rules()
+        for i in [2, 7] { try set(r.s[i], ["seated_leg_curl"], r.ctx) }                            // Lower B: hamstrings; Lower A: split squats
+        for i in [4, 9] { try set(r.s[i], ["leg_extension"], r.ctx) }                              // Lower C: quads, little shared with Lower B
+        for i in [3, 8] { try set(r.s[i], ["seated_leg_curl"], r.ctx) }                            // Upper B's slot: hamstrings, next to Lower B
+        try train(r.s[1], on: 5, r.ctx); try train(r.s[0], on: 7, r.ctx)                           // Upper A, then Lower A yesterday
+        r.s[2].date = at(12, 8, 12); try r.ctx.save()
+        let now = at(12, 8, 9)
+        func first(_ apart: Bool?) -> String? { new(BlockReschedule.planRestore(r.meso, keepsHalvesApart: apart, context: r.ctx, now: now)).first }
+        XCTAssertEqual(first(nil), "12/8", "off: little shared work with yesterday's")
+        XCTAssertEqual(first(true), "12/9", "the screen's switch, on, before it is saved")
+        r.meso.noBackToBackHalves = true; try r.ctx.save()
+        XCTAssertEqual(first(nil), "12/9", "the block's switch")
+        XCTAssertEqual(first(false), "12/8")
+
+        let apart = try XCTUnwrap(RestPatternSuggestion.suggest(for: r.meso, keepingHalvesApart: true, context: r.ctx))
+        XCTAssertEqual(RestPatternSuggestion.suggest(for: r.meso, context: r.ctx), apart, "Suggest reads the block")
+        XCTAssertNotEqual(RestPatternSuggestion.suggest(for: r.meso, keepingHalvesApart: false, context: r.ctx), apart)
     }
 }

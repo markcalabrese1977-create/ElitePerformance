@@ -128,7 +128,8 @@ enum BackupSnapshotExporter {
                     previousMesoId: block.previousMesoId,
                     scheduledDeload: block.scheduledDeload,
                     dayGaps: block.dayGaps,
-                    scheduleStyle: block.scheduleStyle
+                    scheduleStyle: block.scheduleStyle,
+                    noBackToBackHalves: block.noBackToBackHalves
                 )
             },
             sessions: sessions.map { session in

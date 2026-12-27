@@ -12,10 +12,11 @@ import SwiftData
 /// - A session the lifter added isn't part of the pattern and keeps its date. A day that is already taken is stepped over.
 extension BlockReschedule {
 
-    static func planRestore(_ meso: MesoBlock, gaps edited: [Int]? = nil, context: ModelContext, now: Date = Date(), calendar: Calendar = .current) -> Plan {
+    static func planRestore(_ meso: MesoBlock, gaps edited: [Int]? = nil, keepsHalvesApart apart: Bool? = nil, context: ModelContext, now: Date = Date(), calendar: Calendar = .current) -> Plan {
         func result(_ moves: [Move], _ r: Refusal?) -> Plan {
-            var p = plan(.restore(meso, gaps: edited), meso, moves, refusal: r, context: context, now: now, calendar: calendar)
+            var p = plan(.restore(meso, gaps: edited, keepsHalvesApart: apart), meso, moves, refusal: r, context: context, now: now, calendar: calendar)
             if let edited, edited != meso.dayGaps { p.pattern = edited }
+            if let apart, apart != meso.keepsHalvesApart { p.keepsHalvesApart = apart }
             return p
         }
         let today = calendar.startOfDay(for: now)
@@ -32,11 +33,20 @@ extension BlockReschedule {
         // A block waiting to start is no day to step over: reaching it refuses the plan.
         let taken = Set(standing(besides: remaining.map { program[$0] }, context: context).filter { $0.meso?.status != .draft }.map { calendar.startOfDay(for: $0.date) })
 
-        let daysBefore = spacing(program, slots: slots, gaps: gaps)
+        var daysBefore = spacing(program, slots: slots, gaps: gaps), trainedBefore: Int?
         var day = max(calendar.startOfDay(for: next), today), previous: Int?
+        if meso.style == .flexible {
+            daysBefore = keepingSimilarDaysApart(daysBefore, program: program, slots: slots, days: gaps.count,
+                                                 halvesApart: apart ?? meso.keepsHalvesApart, context: context)
+            // The session trained the day before the layout starts is a neighbour too.
+            trainedBefore = program.indices.last { program[$0].hasLoggedSet && calendar.dateComponents([.day], from: calendar.startOfDay(for: program[$0].date), to: day).day == 1 }
+        }
         var moves: [Move] = []
         for i in remaining {
             if let previous { day = calendar.date(byAdding: .day, value: daysBefore(i, previous), to: day) ?? day }
+            else if let trainedBefore, daysBefore(i, trainedBefore) > 1, conflict(program[i], program[trainedBefore], halvesApart: apart ?? meso.keepsHalvesApart, context: context) {
+                day = calendar.date(byAdding: .day, value: 1, to: day) ?? day
+            }
             while taken.contains(day) { day = calendar.date(byAdding: .day, value: 1, to: day) ?? day }
             let s = program[i], shift = calendar.dateComponents([.day], from: calendar.startOfDay(for: s.date), to: day).day ?? 0
             moves.append(Move(session: s, oldDate: s.date, newDate: calendar.date(byAdding: .day, value: shift, to: s.date) ?? day))
@@ -51,6 +61,8 @@ extension BlockReschedule {
         let place = program.indices.map { (weeks: program[$0].weekIndex, slot: slots[$0]) }
         let held = Set(program.indices.filter { program[$0].skippedAt == nil }.map { place[$0].weeks * gaps.count + place[$0].slot })
         return { i, previous in
+            // Passed over: it comes after a later one, with the rest the pattern puts before its day.
+            if i < previous { return gaps[(place[i].slot + gaps.count - 1) % gaps.count] }
             var at = place[i].weeks * gaps.count + place[i].slot - 1
             let stop = place[previous].weeks * gaps.count + place[previous].slot
             var days = gaps[at % gaps.count]
@@ -59,19 +71,40 @@ extension BlockReschedule {
         }
     }
 
+    /// `daysBefore`, with a day between two neighbours that conflict, unless they are neighbours in the pattern: those keep the pattern's
+    /// spacing.
+    private static func keepingSimilarDaysApart(_ daysBefore: @escaping (Int, Int) -> Int, program: [Session], slots: [Int], days: Int,
+                                           halvesApart: Bool, context: ModelContext) -> (_ i: Int, _ previous: Int) -> Int {
+        let day = RestPatternSuggestion.days(context: context)
+        let place = program.indices.map { program[$0].weekIndex * days + slots[$0] }
+        return { i, previous in
+            let gap = daysBefore(i, previous)
+            guard place[i] != place[previous] + 1, day(program[i]).conflicts(with: day(program[previous]), keepingHalvesApart: halvesApart) else { return gap }
+            return max(gap, 2)
+        }
+    }
+
+    private static func conflict(_ a: Session, _ b: Session, halvesApart: Bool, context: ModelContext) -> Bool {
+        let day = RestPatternSuggestion.days(context: context)
+        return day(a).conflicts(with: day(b), keepingHalvesApart: halvesApart)
+    }
+
     // MARK: Following the lifter (Flexible)
 
-    /// Every unstarted program session after `session` in the program, laid out from `session`'s day with the stored pattern.
+    /// Every other unstarted program session, laid out from `session`'s day with the stored pattern: the ones passed over first (they are
+    /// still next in line), then the ones after it, in program order. Neighbours the pattern did not put together, when they conflict
+    /// (`Day.conflicts`), never fall on two days running.
     static func planFollow(_ session: Session, context: ModelContext, now: Date = Date(), calendar: Calendar = .current) -> Plan {
         func result(_ moves: [Move], _ r: Refusal?) -> Plan {
             plan(.follow(session), session.meso, moves, refusal: r, context: context, now: now, calendar: calendar)
         }
         guard let meso = session.meso, let (gaps, program, slots) = storedPattern(of: meso),
               let start = program.firstIndex(where: { $0 === session }) else { return result([], .noPattern) }
-        let remaining = program.indices.filter { $0 > start && isUnstarted(program[$0]) }
+        let remaining = program.indices.filter { $0 != start && isUnstarted(program[$0]) }
         guard !remaining.isEmpty else { return result([], .nothingLeft) }
         let taken = Set(standing(besides: remaining.map { program[$0] }, context: context).filter { $0.meso?.status != .draft }.map { calendar.startOfDay(for: $0.date) })
-        let daysBefore = spacing(program, slots: slots, gaps: gaps)
+        let daysBefore = keepingSimilarDaysApart(spacing(program, slots: slots, gaps: gaps), program: program, slots: slots, days: gaps.count,
+                                                 halvesApart: meso.keepsHalvesApart, context: context)
 
         var day = calendar.startOfDay(for: session.date), previous = start
         var moves: [Move] = []
@@ -169,5 +202,37 @@ extension BlockReschedule {
         else if parts.count > 1 { parts[parts.count - 1] = "then " + parts[parts.count - 1] }
         let text = parts.joined(separator: ", ")
         return text.prefix(1).uppercased() + text.dropFirst()
+    }
+}
+
+// MARK: - Flexible: ask before the first set
+
+extension BlockReschedule {
+
+    /// What to ask before the first set of `session` is logged in a Flexible block, or nil to log it. It asks when the pattern's rest after
+    /// the last session trained is not over yet (a second session the same day included), or when a session that conflicts with it
+    /// (`Day.conflicts`) was trained the day before. Sessions the lifter added are neutral: never asked about, and not counted as trained.
+    static func startQuestion(for session: Session, context: ModelContext, now: Date = Date(), calendar: Calendar = .current) -> String? {
+        guard ProgramOrder.applies(to: session), let meso = session.meso, meso.status == .active, session.skippedAt == nil,
+              session.status != .completed, !session.hasLoggedSet else { return nil }
+        let today = calendar.startOfDay(for: now)
+        func daysAgo(_ s: Session) -> Int { calendar.dateComponents([.day], from: calendar.startOfDay(for: s.date), to: today).day ?? 0 }
+        let trained = ((try? context.fetch(FetchDescriptor<Session>())) ?? [])
+            .filter { $0 !== session && $0.hasLoggedSet && !$0.isAddedByLifter && daysAgo($0) >= 0 }
+            .sorted { ($1.date, $1.programIndex ?? 0) < ($0.date, $0.programIndex ?? 0) }        // the latest first
+
+        var before: Session?
+        if let (gaps, program, slots) = storedPattern(of: meso), let last = trained.first(where: { $0.meso === meso }),
+           let at = program.firstIndex(where: { $0 === last }), daysAgo(last) < gaps[slots[at]] {
+            before = last
+        }
+        if before == nil {
+            let day = RestPatternSuggestion.days(context: context), starting = day(session)
+            before = trained.first { daysAgo($0) == 1 && starting.conflicts(with: day($0), keepingHalvesApart: meso.keepsHalvesApart) }
+        }
+        guard let before else { return nil }
+        let days = daysAgo(before)
+        let when = days == 0 ? "today" : days == 1 ? "yesterday" : "\(days) days ago"
+        return "\(before.dayLabel ?? "A session") was \(when). Start anyway?"
     }
 }

@@ -60,6 +60,11 @@ final class MesoBlock {
 
     var style: ScheduleStyle { ScheduleStyle(rawValue: scheduleStyle ?? "") ?? .fixed }
 
+    /// The lifter's choice "No same body half on back-to-back days". nil = off. Read through `keepsHalvesApart`.
+    var noBackToBackHalves: Bool? = nil
+
+    var keepsHalvesApart: Bool { noBackToBackHalves == true }
+
     /// Sessions that belong to this meso
     @Relationship(deleteRule: .cascade) var sessions: [Session] = []
 
