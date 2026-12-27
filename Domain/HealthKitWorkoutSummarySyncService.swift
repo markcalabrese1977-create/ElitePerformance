@@ -7,12 +7,42 @@ import SwiftData
 /// whatever is already granted (see `HealthKitAuthorizationCoordinator`).
 protocol HealthKitDataSource {
     func workoutCandidates(from start: Date, to end: Date) async throws -> [HKWorkout]
-    func basalCalories(from start: Date, to end: Date) async throws -> Double
+    /// Every resting-energy sample that touches the interval, whole; `BasalEnergy` takes the part inside it.
+    func basalSamples(from start: Date, to end: Date) async throws -> [BasalEnergy.Sample]
     func heartRateStats(from start: Date, to end: Date) async throws -> (avg: Double, max: Double)
     func heartRateSamples(from start: Date, to end: Date) async throws -> [HKQuantitySample]
     func restingHeartRateAverage(endingAt end: Date, lookbackDays: Int) async throws -> Double?
     /// Throws when Health has no date of birth or access is denied.
     func dateOfBirthComponents() throws -> DateComponents
+}
+
+/// Resting energy for a workout: only the part of each sample that falls inside the workout counts. A sample reaching back to
+/// midnight adds its share of the workout's minutes, not the whole day so far.
+enum BasalEnergy {
+    struct Sample: Equatable {
+        /// Which app or device wrote it.
+        let source: String
+        let start: Date
+        let end: Date
+        let kilocalories: Double
+    }
+
+    /// Each sample is spread evenly over its own duration. Sources measure the same body, so at any moment only one counts (the
+    /// larger rate): a watch and an app covering the same minutes are not added together.
+    static func kilocalories(_ samples: [Sample], from: Date, to: Date) -> Double {
+        // An instant sample stands for one second, so it has a rate.
+        let spans = samples.map { (source: $0.source, start: $0.start, end: max($0.end, $0.start.addingTimeInterval(1)), kcal: $0.kilocalories) }
+        let cuts = Set(spans.flatMap { [$0.start, $0.end] }.map { min(max($0, from), to) } + [from, to]).sorted()
+        var total = 0.0
+        for (a, b) in zip(cuts, cuts.dropFirst()) {
+            var rate: [String: Double] = [:]
+            for s in spans where s.start <= a && s.end >= b {
+                rate[s.source, default: 0] += s.kcal / s.end.timeIntervalSince(s.start)
+            }
+            total += (rate.values.max() ?? 0) * b.timeIntervalSince(a)
+        }
+        return total
+    }
 }
 
 enum HealthKitWorkoutSummarySyncService {
@@ -46,8 +76,8 @@ enum HealthKitWorkoutSummarySyncService {
         func workoutCandidates(from start: Date, to end: Date) async throws -> [HKWorkout] {
             try await HealthKitWorkoutSummarySyncService.fetchWorkoutCandidates(from: start, to: end)
         }
-        func basalCalories(from start: Date, to end: Date) async throws -> Double {
-            try await HealthKitWorkoutSummarySyncService.sumBasalCalories(from: start, to: end)
+        func basalSamples(from start: Date, to end: Date) async throws -> [BasalEnergy.Sample] {
+            try await HealthKitWorkoutSummarySyncService.fetchBasalSamples(from: start, to: end)
         }
         func heartRateStats(from start: Date, to end: Date) async throws -> (avg: Double, max: Double) {
             try await HealthKitWorkoutSummarySyncService.heartRateStats(from: start, to: end)
@@ -179,7 +209,8 @@ enum HealthKitWorkoutSummarySyncService {
             session.hkActiveCalories = active
 
             // v1: “Total Calories” approximation (active + basal in interval)
-            let basal = try await source.basalCalories(from: workout.startDate, to: workout.endDate)
+            let basal = BasalEnergy.kilocalories(try await source.basalSamples(from: workout.startDate, to: workout.endDate),
+                                                 from: workout.startDate, to: workout.endDate)
             session.hkTotalCalories = active + basal
 
             // HR metrics
@@ -344,19 +375,18 @@ enum HealthKitWorkoutSummarySyncService {
         }
     }
 
-    private static func sumBasalCalories(from start: Date, to end: Date) async throws -> Double {
-        guard let type = HKQuantityType.quantityType(forIdentifier: .basalEnergyBurned) else { return 0 }
+    private static func fetchBasalSamples(from start: Date, to end: Date) async throws -> [BasalEnergy.Sample] {
+        guard let type = HKQuantityType.quantityType(forIdentifier: .basalEnergyBurned) else { return [] }
         let predicate = HKQuery.predicateForSamples(withStart: start, end: end, options: [])
 
         return try await withCheckedThrowingContinuation { continuation in
-            let query = HKStatisticsQuery(
-                quantityType: type,
-                quantitySamplePredicate: predicate,
-                options: .cumulativeSum
-            ) { _, result, error in
+            let query = HKSampleQuery(sampleType: type, predicate: predicate, limit: HKObjectQueryNoLimit, sortDescriptors: nil) { _, samples, error in
                 if let error { return continuation.resume(throwing: error) }
-                let kcal = result?.sumQuantity()?.doubleValue(for: .kilocalorie()) ?? 0
-                continuation.resume(returning: kcal)
+                let found = (samples as? [HKQuantitySample]) ?? []
+                continuation.resume(returning: found.map {
+                    BasalEnergy.Sample(source: $0.sourceRevision.source.bundleIdentifier, start: $0.startDate, end: $0.endDate,
+                                       kilocalories: $0.quantity.doubleValue(for: .kilocalorie()))
+                })
             }
             store.execute(query)
         }

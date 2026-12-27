@@ -38,7 +38,11 @@ private final class FakeSource: HealthKitDataSource {
         self.workouts = workouts; self.samples = samples; self.restingHR = restingHR; self.birth = birth
     }
     func workoutCandidates(from start: Date, to end: Date) async throws -> [HKWorkout] { calls.append("workouts"); return workouts }
-    func basalCalories(from start: Date, to end: Date) async throws -> Double { calls.append("basal"); return 120 }
+    var basal: [BasalEnergy.Sample]?
+    func basalSamples(from start: Date, to end: Date) async throws -> [BasalEnergy.Sample] {
+        calls.append("basal")
+        return basal ?? [BasalEnergy.Sample(source: "watch", start: start, end: end, kilocalories: 120)]
+    }
     func heartRateStats(from start: Date, to end: Date) async throws -> (avg: Double, max: Double) { calls.append("stats"); return (130, 150) }
     func heartRateSamples(from start: Date, to end: Date) async throws -> [HKQuantitySample] { calls.append("samples"); return samples }
     func restingHeartRateAverage(endingAt end: Date, lookbackDays: Int) async throws -> Double? { calls.append("rhr"); return restingHR }
@@ -256,5 +260,52 @@ final class HealthKitSyncWithoutAuthorizationTests: XCTestCase {
         }
         XCTAssertGreaterThan(scanned, 50)
         XCTAssertEqual(offenders, [], "HealthKit authorization may only be requested by HealthKitAuthorizationCoordinator")
+    }
+}
+
+// MARK: - Resting energy
+
+@MainActor
+final class BasalEnergyTests: XCTestCase {
+
+    private let midnight = Date(timeIntervalSince1970: 1_790_000_000)
+    private func at(_ hours: Double) -> Date { midnight.addingTimeInterval(hours * 3600) }
+    private func sample(_ source: String, _ from: Double, _ to: Double, _ kcal: Double) -> BasalEnergy.Sample {
+        BasalEnergy.Sample(source: source, start: at(from), end: at(to), kilocalories: kcal)
+    }
+    private func total(_ samples: [BasalEnergy.Sample]) -> Double {
+        BasalEnergy.kilocalories(samples, from: at(14), to: at(14.5))
+    }
+
+    /// Midnight to mid-afternoon at 75 an hour: a half-hour workout gets half an hour of it, not fifteen hours.
+    func test_aSampleReachingBackToMidnight_countsOnlyTheWorkoutsShare() {
+        XCTAssertEqual(total([sample("app", 0, 15, 1125)]), 37.5, accuracy: 0.001)
+    }
+
+    func test_insideCountsWhole_outsideNotAtAll_andAnEdgeInPart() {
+        XCTAssertEqual(total([sample("watch", 14.1, 14.2, 8)]), 8, accuracy: 0.001)
+        XCTAssertEqual(total([sample("watch", 12, 13, 80), sample("watch", 15, 16, 80)]), 0, accuracy: 0.001)
+        XCTAssertEqual(total([sample("watch", 13.5, 14.25, 60)]), 20, accuracy: 0.001)
+        XCTAssertEqual(total([sample("watch", 14, 14.25, 20), sample("watch", 14.25, 14.5, 20)]), 40, accuracy: 0.001)
+        XCTAssertEqual(total([sample("watch", 14.2, 14.2, 3)]), 3, accuracy: 0.001)
+    }
+
+    func test_twoSourcesOverTheSameMinutes_areNotAddedTogether() {
+        XCTAssertEqual(total([sample("watch", 14, 14.5, 40), sample("app", 0, 15, 1125)]), 40, accuracy: 0.001)
+        // One covers the first half only: the other fills the rest.
+        XCTAssertEqual(total([sample("watch", 14, 14.25, 30), sample("app", 0, 15, 1125)]), 30 + 18.75, accuracy: 0.001)
+    }
+
+    func test_theSyncStoresTheWorkoutsShare() async throws {
+        let schema = Schema([Session.self, SessionItem.self, SetLog.self, MesoBlock.self, UserProfile.self, User.self, CustomExercise.self])
+        let container = try ModelContainer(for: schema, configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none))
+        let ctx = ModelContext(container)
+        let session = Session(date: at(14.6), status: .completed, weekIndex: 1, dayLabel: "Push", items: [])
+        session.completedAt = at(14.6)
+        ctx.insert(session)
+        let source = FakeSource(workouts: [HKWorkout(activityType: .traditionalStrengthTraining, start: at(14), end: at(14.5))], samples: [])
+        source.basal = [sample("app", 0, 15, 1125)]
+        await HealthKitWorkoutSummarySyncService.syncForCompletedSession(session, in: ctx, source: source)
+        XCTAssertEqual(session.hkTotalCalories, 37.5, accuracy: 0.001)
     }
 }
