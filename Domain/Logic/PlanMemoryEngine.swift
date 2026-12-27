@@ -99,7 +99,7 @@ struct PlanMemoryEngine {
                 profile: profile
             )
 
-            guard let targetItem = Self.nextTargetItem(
+            guard let targetItem = Self.writableTarget(
                 for: sourceItem,
                 after: session,
                 in: targetable
@@ -480,6 +480,19 @@ struct PlanMemoryEngine {
 
     // MARK: - Canonical target resolution
 
+    /// Where carry-forward may WRITE `sourceItem`'s result: the next session in line, and only when nobody has started it (not
+    /// finished, no logged or skipped set). A started one is not passed over for a later one: then nothing is written.
+    static func writableTarget(for sourceItem: SessionItem, after session: Session, in sessions: [Session]) -> SessionItem? {
+        guard let item = nextTargetItem(for: sourceItem, after: session, in: sessions, includingStarted: true),
+              let target = sessions.first(where: { $0.items.contains { $0 === item } }), takesCarryForward(target) else { return nil }
+        return item
+    }
+
+    /// Nobody has started it: not finished, no logged or skipped set.
+    static func takesCarryForward(_ session: Session) -> Bool {
+        session.status != .completed && !SessionEditSafety.hasLoggedData(session)
+    }
+
     /// The materialized session item this exercise's result carries into.
     ///
     /// PER-LETTER ANCHORING. A wave letter is a WEEK property here (the
@@ -542,9 +555,10 @@ struct PlanMemoryEngine {
     /// The same applies when the finished session is itself an added one, which has no place in the program's order.
     /// A skipped session is never one of them, in either style: nobody will train what is written there.
     /// `counting`: a skipped session to read as if it were not (what the chain was before the skip).
-    static func sessionsAfter(_ session: Session, in sessions: [Session], counting: Session? = nil) -> [Session] {
+    static func sessionsAfter(_ session: Session, in sessions: [Session], counting: Session? = nil,
+                              includingStarted: Bool = false) -> [Session] {
         func skipped(_ s: Session) -> Bool { s.skippedAt != nil && s !== counting }
-        func unstarted(_ s: Session) -> Bool { !skipped(s) && SessionEditSafety.isSafeToModify(s) }
+        func unstarted(_ s: Session) -> Bool { !skipped(s) && (includingStarted || SessionEditSafety.isSafeToModify(s)) }
         let ordered = sessions.sorted { $0.date < $1.date }
         guard let index = ordered.firstIndex(where: { $0.persistentModelID == session.persistentModelID }) else { return [] }
         let byDate = ordered.suffix(from: index + 1).filter { !skipped($0) }
@@ -565,7 +579,8 @@ struct PlanMemoryEngine {
         for sourceItem: SessionItem,
         after session: Session,
         in sessions: [Session],
-        counting: Session? = nil
+        counting: Session? = nil,
+        includingStarted: Bool = false
     ) -> SessionItem? {
         // Canonical exerciseId matching (never raw) — mirrors the hardened coaching
         // path (LoadProjectionService, lastKnownLoad). Raw `==` misses/mismatches
@@ -573,7 +588,7 @@ struct PlanMemoryEngine {
         // (the D5-class risk). canonicalExerciseId is a pure String->String resolver,
         // so no customExercises context is needed here.
         let canonicalId = ExerciseCatalog.canonicalExerciseId(for: sourceItem.exerciseId)
-        let future = sessionsAfter(session, in: sessions, counting: counting)
+        let future = sessionsAfter(session, in: sessions, counting: counting, includingStarted: includingStarted)
 
         func matchingItem(in candidate: Session) -> SessionItem? {
             candidate.items.first(where: {

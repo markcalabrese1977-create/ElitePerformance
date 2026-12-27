@@ -7785,3 +7785,76 @@ final class LastWorkingLoadTests: XCTestCase {
         XCTAssertEqual(lastLoad(ctx), 200)
     }
 }
+
+// MARK: - Carry-forward writes only to a session nobody has started
+
+final class CarryForwardStartedTargetTests: XCTestCase {
+
+    private func context() throws -> ModelContext {
+        ModelContext(try ModelContainer(
+            for: Schema([Session.self, SessionItem.self, SetLog.self, MesoBlock.self, UserProfile.self, User.self, CustomExercise.self]),
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none)))
+    }
+    private func day(_ n: Int) -> Date { Calendar.current.date(byAdding: .day, value: n, to: Calendar.current.startOfDay(for: Date()))! }
+
+    /// Week `week` of one day. The source is lifted at 100; a later week has no load yet, so carry-forward would write one.
+    private func week(_ ctx: ModelContext, _ block: MesoBlock, _ week: Int, _ status: SessionStatus, source: Bool = false) -> Session {
+        let i = SessionItem(order: 1, exerciseId: "bench_press", targetReps: 8, targetSets: 3, targetRIR: 2, suggestedLoad: source ? 100 : 0)
+        if source { i.plannedLoadsBySet = [100, 100, 100]; i.actualReps = [8, 8, 8]; i.actualLoads = [100, 100, 100] }
+        let s = Session(date: day(week * 7 - 21), status: status, weekIndex: week, dayLabel: "Upper A", items: [i])
+        s.programIndex = 0
+        s.meso = block
+        ctx.insert(s)
+        return s
+    }
+
+    private func block(_ ctx: ModelContext, flexible: Bool) -> MesoBlock {
+        let b = MesoBlock(name: "Mine", startDate: day(-21), status: .active, totalWeeks: 6)
+        if flexible { b.scheduleStyle = ScheduleStyle.flexible.rawValue }
+        ctx.insert(b)
+        return b
+    }
+
+    private func replay(_ ctx: ModelContext, _ source: Session) throws {
+        try ctx.save()
+        PlanMemoryEngine(context: ctx).carryForwardPlans(from: source, adoptBaseline: false, regulateVolume: false)
+    }
+
+    private func loads(_ s: Session) -> Double { s.items[0].suggestedLoad }
+
+    private func check(_ flexible: Bool, _ start: (SessionItem, Session) -> Void, file: StaticString = #filePath, line: UInt = #line) throws {
+        let ctx = try context()
+        let b = block(ctx, flexible: flexible)
+        let source = week(ctx, b, 1, .completed, source: true)
+        let next = week(ctx, b, 2, .planned)
+        let later = week(ctx, b, 3, .planned)
+        start(next.items[0], next)
+        try replay(ctx, source)
+        XCTAssertEqual(loads(next), 0, "nothing is written onto a started session", file: file, line: line)
+        XCTAssertEqual(loads(later), 0, "nor past it", file: file, line: line)
+    }
+
+    private func finished(_ i: SessionItem, _ s: Session) { s.status = .completed; i.actualReps = [8, 8, 8]; i.actualLoads = [90, 90, 90] }
+    private func oneSetLogged(_ i: SessionItem, _ s: Session) { s.status = .inProgress; i.actualReps = [8]; i.actualLoads = [90] }
+    private func oneSetSkipped(_ i: SessionItem, _ s: Session) {
+        i.restPausePatternsBySet = [SessionEditSafety.skipMarker]; i.setFeedbackBySet = [SetFeedback.fatigue.rawValue]
+    }
+
+    func test_fixed_aFinishedNextSession_isNotWritten() throws { try check(false, finished) }
+    func test_fixed_aNextSessionWithALoggedSet_isNotWritten() throws { try check(false, oneSetLogged) }
+    func test_fixed_aNextSessionWithASkippedSet_isNotWritten() throws { try check(false, oneSetSkipped) }
+    func test_flexible_aFinishedNextSession_isNotWritten() throws { try check(true, finished) }
+    func test_flexible_aNextSessionWithALoggedSet_isNotWritten() throws { try check(true, oneSetLogged) }
+    func test_flexible_aNextSessionWithASkippedSet_isNotWritten() throws { try check(true, oneSetSkipped) }
+
+    func test_anUnstartedNextSession_isStillWritten() throws {
+        for flexible in [false, true] {
+            let ctx = try context()
+            let b = block(ctx, flexible: flexible)
+            let source = week(ctx, b, 1, .completed, source: true)
+            let next = week(ctx, b, 2, .planned)
+            try replay(ctx, source)
+            XCTAssertGreaterThan(loads(next), 0)
+        }
+    }
+}

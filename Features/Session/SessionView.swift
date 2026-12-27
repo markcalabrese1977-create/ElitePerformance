@@ -2053,7 +2053,7 @@ final class SessionScreenViewModel: ObservableObject {
                     // identical to PlanMemoryEngine's write. Falls back to the current
                     // item when no future session is materialized (the write-back
                     // no-ops then too, so there is nothing to disagree with).
-                    let recResolvedTarget = PlanMemoryEngine.nextTargetItem(
+                    let recResolvedTarget = PlanMemoryEngine.writableTarget(
                         for: matchingItem,
                         after: session,
                         in: allSessionsForRec
@@ -2066,7 +2066,12 @@ final class SessionScreenViewModel: ObservableObject {
                     // the message says its plan stays as set instead of promising a number. An
                     // EMPTY target is seeded regardless of planEdited, so it still reads .exists.
                     let recCarryForwardTarget: CoachingEngine.CarryForwardTarget = {
-                        guard let target = recResolvedTarget else { return session.isAddedByLifter ? .endOfAddedSession : .endOfChain }
+                        guard let target = recResolvedTarget else {
+                            if PlanMemoryEngine.nextTargetItem(for: matchingItem, after: session, in: allSessionsForRec, includingStarted: true) != nil {
+                                return .nextStarted
+                            }
+                            return session.isAddedByLifter ? .endOfAddedSession : .endOfChain
+                        }
                         let hasPlan = target.suggestedLoad != 0 || target.plannedLoadsBySet.contains { $0 != 0 }
                         return target.planEdited && hasPlan ? .existsEdited : .exists
                     }()
@@ -2864,9 +2869,10 @@ final class SessionScreenViewModel: ObservableObject {
             var ending: String?
             if !session.countsAsPerformance {
                 ending = CoachingEngine.shortItemReducedEnding
-            } else if let target = PlanMemoryEngine.nextTargetItem(for: item, after: session, in: all) {
-                let targetSession = all.first { s in s.items.contains { $0 === target } }
-                guard targetSession?.status == .planned else { continue }
+            } else if let target = PlanMemoryEngine.nextTargetItem(for: item, after: session, in: all, includingStarted: true) {
+                // Once the next one is started the note stays as it was: nothing more is written there.
+                guard let next = all.first(where: { s in s.items.contains { $0 === target } }), PlanMemoryEngine.takesCarryForward(next)
+                else { continue }
                 ending = CoachingEngine.shortItemEnding(source: item, target: target, unit: loadUnit)
             }
             guard let note = exercises[i].shortItemNote(ending: ending) else { continue }
