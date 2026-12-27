@@ -7938,3 +7938,58 @@ final class LoggedSetFloorTests: XCTestCase {
         XCTAssertEqual(i.actualReps.filter { $0 > 0 }.count, 5)
     }
 }
+
+// MARK: - A line that counts the sets follows the set count
+
+final class SetCountNoteTests: XCTestCase {
+
+    /// Three back-offs of which two are logged, and a logged top set: the note the session screen saved.
+    private func world(tops: Int, reps: [Int], note: String) throws -> (ModelContext, Session, SessionItem) {
+        let ctx = ModelContext(try ModelContainer(
+            for: Schema([Session.self, SessionItem.self, SetLog.self, MesoBlock.self, UserProfile.self, User.self, CustomExercise.self]),
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none)))
+        let i = SessionItem(order: 1, exerciseId: "bench_press", targetReps: 8, targetSets: 3, targetRIR: 2, suggestedLoad: 100)
+        i.plannedRepsBySet = Array(repeating: 8, count: 3 + tops)
+        i.plannedLoadsBySet = Array(repeating: 100, count: 3 + tops)
+        i.plannedRIRsBySet = Array(repeating: 2, count: 3 + tops)
+        i.actualReps = reps
+        i.actualLoads = reps.map { $0 > 0 ? 100 : 0 }
+        if tops > 0 { i.setRolesBySet = SessionItem.roles(backOffs: 3, tops: tops) }
+        i.coachNote = note
+        let session = Session(date: Date(), status: .inProgress, weekIndex: 1, items: [i])
+        ctx.insert(session)
+        try ctx.save()
+        return (ctx, session, i)
+    }
+
+    func test_theStepper_recountsTheBackOffLine() throws {
+        let (ctx, _, i) = try world(tops: 1, reps: [8, 8, 0, 6], note: "Top set: 100 x 6, needed 8 — hold. Back-offs: 2 of 3 logged.")
+        PlanStepperEdits.setSets(i, to: 2)
+        XCTAssertFalse(i.coachNote?.contains("2 of 3") ?? false, i.coachNote ?? "nil")
+        XCTAssertTrue(i.coachNote?.hasPrefix("Top set:") ?? false, i.coachNote ?? "nil")
+        _ = ctx
+    }
+
+    func test_theStepper_countingUp_namesTheNewCount() throws {
+        let (ctx, _, i) = try world(tops: 0, reps: [8, 8, 0], note: "2 of 3 planned sets logged.")
+        PlanStepperEdits.setSets(i, to: 4)
+        XCTAssertEqual(i.coachNote, "2 of 4 planned sets logged.")
+        _ = ctx
+    }
+
+    func test_addSet_recountsTheLine_onTheScreenAndTheItem() throws {
+        let (ctx, session, i) = try world(tops: 0, reps: [8, 8, 0], note: "2 of 3 planned sets logged.")
+        let vm = SessionScreenViewModel(session: session)
+        vm.refreshFromSession()
+        vm.addSet(toExerciseID: vm.exercises[0].id, context: ctx)
+        XCTAssertEqual(vm.exercises[0].coachMessage, "2 of 4 planned sets logged.")
+        XCTAssertEqual(i.coachNote, "2 of 4 planned sets logged.")
+    }
+
+    func test_aLineThatCountsNothing_isLeft() throws {
+        let (ctx, _, i) = try world(tops: 0, reps: [8, 8, 0], note: "Load is up. Own it.")
+        PlanStepperEdits.setSets(i, to: 2)
+        XCTAssertEqual(i.coachNote, "Load is up. Own it.")
+        _ = ctx
+    }
+}

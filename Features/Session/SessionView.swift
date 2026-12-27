@@ -2027,103 +2027,8 @@ final class SessionScreenViewModel: ObservableObject {
                         ? set.dropSets.map { $0.serialized(unit: loadUnit) }.joined(separator: ",")
                         : ""
 
-                    // Size the bump with the SAME inputs the write-back path
-                    // (PlanMemoryEngine) uses, so the "increase earned → X" message
-                    // equals the value written to the next session's plan. Previously
-                    // this call omitted minLoadIncrement (falling to a base-scaled +5)
-                    // and the project() data, while the write-back passed the profile's
-                    // step (e.g. 2.5) + e1rm floor — two paths, two numbers.
-                    let allSessionsForRec = (try? context.fetch(FetchDescriptor<Session>())) ?? []
-                    let recProfile = try? context.fetch(FetchDescriptor<UserProfile>()).first
-                    let recUnit = recProfile?.loadUnit ?? .lb
-                    let recLoadIncrement = UserProfile.loadStep(for: matchingItem.exerciseId, profile: recProfile, unit: recUnit)
-                    let recCustomExercises = (try? context.fetch(FetchDescriptor<CustomExercise>())) ?? []
-                    // The lifter-level "ratings not informative" mark, the same one the write-back reads, so the line and the plan agree.
-                    let recRatingsUninformative = CoachingEngine.lifterRatingsUninformative(asOf: session, allSessions: allSessionsForRec, policy: .shipped)
-                    let cleanCount = LoadProjectionService.consecutiveCleanCount(
-                        exerciseId: matchingItem.exerciseId,
-                        waveRaw: matchingItem.waveRaw,
-                        repMin: matchingItem.repMin ?? matchingItem.targetReps,
-                        allSessions: allSessionsForRec,
-                        referenceDate: Self.clock(),
-                        ratingsUninformative: recRatingsUninformative
-                    )
-                    // Project the SAME next session the write-back writes to, so the
-                    // message's floor/peak/lastKnownLoad come from the TARGET wave —
-                    // identical to PlanMemoryEngine's write. Falls back to the current
-                    // item when no future session is materialized (the write-back
-                    // no-ops then too, so there is nothing to disagree with).
-                    let recResolvedTarget = PlanMemoryEngine.writableTarget(
-                        for: matchingItem,
-                        after: session,
-                        in: allSessionsForRec
-                    )
-                    let recTargetItem = recResolvedTarget ?? matchingItem
-                    // Tell CoachingEngine whether a target actually exists, so the
-                    // message can name the week the load lands in — and say nothing
-                    // numeric when this is the last session of its wave in the block.
-                    // An edited, already-planned target is never written (propagate path), so
-                    // the message says its plan stays as set instead of promising a number. An
-                    // EMPTY target is seeded regardless of planEdited, so it still reads .exists.
-                    let recCarryForwardTarget: CoachingEngine.CarryForwardTarget = {
-                        guard let target = recResolvedTarget else {
-                            if PlanMemoryEngine.nextTargetItem(for: matchingItem, after: session, in: allSessionsForRec, includingStarted: true) != nil {
-                                return .nextStarted
-                            }
-                            return session.isAddedByLifter ? .endOfAddedSession : .endOfChain
-                        }
-                        let hasPlan = target.suggestedLoad != 0 || target.plannedLoadsBySet.contains { $0 != 0 }
-                        return target.planEdited && hasPlan ? .existsEdited : .exists
-                    }()
-                    let recProjection = LoadProjectionService.project(
-                        exerciseId: recTargetItem.exerciseId,
-                        targetReps: recTargetItem.targetReps,
-                        targetRIR: recTargetItem.targetRIR,
-                        repMin: recTargetItem.repMin ?? recTargetItem.targetReps,
-                        repMax: recTargetItem.repMax ?? recTargetItem.targetReps,
-                        currentWaveRaw: recTargetItem.waveRaw,
-                        allSessions: allSessionsForRec,
-                        activeMesoSessionIDs: LoadProjectionService.activeMesoSessionIDs(from: context, now: Self.clock()),
-                        loadIncrement: recLoadIncrement,
-                        unit: recUnit,
-                        referenceDate: Self.clock(),
-                        bodyWeight: recProfile?.bodyWeight,
-                        customExercises: recCustomExercises,
-                        ratingsUninformative: recRatingsUninformative
-                    )
-                    if !session.countsAsPerformance {
-                        exercise.coachMessage = ReducedSession.coachLine
-                    } else if let recommendation = CoachingEngine.recommend(
-                        for: matchingItem,
-                        minLoadIncrement: recLoadIncrement,
-                        unit: recUnit,
-                        mesoPhase: session.mesoPhase,
-                        consecutiveCleanCount: cleanCount,
-                        e1rmFloorLoad: recProjection?.e1rmFloorLoad,
-                        peakE1RM: recProjection?.peakE1RM,
-                        lastKnownLoad: recProjection?.lastLoad,
-                        carryForwardTarget: recCarryForwardTarget,
-                        priorExposureWasRIRHold: CoachingEngine.priorExposureWasRIRHold(for: matchingItem, in: session, allSessions: allSessionsForRec),
-                        ratingsUninformative: recRatingsUninformative,
-                        isProgressionExempt: UserProfile.isProgressionExempt(
-                            exerciseId: matchingItem.exerciseId,
-                            profile: recProfile
-                        ),
-                        loadCap: CoachingEngine.LoadCap.resolve(
-                            for: matchingItem, in: session, allSessions: allSessionsForRec,
-                            profile: recProfile, customExercises: recCustomExercises
-                        ),
-                        landing: recResolvedTarget.flatMap {
-                            PlanMemoryEngine.landing(for: matchingItem, in: session, target: $0, allSessions: allSessionsForRec)
-                        },
-                        loadBase: UserProfile.loadBase(for: matchingItem.exerciseId, profile: recProfile)
-                    ) {
-                        exercise.coachMessage = recommendation.message
-                    } else {
-                        // No load coach line (a bodyweight lift has no load): its line is about reps.
-                        exercise.coachMessage = BodyweightCoachLine.message(
-                            for: matchingItem, in: session, allSessions: allSessionsForRec, customExercises: recCustomExercises) ?? ""
-                    }
+                    exercise.coachMessage = Self.coachLine(for: matchingItem, in: session, context: context)
+
                 }
             }
 
@@ -2375,9 +2280,129 @@ final class SessionScreenViewModel: ObservableObject {
 
         exercises[exerciseIdx] = exercise
         persist(using: context)
+        // The count changed: a line that counts the sets is rebuilt from the saved item.
+        if let item = Self.sessionItem(for: exercise, in: session) {
+            Self.recountNote(of: item, in: session, context: context)
+            exercises[exerciseIdx].coachMessage = item.coachNote ?? ""
+            persist(using: context)
+        }
     }
     
     // MARK: - Swap Logic
+
+    /// The coach's line for one exercise as its item stands: what logging a set shows, and what a change of its set count recomputes.
+    static func coachLine(for matchingItem: SessionItem, in session: Session, context: ModelContext) -> String {
+        // Size the bump with the SAME inputs the write-back path
+        // (PlanMemoryEngine) uses, so the "increase earned → X" message
+        // equals the value written to the next session's plan. Previously
+        // this call omitted minLoadIncrement (falling to a base-scaled +5)
+        // and the project() data, while the write-back passed the profile's
+        // step (e.g. 2.5) + e1rm floor — two paths, two numbers.
+        let allSessionsForRec = (try? context.fetch(FetchDescriptor<Session>())) ?? []
+        let recProfile = try? context.fetch(FetchDescriptor<UserProfile>()).first
+        let recUnit = recProfile?.loadUnit ?? .lb
+        let recLoadIncrement = UserProfile.loadStep(for: matchingItem.exerciseId, profile: recProfile, unit: recUnit)
+        let recCustomExercises = (try? context.fetch(FetchDescriptor<CustomExercise>())) ?? []
+        // The lifter-level "ratings not informative" mark, the same one the write-back reads, so the line and the plan agree.
+        let recRatingsUninformative = CoachingEngine.lifterRatingsUninformative(asOf: session, allSessions: allSessionsForRec, policy: .shipped)
+        let cleanCount = LoadProjectionService.consecutiveCleanCount(
+            exerciseId: matchingItem.exerciseId,
+            waveRaw: matchingItem.waveRaw,
+            repMin: matchingItem.repMin ?? matchingItem.targetReps,
+            allSessions: allSessionsForRec,
+            referenceDate: Self.clock(),
+            ratingsUninformative: recRatingsUninformative
+        )
+        // Project the SAME next session the write-back writes to, so the
+        // message's floor/peak/lastKnownLoad come from the TARGET wave —
+        // identical to PlanMemoryEngine's write. Falls back to the current
+        // item when no future session is materialized (the write-back
+        // no-ops then too, so there is nothing to disagree with).
+        let recResolvedTarget = PlanMemoryEngine.writableTarget(
+            for: matchingItem,
+            after: session,
+            in: allSessionsForRec
+        )
+        let recTargetItem = recResolvedTarget ?? matchingItem
+        // Tell CoachingEngine whether a target actually exists, so the
+        // message can name the week the load lands in — and say nothing
+        // numeric when this is the last session of its wave in the block.
+        // An edited, already-planned target is never written (propagate path), so
+        // the message says its plan stays as set instead of promising a number. An
+        // EMPTY target is seeded regardless of planEdited, so it still reads .exists.
+        let recCarryForwardTarget: CoachingEngine.CarryForwardTarget = {
+            guard let target = recResolvedTarget else {
+                if PlanMemoryEngine.nextTargetItem(for: matchingItem, after: session, in: allSessionsForRec, includingStarted: true) != nil {
+                    return .nextStarted
+                }
+                return session.isAddedByLifter ? .endOfAddedSession : .endOfChain
+            }
+            let hasPlan = target.suggestedLoad != 0 || target.plannedLoadsBySet.contains { $0 != 0 }
+            return target.planEdited && hasPlan ? .existsEdited : .exists
+        }()
+        let recProjection = LoadProjectionService.project(
+            exerciseId: recTargetItem.exerciseId,
+            targetReps: recTargetItem.targetReps,
+            targetRIR: recTargetItem.targetRIR,
+            repMin: recTargetItem.repMin ?? recTargetItem.targetReps,
+            repMax: recTargetItem.repMax ?? recTargetItem.targetReps,
+            currentWaveRaw: recTargetItem.waveRaw,
+            allSessions: allSessionsForRec,
+            activeMesoSessionIDs: LoadProjectionService.activeMesoSessionIDs(from: context, now: Self.clock()),
+            loadIncrement: recLoadIncrement,
+            unit: recUnit,
+            referenceDate: Self.clock(),
+            bodyWeight: recProfile?.bodyWeight,
+            customExercises: recCustomExercises,
+            ratingsUninformative: recRatingsUninformative
+        )
+        if !session.countsAsPerformance {
+            return ReducedSession.coachLine
+        } else if let recommendation = CoachingEngine.recommend(
+            for: matchingItem,
+            minLoadIncrement: recLoadIncrement,
+            unit: recUnit,
+            mesoPhase: session.mesoPhase,
+            consecutiveCleanCount: cleanCount,
+            e1rmFloorLoad: recProjection?.e1rmFloorLoad,
+            peakE1RM: recProjection?.peakE1RM,
+            lastKnownLoad: recProjection?.lastLoad,
+            carryForwardTarget: recCarryForwardTarget,
+            priorExposureWasRIRHold: CoachingEngine.priorExposureWasRIRHold(for: matchingItem, in: session, allSessions: allSessionsForRec),
+            ratingsUninformative: recRatingsUninformative,
+            isProgressionExempt: UserProfile.isProgressionExempt(
+                exerciseId: matchingItem.exerciseId,
+                profile: recProfile
+            ),
+            loadCap: CoachingEngine.LoadCap.resolve(
+                for: matchingItem, in: session, allSessions: allSessionsForRec,
+                profile: recProfile, customExercises: recCustomExercises
+            ),
+            landing: recResolvedTarget.flatMap {
+                PlanMemoryEngine.landing(for: matchingItem, in: session, target: $0, allSessions: allSessionsForRec)
+            },
+            loadBase: UserProfile.loadBase(for: matchingItem.exerciseId, profile: recProfile)
+        ) {
+            return recommendation.message
+        } else {
+            // No load coach line (a bodyweight lift has no load): its line is about reps.
+            return BodyweightCoachLine.message(
+                for: matchingItem, in: session, allSessions: allSessionsForRec, customExercises: recCustomExercises) ?? ""
+        }
+    }
+
+    /// A line that counts the logged sets against the planned ones ("Back-offs: 2 of 3 logged.", "3 sets in. Finish the session."):
+    /// it goes out of date when the set count changes.
+    static func countsLoggedSets(_ note: String) -> Bool {
+        !note.hasPrefix("ℹ️") && note.range(of: #"\d+ of \d+ (planned sets )?logged\.|\d+ sets in\. Finish the session\."#, options: .regularExpression) != nil
+    }
+
+    /// After a set-count change: a line that counts the sets is rebuilt from the item as it now stands. Any other line is left.
+    static func recountNote(of item: SessionItem, in session: Session, context: ModelContext) {
+        guard session.status != .completed, let note = item.coachNote, countsLoggedSets(note) else { return }
+        let line = coachLine(for: item, in: session, context: context)
+        item.coachNote = line.isEmpty ? nil : line
+    }
 
     /// The SwiftData item behind a UI row, by identity. Nil when the row has no item yet.
     static func sessionItem(for exercise: UISessionExercise, in session: Session) -> SessionItem? {

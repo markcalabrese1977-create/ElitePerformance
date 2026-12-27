@@ -26,6 +26,11 @@ enum PlanStepperEdits {
             item.seedNewPlannedSets(from: old)   // a new set copies the set before it
         }
         widenSetBand(item, toInclude: value)
+        // The coach's line may count the sets ("Back-offs: 2 of 3 logged."): rebuild it for the new count.
+        if let context = item.modelContext,
+           let session = (try? context.fetch(FetchDescriptor<Session>()))?.first(where: { $0.items.contains { $0 === item } }) {
+            SessionScreenViewModel.recountNote(of: item, in: session, context: context)
+        }
     }
 
     /// RIR stepper: the lifter picked one number, so the displayed range collapses to it as well. A hand-set RIR.
