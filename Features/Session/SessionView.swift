@@ -367,6 +367,12 @@ struct SessionView: View {
             Button("Start anyway") { asked.log() }
             Button("Cancel", role: .cancel) { }
         }
+        .alert(LogRefusalText.title, isPresented: Binding(get: { viewModel.logRefusal != nil }, set: { if !$0 { viewModel.logRefusal = nil } }),
+               presenting: viewModel.logRefusal) { _ in
+            Button("OK", role: .cancel) { }
+        } message: { reason in
+            Text(reason)
+        }
         .alert(NothingLoggedText.title, isPresented: $showNothingLogged) {
             Button(NothingLoggedText.skip, role: .destructive) {
                 do {
@@ -1664,6 +1670,13 @@ private struct SessionSetRowView: View {
 /// Sheet to pick a replacement exercise from the catalog.
 /// Shows "recommended" (same primary muscle group) first, then all others.
 /// The question Finish asks when no set was logged.
+/// Why Log stored nothing.
+enum LogRefusalText {
+    static let title = "Set not logged"
+    static let noLoad = "Enter a load first. Type 0 if you did it with no weight."
+    static let noReps = "Enter the reps first."
+}
+
 enum NothingLoggedText {
     static let title = "Nothing was logged. Skip this session?"
     /// Every Skip confirmation says this: Finish and Today with nothing logged, and Skip on a missed session (Today, Program).
@@ -1796,6 +1809,8 @@ final class SessionScreenViewModel: ObservableObject {
     @Published var title: String
     @Published var subtitle: String
     @Published var exercises: [UISessionExercise]
+    /// Why the last Log or Save stored nothing (shown as an alert). Log never does nothing silently.
+    @Published var logRefusal: String?
     /// The lifter's unit. Every load in this model is stored lb; only the text fields are in this unit.
     var loadUnit: LoadUnit = .lb
 
@@ -1880,8 +1895,23 @@ final class SessionScreenViewModel: ObservableObject {
     /// The question to ask before this set is logged; nil when there is none, or when the row has no reps to log.
     func startQuestion(exerciseID: UUID, setIndex: Int, context: ModelContext) -> String? {
         guard let set = exercises.first(where: { $0.id == exerciseID })?.sets.first(where: { $0.index == setIndex }),
-              let reps = Int(set.actualRepsText.trimmingCharacters(in: .whitespacesAndNewlines)), reps > 0 else { return nil }
+              refusal(for: set) == nil else { return nil }
         return BlockReschedule.startQuestion(for: session, context: context, now: Self.clock())
+    }
+
+    /// Why this row cannot be logged as it stands; nil when it can.
+    private func refusal(for set: UISessionSet) -> String? {
+        let typedLoad = LoadInput.storedLb(from: set.actualLoadText, unit: loadUnit, currentStoredLb: set.actualLoad ?? set.plannedLoad)
+        // A planned working set with no planned load and an empty Load field waits for a load: a 0 is never logged by default.
+        if set.requiresLoadEntry, typedLoad == nil, set.actualLoad == nil, set.plannedLoad <= 0 { return LogRefusalText.noLoad }
+        guard let reps = Int(set.actualRepsText.trimmingCharacters(in: .whitespacesAndNewlines)), reps > 0 else { return LogRefusalText.noReps }
+        return nil
+    }
+
+    /// Bodyweight as the card shows it: the saved custom exercise decides, not the copy kept in UserDefaults.
+    private static func isBodyweight(_ exerciseId: String, in session: Session) -> Bool {
+        let custom = (try? session.modelContext?.fetch(FetchDescriptor<CustomExercise>())) ?? []
+        return ExerciseCatalog.isBodyweight(exerciseId: exerciseId, customExercises: custom)
     }
 
     func handleSetLogged(
@@ -1905,8 +1935,10 @@ final class SessionScreenViewModel: ObservableObject {
                                             currentStoredLb: set.actualLoad ?? set.plannedLoad)
         let parsedReps = Int(set.actualRepsText.trimmingCharacters(in: .whitespacesAndNewlines))
 
-        // A planned working set with no planned load and an empty Load field waits for a load: a 0 is never logged by default.
-        if set.requiresLoadEntry, parsedLoad == nil, set.actualLoad == nil, set.plannedLoad <= 0 { return }
+        if let reason = refusal(for: set) {
+            logRefusal = reason
+            return
+        }
 
         if let reps = parsedReps, reps > 0 {
             let loadToStore: Double = {
@@ -2342,7 +2374,7 @@ final class SessionScreenViewModel: ObservableObject {
             exercise.sets[i].dropSets = []
 
             // a swap to a bodyweight lift never waits for a load
-            exercise.sets[i].requiresLoadEntry = exercise.sets[i].requiresLoadEntry && !ExerciseCatalog.isBodyweight(exerciseId: catalogExercise.id)
+            exercise.sets[i].requiresLoadEntry = exercise.sets[i].requiresLoadEntry && !Self.isBodyweight(catalogExercise.id, in: session)
 
             // text fields shown in the UI
             exercise.sets[i].plannedLoadText = "0"
@@ -3193,7 +3225,11 @@ extension SessionScreenViewModel {
         // Legacy items may predate SessionItem.id; the UI rows key on it, so backfill (saved with the next persist).
         for item in items where item.id == nil { item.id = UUID() }
 
+        // The saved records, read once: whether a row waits for a load is decided by them, as on the card.
+        let customExercises = session.modelContext.flatMap { try? $0.fetch(FetchDescriptor<CustomExercise>()) } ?? []
+
         let exercises: [UISessionExercise] = items.map { item in
+            let isBodyweight = ExerciseCatalog.isBodyweight(exerciseId: item.exerciseId, customExercises: customExercises)
             let catalogExercise = ExerciseCatalog.all.first(where: { $0.id == item.exerciseId })
             let name = {
                 if let snapshot = item.exerciseNameSnapshot?
@@ -3346,7 +3382,8 @@ extension SessionScreenViewModel {
                                         pumpRating: pumpRating,
                                         isTop: isTop,
                                         unit: unit,
-                                        emptyLoadWhenUnplanned: isPlannedWorkingSet && !ExerciseCatalog.isBodyweight(exerciseId: item.exerciseId)
+                                        emptyLoadWhenUnplanned: isPlannedWorkingSet && !isBodyweight,
+                                        isBodyweight: isBodyweight
                                     )
                 if uiSet.isOpen {
                     // Switches an earlier build stored on a set it never logged are drafts too.
@@ -3720,7 +3757,8 @@ struct UISessionSet: Identifiable {
         pumpRating: PumpRating = .none,
         isTop: Bool = false,
         unit: LoadUnit = .lb,
-        emptyLoadWhenUnplanned: Bool = false
+        emptyLoadWhenUnplanned: Bool = false,
+        isBodyweight: Bool? = nil
     ) {
         self.unit = unit
         self.requiresLoadEntry = emptyLoadWhenUnplanned
@@ -3750,7 +3788,7 @@ struct UISessionSet: Identifiable {
         
         if let actualLoad {
             self.actualLoadText = LoadFormatter(unit: unit).oneDecimal(actualLoad)
-        } else if ExerciseCatalog.isBodyweight(exerciseId: exerciseId) {
+        } else if isBodyweight ?? ExerciseCatalog.isBodyweight(exerciseId: exerciseId) {
             // BW: no external load entered = bodyweight-only. Store 0 so effectiveLoad() returns bodyweight at read time.
             // LANDMINE: weighted-BW (belt plate) support, when built, must seed the added-weight value here instead of 0.
             self.actualLoadText = "0"
