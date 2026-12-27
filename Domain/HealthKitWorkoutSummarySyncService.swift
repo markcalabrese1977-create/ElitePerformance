@@ -7,6 +7,8 @@ import SwiftData
 /// whatever is already granted (see `HealthKitAuthorizationCoordinator`).
 protocol HealthKitDataSource {
     func workoutCandidates(from start: Date, to end: Date) async throws -> [HKWorkout]
+    /// The one workout with this id, or nil if Health no longer has it.
+    func workout(id: UUID) async throws -> HKWorkout?
     /// Every resting-energy sample that touches the interval, whole; `BasalEnergy` takes the part inside it.
     func basalSamples(from start: Date, to end: Date) async throws -> [BasalEnergy.Sample]
     func heartRateStats(from start: Date, to end: Date) async throws -> (avg: Double, max: Double)
@@ -113,6 +115,9 @@ enum HealthKitWorkoutSummarySyncService {
         func workoutCandidates(from start: Date, to end: Date) async throws -> [HKWorkout] {
             try await HealthKitWorkoutSummarySyncService.fetchWorkoutCandidates(from: start, to: end)
         }
+        func workout(id: UUID) async throws -> HKWorkout? {
+            try await HealthKitWorkoutSummarySyncService.fetchWorkout(id: id)
+        }
         func basalSamples(from start: Date, to end: Date) async throws -> [BasalEnergy.Sample] {
             try await HealthKitWorkoutSummarySyncService.fetchBasalSamples(from: start, to: end)
         }
@@ -146,17 +151,9 @@ enum HealthKitWorkoutSummarySyncService {
             // foreground moment with nothing presented.
             print("ℹ️ HK sync: using existing grants (authorization is not requested here)")
 
-            // TEMP: Force recompute so existing sessions pick up the new HRR zone model.
-            // TODO: store a zone-model version on Session once we add user-configurable settings.
-            let forceRecomputeZones = true
-
-            let hasPrettyHRAlready =
-                !session.hkHeartRateSeriesBPM.isEmpty &&
-                (session.hkZone1Seconds + session.hkZone2Seconds + session.hkZone3Seconds +
-                 session.hkZone4Seconds + session.hkZone5Seconds) > 0
-
-            if session.hkWorkoutUUID != nil && hasPrettyHRAlready && !forceRecomputeZones {
-                print("ℹ️ HK workout already linked + HR analysis present; skipping.")
+            // A linked session keeps its link: a save, a second Complete or the launch auto-finish only fills in recovery.
+            if session.hkWorkoutUUID != nil {
+                await refreshRecovery(session, in: context, source: source)
                 return
             }
 
@@ -178,22 +175,22 @@ enum HealthKitWorkoutSummarySyncService {
 
             print("✅ HK match: \(workout.workoutActivityType) start=\(workout.startDate) end=\(workout.endDate)")
 
-            // Core workout fields
-            session.hkWorkoutUUID = workout.uuid.uuidString
-            session.hkWorkoutStart = workout.startDate
-            session.hkWorkoutEnd = workout.endDate
-            session.hkDuration = workout.duration
-
             let active = workout.totalEnergyBurned?.doubleValue(for: .kilocalorie()) ?? 0
-            session.hkActiveCalories = active
 
             // v1: “Total Calories” approximation (active + basal in interval)
             let basal = BasalEnergy.kilocalories(try await source.basalSamples(from: workout.startDate, to: workout.endDate),
                                                  from: workout.startDate, to: workout.endDate)
-            session.hkTotalCalories = active + basal
 
             // HR metrics
             let (avgHR, maxHR) = try await source.heartRateStats(from: workout.startDate, to: workout.endDate)
+
+            // Core workout fields, written together: a linked session is never matched again, so none is left half-filled.
+            session.hkWorkoutUUID = workout.uuid.uuidString
+            session.hkWorkoutStart = workout.startDate
+            session.hkWorkoutEnd = workout.endDate
+            session.hkDuration = workout.duration
+            session.hkActiveCalories = active
+            session.hkTotalCalories = active + basal
             session.hkAvgHeartRate = avgHR
             session.hkMaxHeartRate = maxHR
 
@@ -212,6 +209,51 @@ enum HealthKitWorkoutSummarySyncService {
             print("✅ HK workout summary synced to Session")
         } catch {
             print("⚠️ HK sync failed: \(error)")
+        }
+    }
+
+    // MARK: - Recovery
+
+    static let recoveryLength: TimeInterval = 120
+
+    /// Heart rate over the two minutes after a workout ended; nil with fewer than two readings.
+    private static func recoverySeries(after end: Date, source: HealthKitDataSource) async throws -> (series: [Double], step: Double)? {
+        let until = end.addingTimeInterval(recoveryLength)
+        let samples = try await source.heartRateSamples(from: end, to: until)
+        guard samples.count >= 2 else { return nil }
+        let (series, step) = downsampleHRSeries(samples: samples, start: end, end: until, maxPoints: 24)
+        return (series, step)
+    }
+
+    /// Fill the recovery heart rate of an already linked session, only while it is empty. The link, calories, zones and graph are
+    /// never touched.
+    @MainActor
+    static func refreshRecovery(_ session: Session, in context: ModelContext, now: Date = Date(),
+                                source: HealthKitDataSource = LiveDataSource()) async {
+        guard session.hkPostWorkoutHeartRateBPM.isEmpty, let id = session.hkWorkoutUUID.flatMap(UUID.init(uuidString:)) else { return }
+        do {
+            guard let workout = try await source.workout(id: id),
+                  // Before the two minutes are over the series would be kept short for good.
+                  now >= workout.endDate.addingTimeInterval(recoveryLength),
+                  let post = try await recoverySeries(after: workout.endDate, source: source),
+                  session.hkPostWorkoutHeartRateBPM.isEmpty else { return }
+            session.hkPostWorkoutHeartRateBPM = post.series
+            session.hkPostWorkoutHeartRateStepSeconds = post.step
+            try context.save()
+            print("✅ HK recovery heart rate filled in")
+        } catch {
+            print("⚠️ HK recovery refresh failed: \(error)")
+        }
+    }
+
+    private static func fetchWorkout(id: UUID) async throws -> HKWorkout? {
+        try await withCheckedThrowingContinuation { continuation in
+            let query = HKSampleQuery(sampleType: HKObjectType.workoutType(), predicate: HKQuery.predicateForObject(with: id),
+                                      limit: 1, sortDescriptors: nil) { _, samples, error in
+                if let error { return continuation.resume(throwing: error) }
+                continuation.resume(returning: (samples as? [HKWorkout])?.first)
+            }
+            store.execute(query)
         }
     }
 
@@ -363,14 +405,9 @@ enum HealthKitWorkoutSummarySyncService {
             }
 
             // Post-workout HR (first 2 minutes after end)
-            let postStart = workoutEnd
-            let postEnd = workoutEnd.addingTimeInterval(120)
-
-            let postSamples = try await source.heartRateSamples(from: postStart, to: postEnd)
-            if postSamples.count >= 2 {
-                let (postSeries, postStep) = downsampleHRSeries(samples: postSamples, start: postStart, end: postEnd, maxPoints: 24)
-                session.hkPostWorkoutHeartRateBPM = postSeries
-                session.hkPostWorkoutHeartRateStepSeconds = postStep
+            if let post = try await recoverySeries(after: workoutEnd, source: source) {
+                session.hkPostWorkoutHeartRateBPM = post.series
+                session.hkPostWorkoutHeartRateStepSeconds = post.step
             } else {
                 session.hkPostWorkoutHeartRateBPM = []
                 session.hkPostWorkoutHeartRateStepSeconds = 0
