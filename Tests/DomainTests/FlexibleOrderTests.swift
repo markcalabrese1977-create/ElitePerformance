@@ -2099,6 +2099,25 @@ final class UndoSkipPlanTests: SkipHandForwardTestCase {
         XCTAssertEqual(plan(b.first, b, day: 18)?.date, cal.date(byAdding: .day, value: 4, to: had), "Dec 18")
     }
 
+    /// Fixed days: a day in the waiting block's time is not offered, and nothing changes.
+    func test_fixed_aDayInTheNextBlocksTime_isRefused() throws {
+        let (b, _) = try written()
+        let had = b.first.date
+        try skip(b.first, b)
+        b.second.date = had
+        let start = try XCTUnwrap(cal.date(byAdding: .day, value: 1, to: had))
+        let next = MesoBlock(name: "Next", startDate: start, status: .draft, totalWeeks: 4)
+        b.ctx.insert(next)
+        session(b.ctx, next, start, item())                       // a block with no sessions is not waiting
+        try b.ctx.save()
+        let p = try XCTUnwrap(plan(b.first, b))
+        XCTAssertNotNil(p.blockedByNextStart)
+        XCTAssertEqual(UndoSkipText.title(p), "Can't undo this skip")
+        XCTAssertFalse(try undo(b.first, b))
+        XCTAssertNotNil(b.first.skippedAt)
+        XCTAssertEqual(b.first.date, had)
+    }
+
     func test_aSkipMarkItClearedStaysCleared_andAPainMarkStays() throws {
         let (b, _) = try written()
         done(b.first.items[0], reps: nil)
