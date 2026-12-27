@@ -1818,3 +1818,43 @@ final class TodayWaitingLineScreenTests: BlockRescheduleTestCase {
         try await until("the line") { self.element("Next is waiting: 1 session left in your current block.", in: window) != nil }
     }
 }
+
+/// A screen that stays up while a load deletes sessions it listed.
+@MainActor
+final class DeletedSessionScreenTests: BlockRescheduleTestCase {
+    private var sandbox: DefaultsSandbox!
+    override func setUp() { super.setUp(); sandbox = DefaultsSandbox() }
+    override func tearDown() { sandbox.restore(); super.tearDown() }
+
+    private func world() throws -> (ModelContext, MesoBlock) {
+        _ = try context()
+        let ctx = keep.last!.mainContext
+        let b = block(ctx, start: at(12, 7)); b.scheduleStyle = ScheduleStyle.flexible.rawValue
+        for (n, day) in [14, 21, 28].enumerated() { session(ctx, b, at(12, day, 12), week: n + 1, item(100)).programIndex = n + 1 }
+        try ctx.save()
+        return (ctx, b)
+    }
+
+    /// Shows `screen`, loads maintenance underneath it and lets it redraw. A screen that reads a deleted session stops the app.
+    private func loadUnder<V: View>(_ screen: (ModelContext, MesoBlock) -> V) async throws {
+        let (ctx, b) = try world()
+        let window = try show(screen(ctx, b).modelContainer(keep.last!))
+        defer { window.isHidden = true }
+        try await Task.sleep(nanoseconds: 700_000_000)
+        try MaintenanceProgramSeeder.seed(from: b, trainingWeekdays: [2, 6], totalWeeks: 1, startDate: at(12, 25), context: ctx)
+        try await Task.sleep(nanoseconds: 1_500_000_000)
+        XCTAssertEqual(try ctx.fetch(FetchDescriptor<Session>()).filter { $0.meso === b }.count, 0, "the load deleted them")
+    }
+
+    func test_today_survivesTheLoad() async throws { try await loadUnder { _, _ in TodayTabView() } }
+    func test_program_survivesTheLoad() async throws { try await loadUnder { _, _ in NavigationStack { ProgramPlanView() } } }
+    func test_analytics_survivesTheLoad() async throws { try await loadUnder { _, _ in AnalyticsView() } }
+    func test_history_survivesTheLoad() async throws { try await loadUnder { _, _ in HistoryView() } }
+    func test_mesoSummary_survivesTheLoad() async throws { try await loadUnder { _, b in MesoSummaryView(meso: b, onNextBlock: { _ in }) } }
+    func test_anOpenSessionScreen_survivesTheLoad() async throws {
+        try await loadUnder { _, b in NavigationStack { SessionView(session: ProgramOrder.listed(b.sessions)[0]) } }
+    }
+    func test_anOpenDayEditor_survivesTheLoad() async throws {
+        try await loadUnder { _, b in NavigationStack { ProgramDayDetailView(session: ProgramOrder.listed(b.sessions)[0]) } }
+    }
+}

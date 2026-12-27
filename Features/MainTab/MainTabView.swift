@@ -161,9 +161,7 @@ struct TodayTabView: View {
                     Section(header: Text("Upcoming")) {
                         ForEach(upcomingSessions) { session in
                             NavigationLink {
-                                SessionView(
-                                    viewModel: SessionScreenViewModel(session: session)
-                                )
+                                SessionView(session: session)
                             } label: {
                                 SessionSummaryRow(session: session, scheduled: TodaySessions.isScheduled(session))
                             }
@@ -382,9 +380,7 @@ struct TodaySessionCard: View {
                 Spacer()
                 if mode == .start {
                     NavigationLink {
-                        SessionView(
-                            viewModel: SessionScreenViewModel(session: session)
-                        )
+                        SessionView(session: session)
                     } label: {
                         Text("Start Session")
                             .font(.headline)
@@ -393,9 +389,7 @@ struct TodaySessionCard: View {
                     .buttonStyle(.borderedProminent)
                 } else {
                     NavigationLink {
-                        SessionView(
-                            viewModel: SessionScreenViewModel(session: session)
-                        )
+                        SessionView(session: session)
                     } label: {
                         Text("View Session")
                             .font(.headline)
