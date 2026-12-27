@@ -45,6 +45,43 @@ enum BasalEnergy {
     }
 }
 
+/// Which Health workout may be attached to a session without being asked for: one that happened during it.
+enum WorkoutMatch {
+    struct Candidate: Equatable {
+        let start: Date
+        let end: Date
+        /// 2 traditional strength training, 1 functional, 0 anything else.
+        let strength: Int
+    }
+
+    /// For a session with no recorded start: how far from completion a workout may end.
+    static let nearCompletion: TimeInterval = 15 * 60
+
+    /// The time a workout has to touch. From the first logged set to completion; with no recorded start (or one that isn't before
+    /// completion), the minutes either side of completion. nil with no completion: nothing to match against.
+    static func window(startedAt: Date?, completedAt: Date?) -> (start: Date, end: Date, hasStart: Bool)? {
+        guard let completedAt else { return nil }
+        if let startedAt, startedAt < completedAt { return (startedAt, completedAt, true) }
+        return (completedAt.addingTimeInterval(-nearCompletion), completedAt.addingTimeInterval(nearCompletion), false)
+    }
+
+    /// The candidate to attach: with a start, the workout must overlap the session; without one, it must contain completion or end
+    /// within `nearCompletion` of it. Several: the longest overlap, then strength training, then the earlier. None: nil.
+    static func best(_ candidates: [Candidate], startedAt: Date?, completedAt: Date?) -> Int? {
+        guard let completedAt, let w = window(startedAt: startedAt, completedAt: completedAt) else { return nil }
+        func overlap(_ c: Candidate) -> Int { Int(min(c.end, w.end).timeIntervalSince(max(c.start, w.start)).rounded()) }
+        let qualifying = candidates.indices.filter { i in
+            let c = candidates[i]
+            if w.hasStart { return overlap(c) > 0 }
+            return (c.start <= completedAt && c.end >= completedAt) || abs(c.end.timeIntervalSince(completedAt)) <= nearCompletion
+        }
+        return qualifying.max { a, b in
+            let x = candidates[a], y = candidates[b]
+            return (overlap(x), x.strength, y.start) < (overlap(y), y.strength, x.start)
+        }
+    }
+}
+
 enum HealthKitWorkoutSummarySyncService {
 
     private static let store = HKHealthStore()
@@ -95,11 +132,8 @@ enum HealthKitWorkoutSummarySyncService {
 
     // MARK: - Public API
 
-    /// Pull metrics for the most likely workout for this session date.
-    /// Bulletproof behavior:
-    /// - If session.completedAt is missing (common when logging later), we fall back to a full-day search.
-    /// - If multiple workouts exist, we score candidates and pick the best.
-    /// - We use a non-strict predicate so workouts that overlap the window are still returned.
+    /// Attach the workout that happened during this session (`WorkoutMatch`) and pull its metrics; attach nothing otherwise.
+    /// The query is non-strict, so a workout that only partly overlaps the window is still returned.
     @MainActor
     static func syncForCompletedSession(
         _ session: Session,
@@ -126,78 +160,23 @@ enum HealthKitWorkoutSummarySyncService {
                 return
             }
 
-            let cal = Calendar.current
-
-            // If completedAt exists, use it as a precise anchor. Otherwise use the session day.
-            // ✅ Anchor logic
-            // If completedAt exists, use it.
-            // If not, anchor to MIDDAY of the session date (prevents “midnight anchor” rejecting real workouts).
-            let sessionDayStart = cal.startOfDay(for: session.date)
-            let sessionDayEnd = cal.date(byAdding: .day, value: 1, to: sessionDayStart) ?? sessionDayStart.addingTimeInterval(86400)
-
-            let anchor: Date
-            if let completed = session.completedAt {
-                anchor = completed
-            } else {
-                anchor = cal.date(byAdding: .hour, value: 12, to: sessionDayStart)
-                    ?? sessionDayStart.addingTimeInterval(12 * 3600)
-            }
-
-            // Day window should be based on the session day, not the anchor day.
-            let dayStart = sessionDayStart
-            let dayEnd = sessionDayEnd
-
-            // Build search strategy:
-            // 1) If completedAt exists -> narrow ±6h
-            // 2) Always -> day window (the key fix for "yesterday workout logged today")
-            // 3) Fallback -> broad ±24h
-            var windows: [(label: String, start: Date, end: Date)] = []
-
-            if session.completedAt != nil {
-                let start = cal.date(byAdding: .hour, value: -6, to: anchor) ?? anchor.addingTimeInterval(-6 * 3600)
-                let end = cal.date(byAdding: .hour, value: 6, to: anchor) ?? anchor.addingTimeInterval(6 * 3600)
-                windows.append(("narrow", start, end))
-            }
-
-            windows.append(("day", dayStart, dayEnd))
-
-            let broadStart = cal.date(byAdding: .hour, value: -24, to: anchor) ?? anchor.addingTimeInterval(-24 * 3600)
-            let broadEnd = cal.date(byAdding: .hour, value: 24, to: anchor) ?? anchor.addingTimeInterval(24 * 3600)
-            windows.append(("broad", broadStart, broadEnd))
-
-            var chosen: HKWorkout? = nil
-            var chosenFrom: String = ""
-            var lastCounts: [String: Int] = [:]
-
-            for w in windows {
-                let list = try await source.workoutCandidates(from: w.start, to: w.end)
-                print("🔎 HK candidates [\(w.label)] = \(list.count)")
-                for wk in list {
-                    let type = wk.workoutActivityType.rawValue
-                    let minutes = wk.duration / 60.0
-                    let source = wk.sourceRevision.source.name
-                    print("   • type=\(type) start=\(wk.startDate) end=\(wk.endDate) min=\(String(format: "%.1f", minutes)) source=\(source)")
-                }
-                lastCounts[w.label] = list.count
-
-                if let best = pickBestWorkout(
-                    from: list,
-                    anchor: anchor,
-                    dayStart: dayStart,
-                    dayEnd: dayEnd
-                ) {
-                    chosen = best
-                    chosenFrom = w.label
-                    break
-                }
-            }
-
-            guard let workout = chosen else {
-                print("ℹ️ No matching workout found. Counts: \(lastCounts)")
+            guard let window = WorkoutMatch.window(startedAt: session.startedAt, completedAt: session.completedAt) else {
+                print("ℹ️ HK sync: the session has no completion time; nothing is attached.")
                 return
             }
+            let list = try await source.workoutCandidates(from: window.start, to: window.end)
+            print("🔎 HK candidates = \(list.count)")
+            for wk in list {
+                print("   • type=\(wk.workoutActivityType.rawValue) start=\(wk.startDate) end=\(wk.endDate) min=\(String(format: "%.1f", wk.duration / 60)) source=\(wk.sourceRevision.source.name)")
+            }
+            let candidates = list.map { WorkoutMatch.Candidate(start: $0.startDate, end: $0.endDate, strength: strength($0.workoutActivityType)) }
+            guard let chosen = WorkoutMatch.best(candidates, startedAt: session.startedAt, completedAt: session.completedAt) else {
+                print("ℹ️ No matching workout found.")
+                return
+            }
+            let workout = list[chosen]
 
-            print("✅ HK match: \(workout.workoutActivityType) [\(chosenFrom)] start=\(workout.startDate) end=\(workout.endDate)")
+            print("✅ HK match: \(workout.workoutActivityType) start=\(workout.startDate) end=\(workout.endDate)")
 
             // Core workout fields
             session.hkWorkoutUUID = workout.uuid.uuidString
@@ -260,77 +239,12 @@ enum HealthKitWorkoutSummarySyncService {
         }
     }
 
-    private static func pickBestWorkout(
-        from workouts: [HKWorkout],
-        anchor: Date,
-        dayStart: Date,
-        dayEnd: Date
-    ) -> HKWorkout? {
-
-        guard !workouts.isEmpty else { return nil }
-
-        // Prefer strength workouts, but don’t fail hard if user logged as “Other”.
-        // We score and pick the best overall candidate.
-        func typeScore(_ type: HKWorkoutActivityType) -> Double {
-            switch type {
-            case .traditionalStrengthTraining: return 120
-            case .functionalStrengthTraining: return 100
-            default: return 20
-            }
+    private static func strength(_ type: HKWorkoutActivityType) -> Int {
+        switch type {
+        case .traditionalStrengthTraining: return 2
+        case .functionalStrengthTraining: return 1
+        default: return 0
         }
-
-        func inSameDay(_ d: Date) -> Bool {
-            d >= dayStart && d < dayEnd
-        }
-
-        func clamp(_ x: Double, _ lo: Double, _ hi: Double) -> Double {
-            min(hi, max(lo, x))
-        }
-
-        // Compute best by score
-        var best: (workout: HKWorkout, score: Double)? = nil
-
-        for w in workouts {
-            let start = w.startDate
-            let end = w.endDate
-
-            // Distance to anchor (seconds)
-            let dist = abs(start.timeIntervalSince(anchor))
-
-            // Basic features
-            let tScore = typeScore(w.workoutActivityType)
-            let dayScore: Double = inSameDay(start) ? 40.0 : 0.0
-
-            // Longer workouts are more likely the real lift vs a 2-min accidental
-            let durationMinutes = w.duration / 60.0
-            let durationScore = clamp(durationMinutes, 0, 30) // cap at +30
-
-            // Penalize distance (0 penalty within ~30 min, then grows)
-            let distHours = dist / 3600.0
-            let distPenalty = clamp(distHours * 12, 0, 120) // max -120
-
-            // Overlap bonus if it overlaps the session day window
-            let overlapsDay = (start < dayEnd) && (end > dayStart)
-            let overlapScore: Double = overlapsDay ? 25.0 : 0.0
-
-            // Total
-            let score = tScore + dayScore + durationScore + overlapScore - distPenalty
-
-            if let cur = best {
-                if score > cur.score {
-                    best = (w, score)
-                }
-            } else {
-                best = (w, score)
-            }
-        }
-
-        // If we found a very low score across the board, still return nil (prevents linking random workouts)
-        guard let chosen = best, chosen.score >= 35 else {
-            return nil
-        }
-
-        return chosen.workout
     }
 
     // MARK: - Heart Rate Stats / Calories

@@ -309,3 +309,55 @@ final class BasalEnergyTests: XCTestCase {
         XCTAssertEqual(session.hkTotalCalories, 37.5, accuracy: 0.001)
     }
 }
+
+// MARK: - Which workout is attached
+
+@MainActor
+final class WorkoutMatchTests: XCTestCase {
+
+    private let noon = Date(timeIntervalSince1970: 1_790_000_000)
+    private func at(_ minutes: Double) -> Date { noon.addingTimeInterval(minutes * 60) }
+    private func workout(_ from: Double, _ to: Double, _ strength: Int = 0) -> WorkoutMatch.Candidate {
+        WorkoutMatch.Candidate(start: at(from), end: at(to), strength: strength)
+    }
+    /// A session from minute 0 to minute 45.
+    private func lifted(_ c: [WorkoutMatch.Candidate]) -> Int? { WorkoutMatch.best(c, startedAt: at(0), completedAt: at(45)) }
+    private func unstamped(_ c: [WorkoutMatch.Candidate]) -> Int? { WorkoutMatch.best(c, startedAt: nil, completedAt: at(45)) }
+
+    func test_aWorkoutOutsideTheSession_isNotAttached() {
+        XCTAssertNil(lifted([workout(-30, -5, 2)]), "ended before the first set")
+        XCTAssertNil(lifted([workout(50, 70, 2)]), "started after completion")
+        XCTAssertEqual(lifted([workout(-30, 1)]), 0, "any overlap counts")
+        XCTAssertNil(lifted([]))
+    }
+
+    func test_longestOverlapWins_thenStrengthTraining() {
+        XCTAssertEqual(lifted([workout(-30, 10, 2), workout(5, 45, 0)]), 1)
+        XCTAssertEqual(lifted([workout(-5, 50, 0), workout(-2, 47, 2), workout(-1, 46, 1)]), 1, "all cover the session: strength")
+    }
+
+    func test_withNoStart_itMustContainCompletion_orEndWithinFifteenMinutes() {
+        XCTAssertEqual(unstamped([workout(-60, 90)]), 0)
+        XCTAssertEqual(unstamped([workout(0, 30)]), 0, "ended 15 minutes before")
+        XCTAssertEqual(unstamped([workout(50, 60)]), 0, "ended 15 minutes after")
+        XCTAssertNil(unstamped([workout(0, 29)]))
+        XCTAssertNil(unstamped([workout(55, 70)]))
+        XCTAssertEqual(unstamped([workout(10, 40, 2), workout(10, 55, 0)]), 1, "more of the half hour around completion")
+    }
+
+    func test_withNoCompletion_nothingMatches() {
+        XCTAssertNil(WorkoutMatch.best([workout(0, 45, 2)], startedAt: at(0), completedAt: nil))
+    }
+
+    func test_theSyncAttachesNothingFromBeforeTheFirstSet() async throws {
+        let schema = Schema([Session.self, SessionItem.self, SetLog.self, MesoBlock.self, UserProfile.self, User.self, CustomExercise.self])
+        let container = try ModelContainer(for: schema, configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none))
+        let ctx = ModelContext(container)
+        let session = Session(date: at(45), status: .completed, weekIndex: 1, dayLabel: "Push", items: [])
+        session.startedAt = at(0); session.completedAt = at(45)
+        ctx.insert(session)
+        let walk = HKWorkout(activityType: .walking, start: at(-30), end: at(-5))
+        await HealthKitWorkoutSummarySyncService.syncForCompletedSession(session, in: ctx, source: FakeSource(workouts: [walk], samples: []))
+        XCTAssertNil(session.hkWorkoutUUID)
+    }
+}
