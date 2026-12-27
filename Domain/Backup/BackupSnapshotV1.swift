@@ -154,6 +154,8 @@ struct MesoBlockBackupDTO: Codable {
     var dayGaps: [Int]? = nil
     /// Added (Fixed days / Flexible). nil in old backups and for Fixed days never chosen.
     var scheduleStyle: String? = nil
+    /// Added (no same body half on back-to-back days). nil in old backups and when off.
+    var noBackToBackHalves: Bool? = nil
 }
 
 // MARK: - Session

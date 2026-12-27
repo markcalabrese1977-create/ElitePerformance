@@ -141,6 +141,7 @@ enum PopulatedStoreBuilder {
         active.scheduledDeload = true
         active.dayGaps = [3, 1, 1, 1, 1]
         active.scheduleStyle = ScheduleStyle.flexible.rawValue
+        active.noBackToBackHalves = true
         [archived, active, maintenance].forEach(ctx.insert)
 
         let completed = session(ctx, date: day(-50), status: .completed, week: 3, label: "Probe Push", meso: archived, items: [

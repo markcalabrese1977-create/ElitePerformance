@@ -1,5 +1,6 @@
 import XCTest
 import SwiftData
+import SwiftUI
 @testable import ElitePerformance
 
 /// `MesoBlock.scheduleStyle`: Fixed days (the default, and what an empty value means) or Flexible.
@@ -61,6 +62,91 @@ final class ScheduleStyleNextMesoTests: SkipSessionTestCase {
             let next = try XCTUnwrap(try ctx.fetch(FetchDescriptor<MesoBlock>()).first { $0.name == "Next" })
             XCTAssertEqual(next.scheduleStyle, raw)
         }
+    }
+}
+
+// MARK: - "No same body half on back-to-back days": the stored switch
+
+/// `MesoBlock.noBackToBackHalves`: nil is off.
+@MainActor
+final class BackToBackSwitchBackupTests: XCTestCase {
+
+    func test_theSwitchSurvivesARoundTrip_andAnOldBackupImportsAsOff() throws {
+        let source = ModelContext(try BackupTestSupport.makeContainer())
+        let off = MesoBlock(name: "off", startDate: Date(), status: .active), on = MesoBlock(name: "on", startDate: Date(), status: .active)
+        XCTAssertNil(off.noBackToBackHalves); XCTAssertFalse(off.keepsHalvesApart)
+        on.noBackToBackHalves = true
+        source.insert(off); source.insert(on); try source.save()
+        let url = try BackupTestSupport.exportFile(source)
+        defer { try? FileManager.default.removeItem(at: url) }
+        var root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        var blocks = try XCTUnwrap(root["mesoBlocks"] as? [[String: Any]])
+        XCTAssertEqual(blocks.compactMap { $0["noBackToBackHalves"] as? Bool }, [true], "an unset switch writes no key")
+
+        func restored(_ file: URL) throws -> [String: Bool?] {
+            let c = try BackupTestSupport.makeContainer()
+            _ = try BackupSnapshotImporter.importFullBackupJSON(from: file, modelContainer: c, applyingDeviceSideEffects: false)
+            return Dictionary(uniqueKeysWithValues: try ModelContext(c).fetch(FetchDescriptor<MesoBlock>()).map { ($0.name, $0.noBackToBackHalves) })
+        }
+        XCTAssertEqual(try restored(url), ["off": nil, "on": true])
+
+        for i in blocks.indices { blocks[i].removeValue(forKey: "noBackToBackHalves") }
+        root["mesoBlocks"] = blocks
+        let old = FileManager.default.temporaryDirectory.appendingPathComponent("ep_noswitch_\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: old) }
+        try JSONSerialization.data(withJSONObject: root).write(to: old)
+        XCTAssertEqual(try restored(old), ["off": nil, "on": nil])
+    }
+}
+
+@MainActor
+final class BackToBackSwitchScreenTests: BlockRescheduleTestCase {
+
+    func test_startNextMeso_copiesTheSwitch() throws {
+        for value in [nil, true] as [Bool?] {
+            let ctx = try context()
+            let old = block(ctx, start: at(9, 7)); old.noBackToBackHalves = value
+            let s = session(ctx, old, at(9, 7, 18), label: "Upper", item(), status: .completed)
+            s.programIndex = 1; done(s.items[0], reps: 8)
+            try ctx.save()
+            let plan = SessionItemEditService.planNextMeso(meso: old, name: "Next", startDate: at(9, 21), endOldMesoNow: true, context: ctx, now: at(9, 20, 9))
+            XCTAssertEqual(plan.refusals, [])
+            _ = try SessionItemEditService.startNextMeso(plan, in: ctx)
+            let next = try XCTUnwrap(try ctx.fetch(FetchDescriptor<MesoBlock>()).first { $0.name == "Next" })
+            XCTAssertEqual(next.noBackToBackHalves, value)
+        }
+    }
+
+    func test_changingOnlyTheSwitch_canBeConfirmed_andMovesNothing() throws {
+        let ctx = try context(); let (b, s) = program(ctx); try ctx.save()
+        let now = at(12, 11, 9), before = days(s)
+        XCTAssertFalse(BlockReschedule.planRestore(b, keepsHalvesApart: false, context: ctx, now: now).isApplicable, "off is what it is already")
+        let on = BlockReschedule.planRestore(b, keepsHalvesApart: true, context: ctx, now: now)
+        XCTAssertTrue(on.isApplicable); XCTAssertEqual(on.keepsHalvesApart, true)
+        XCTAssertEqual(RestoreRestDaysText.confirmTitle(on), "Back up and save the switch")
+        XCTAssertNil(b.noBackToBackHalves, "a preview writes nothing")
+        XCTAssertEqual(try BlockReschedule.apply(on, in: ctx), 0)
+        XCTAssertEqual(b.noBackToBackHalves, true); XCTAssertEqual(days(s), before)
+
+        let off = BlockReschedule.planRestore(b, keepsHalvesApart: false, context: ctx, now: now)
+        _ = try BlockReschedule.apply(off, in: ctx)
+        XCTAssertNil(b.noBackToBackHalves, "off is stored as empty")
+    }
+
+    func test_aFailedSave_putsTheSwitchBack() throws {
+        let ctx = try context(); let (b, _) = program(ctx); try ctx.save()
+        let p = BlockReschedule.planRestore(b, keepsHalvesApart: true, context: ctx, now: at(12, 11, 9))
+        XCTAssertThrowsError(try BlockReschedule.apply(p, in: ctx, hooks: .init(forceSaveFailure: true)))
+        XCTAssertNil(b.noBackToBackHalves)
+    }
+
+    func test_theScreen_hasTheSwitch_andItsLine() async throws {
+        let ctx = try context(); let (b, _) = program(ctx); try ctx.save()
+        pin(at(12, 11, 9))
+        let window = try show(RestoreRestDaysFlow(meso: b, onFinish: {}).modelContext(ctx))
+        defer { window.isHidden = true; window.rootViewController = nil }
+        try await until("the switch") { self.element(RestoreRestDaysText.switchTitle, in: window) != nil }
+        XCTAssertNotNil(element(RestoreRestDaysText.switchNote, in: window))
     }
 }
 

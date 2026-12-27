@@ -12,10 +12,11 @@ import SwiftData
 /// - A session the lifter added isn't part of the pattern and keeps its date. A day that is already taken is stepped over.
 extension BlockReschedule {
 
-    static func planRestore(_ meso: MesoBlock, gaps edited: [Int]? = nil, context: ModelContext, now: Date = Date(), calendar: Calendar = .current) -> Plan {
+    static func planRestore(_ meso: MesoBlock, gaps edited: [Int]? = nil, keepsHalvesApart apart: Bool? = nil, context: ModelContext, now: Date = Date(), calendar: Calendar = .current) -> Plan {
         func result(_ moves: [Move], _ r: Refusal?) -> Plan {
-            var p = plan(.restore(meso, gaps: edited), meso, moves, refusal: r, context: context, now: now, calendar: calendar)
+            var p = plan(.restore(meso, gaps: edited, keepsHalvesApart: apart), meso, moves, refusal: r, context: context, now: now, calendar: calendar)
             if let edited, edited != meso.dayGaps { p.pattern = edited }
+            if let apart, apart != meso.keepsHalvesApart { p.keepsHalvesApart = apart }
             return p
         }
         let today = calendar.startOfDay(for: now)

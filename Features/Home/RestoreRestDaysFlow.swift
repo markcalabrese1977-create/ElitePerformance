@@ -4,7 +4,9 @@ import SwiftData
 /// Text for the "Restore rest days" screen. Pure, so the tests read the same strings the screen shows.
 enum RestoreRestDaysText {
     static let title = "Restore rest days"
-    static let footer = "Only dates and this rest pattern change: loads, weeks, exercises and logged work stay as they are. A backup is made first."
+    static let footer = "Only dates, this rest pattern and the switch above change: loads, weeks, exercises and logged work stay as they are. A backup is made first."
+    static let switchTitle = "No same body half on back-to-back days"
+    static let switchNote = "Counts two upper days, or two lower days, as too alike to train back to back. Your rest pattern changes only if you change it."
     static let nothingToChange = "Your sessions already have their rest days, so there's nothing to move."
 
     /// The menu item is there only for a block that knows its rest pattern.
@@ -45,6 +47,7 @@ enum RestoreRestDaysText {
             lines.append("Longest run of training days: \(run.days)\(now), \(day(run.first)) to \(day(run.last))")
         }
         if plan.pattern != nil { lines.append("The new rest pattern is saved to this block") }
+        if let apart = plan.keepsHalvesApart { lines.append("The switch is saved to this block as \(apart ? "on" : "off")") }
         return lines
     }
 
@@ -55,7 +58,8 @@ enum RestoreRestDaysText {
     }
 
     static func confirmTitle(_ plan: BlockReschedule.Plan) -> String {
-        plan.changes.isEmpty ? "Back up and save the pattern" : "Back up and move \(sessions(plan.changes.count))"
+        if !plan.changes.isEmpty { return "Back up and move \(sessions(plan.changes.count))" }
+        return plan.pattern == nil && plan.keepsHalvesApart != nil ? "Back up and save the switch" : "Back up and save the pattern"
     }
 
     static func refusalText(_ r: BlockReschedule.Refusal) -> String {
@@ -89,6 +93,8 @@ struct RestoreRestDaysFlow: View {
     @State private var plan: BlockReschedule.Plan?
     /// The pattern as edited here; the block keeps its own until the lifter confirms.
     @State private var gaps: [Int] = []
+    /// The switch as edited here, stored with the pattern on confirm.
+    @State private var keepsHalvesApart = false
     @State private var suggestion: RestPatternSuggestion.Suggestion?
     @State private var errorMessage: String?
     @StateObject private var seedGuard = SeedBackupGuard()
@@ -100,8 +106,9 @@ struct RestoreRestDaysFlow: View {
                 if let plan { preview(plan) }
                 if let errorMessage { Section { Text(errorMessage).foregroundStyle(.red).font(.callout) } }
             }
-            .onAppear { if plan == nil { gaps = meso.dayGaps ?? []; refresh() } }
+            .onAppear { if plan == nil { gaps = meso.dayGaps ?? []; keepsHalvesApart = meso.keepsHalvesApart; refresh() } }
             .onChange(of: gaps) { refresh() }
+            .onChange(of: keepsHalvesApart) { suggestion = nil; refresh() }
             .seedBackupGuard(seedGuard)
             .navigationTitle(RestoreRestDaysText.title)
             .navigationBarTitleDisplayMode(.inline)
@@ -143,6 +150,11 @@ struct RestoreRestDaysFlow: View {
         } footer: {
             Text(RestoreRestDaysText.editorFooter)
         }
+        Section {
+            Toggle(RestoreRestDaysText.switchTitle, isOn: $keepsHalvesApart)
+        } footer: {
+            Text(RestoreRestDaysText.switchNote)
+        }
         Section("The pattern") {
             Text(BlockReschedule.patternText(gaps: gaps, names: names))
             if let note = RestoreRestDaysText.weekdayNote(gaps) { Text(note).font(.callout).foregroundStyle(.orange) }
@@ -176,7 +188,9 @@ struct RestoreRestDaysFlow: View {
         }
     }
 
-    private func refresh() { plan = BlockReschedule.planRestore(meso, gaps: gaps.isEmpty ? nil : gaps, context: modelContext) }
+    private func refresh() {
+        plan = BlockReschedule.planRestore(meso, gaps: gaps.isEmpty ? nil : gaps, keepsHalvesApart: keepsHalvesApart, context: modelContext)
+    }
 
     /// A verified backup first; if it fails nothing is changed (see SeedBackupGuard).
     private func confirm(_ plan: BlockReschedule.Plan) {
