@@ -44,6 +44,7 @@ enum MaintenanceProgramSeeder {
             context.delete(session)
         }
         try context.save()
+        SessionItemEditService.pruneSkipRecords(in: context)
 
         let seenDayLabels = source.labels
         let dayRosters = source.rosters
@@ -158,6 +159,7 @@ enum MaintenanceProgramSeeder {
             context.delete(session)
         }
         try context.save()
+        SessionItemEditService.pruneSkipRecords(in: context)
 
         // 3) Materialize each day-slot once (week 1) purely to get the
         // exercise roster + title — maintenance uses the same prescription
@@ -445,6 +447,7 @@ enum MaintenanceProgramSeeder {
             context.delete(session)
         }
         try context.save()
+        SessionItemEditService.pruneSkipRecords(in: context)
 
         // Reset to the pre-extension length so extend() computes the new
         // totalWeeks as originalWeeks + additionalWeeks, rather than stacking

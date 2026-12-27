@@ -988,6 +988,36 @@ final class SkipHandForwardBackupTests: XCTestCase {
         }
     }
 
+    /// Every session of the block still to do, in both styles: skipped, then undone, the export is what it was.
+    private func skipThenUndoEverySession(_ env: String, file: StaticString = #filePath, line: UInt = #line) throws {
+        let export = at(2026, 12, 25, 20)
+        let c = try launch(env, at: export)
+        let ctx = ModelContext(c)
+        let meso = try XCTUnwrap(try ctx.fetch(FetchDescriptor<MesoBlock>()).first { $0.status == .active })
+        for style in ScheduleStyle.allCases {
+            meso.scheduleStyle = style.rawValue
+            try ctx.save()
+            let before = try BackupTestSupport.exportJSON(ctx) as NSDictionary
+            let open = meso.sessions.filter { $0.status == .planned && $0.skippedAt == nil && SessionEditSafety.isSafeToModify($0) }
+                .sorted(by: ProgramOrder.precedes)
+            var moved = 0, restored = 0, kept = 0, differ: [String] = []
+            for s in open {
+                try SessionItemEditService.skip(s, now: export, in: ctx)
+                let plan = try XCTUnwrap(SessionItemEditService.planUndoSkip(s, context: ctx, now: export))
+                if !plan.restores.isEmpty { moved += 1 }
+                restored += plan.restores.count; kept += plan.keeps.count
+                XCTAssertTrue(try SessionItemEditService.undoSkip(s, context: ctx, now: export))
+                if try BackupTestSupport.exportJSON(ctx) as NSDictionary != before { differ.append("\(s.dayLabel ?? "") \(s.date)") }
+            }
+            print("UNDO|\(env) \(style): \(open.count) sessions, \(moved) handed something on, \(restored) later sessions restored, \(kept) kept, \(differ.count) differ")
+            XCTAssertGreaterThan(moved, 0, "control: \(style)", file: file, line: line)
+            XCTAssertEqual(differ, [], "\(style)", file: file, line: line)
+        }
+    }
+
+    func test_mark_skipThenUndo_leavesTheExportAsItWas() throws { try skipThenUndoEverySession("EP_MARK_1225") }
+    func test_angela_skipThenUndo_leavesTheExportAsItWas() throws { try skipThenUndoEverySession("EP_ANGELA_1225") }
+
     func test_angela_skippingJan1_givesJan7TheCoachsLoads() throws {
         let c = try launch("EP_ANGELA_1225", at: at(2026, 12, 25, 20))
         let ctx = ModelContext(c)
@@ -1968,5 +1998,293 @@ final class MaintenanceDaysTests: XCTestCase {
         XCTAssertEqual(sessions.prefix(6).compactMap(\.dayLabel), ["Push A", "Legs A", "Pull A", "Push B", "Legs B", "Pull B"])
         XCTAssertEqual(sessions.count, 24)
         XCTAssertTrue(sessions.allSatisfy { !$0.items.isEmpty })
+    }
+}
+
+/// Undo skip: what the skip moved on is recorded beside the store, and put back only where nothing has touched it since.
+@MainActor
+final class UndoSkipTests: SkipHandForwardTestCase {
+
+    func test_skipRecordsWhatItHandedForward_inBothStyles() throws {
+        for style in ScheduleStyle.allCases {
+            let (b, coach) = try written(style)
+            let held = b.second.items[0].suggestedLoad
+            try skip(b.first, b)
+            let record = try XCTUnwrap(SessionItemEditService.skipRecord(of: b.first), "\(style)")
+            XCTAssertEqual(record.items.map(\.before.suggestedLoad), [held], "\(style)")
+            XCTAssertEqual(record.items.map(\.after.suggestedLoad), [coach], "\(style)")
+        }
+    }
+
+    func test_theNothingLoggedSkip_recordsItToo() throws {
+        let (b, coach) = try written()
+        try SessionItemEditService.skipUnlogged(b.first, now: at(12, 14, 9), in: b.ctx)
+        XCTAssertEqual(SessionItemEditService.skipRecord(of: b.first)?.items.map(\.after.suggestedLoad), [coach])
+    }
+}
+
+@MainActor
+final class UndoSkipPlanTests: SkipHandForwardTestCase {
+
+    private func export(_ b: Block) throws -> NSDictionary { try BackupTestSupport.exportJSON(b.ctx) as NSDictionary }
+
+    @discardableResult
+    private func undo(_ s: Session, _ b: Block, day: Int = 8) throws -> Bool {
+        try SessionItemEditService.undoSkip(s, context: b.ctx, now: at(12, day, 10))
+    }
+
+    private func plan(_ s: Session, _ b: Block, day: Int = 8) -> SessionItemEditService.UndoSkipPlan? {
+        SessionItemEditService.planUndoSkip(s, context: b.ctx, now: at(12, day, 10))
+    }
+
+    func test_skipThenUndo_leavesTheExportAsItWas_inBothStyles() throws {
+        for style in ScheduleStyle.allCases {
+            let (b, _) = try written(style)
+            let before = try export(b)
+            try skip(b.first, b)
+            XCTAssertNotEqual(try export(b), before, "control")
+            let p = try XCTUnwrap(plan(b.first, b))
+            XCTAssertEqual(p.restores.map { $0 === b.second }, [true], "\(style)")
+            XCTAssertTrue(p.keeps.isEmpty && p.onRecord && p.occupant == nil, "\(style)")
+            XCTAssertTrue(try undo(b.first, b))
+            XCTAssertEqual(try export(b), before, "\(style)")
+            XCTAssertNil(SessionItemEditService.skipRecord(of: b.first))
+        }
+    }
+
+    func test_aLaterSessionEditedOrStartedSince_keepsItsLoads_inBothStyles() throws {
+        for style in ScheduleStyle.allCases {
+            for edit in ["load", "planEdited", "logged"] {
+                let (b, _) = try written(style)
+                try skip(b.first, b)
+                switch edit {
+                case "load": b.second.items[0].suggestedLoad += 5
+                case "planEdited": b.second.items[0].planEdited = true
+                default: done(b.second.items[0], reps: 8)
+                }
+                try b.ctx.save()
+                let held = b.second.items[0].suggestedLoad
+                let p = try XCTUnwrap(plan(b.first, b))
+                XCTAssertEqual(p.keeps.map { $0 === b.second }, [true], "\(style) \(edit)")
+                XCTAssertTrue(p.restores.isEmpty, "\(style) \(edit)")
+                XCTAssertTrue(try undo(b.first, b))
+                XCTAssertNil(b.first.skippedAt)
+                XCTAssertEqual(b.second.items[0].suggestedLoad, held, "\(style) \(edit)")
+            }
+        }
+    }
+
+    func test_itsDayTaken_itGoesToTheNextFreeDay_inBothStyles() throws {
+        for style in ScheduleStyle.allCases {
+            let (b, _) = try written(style)
+            let had = b.first.date
+            try skip(b.first, b)
+            b.second.date = had                                             // another session moved onto its day
+            try b.ctx.save()
+            let p = try XCTUnwrap(plan(b.first, b))
+            XCTAssertTrue(p.occupant === b.second, "\(style)")
+            XCTAssertEqual(p.date, cal.date(byAdding: .day, value: 1, to: had), "\(style)")
+            XCTAssertTrue(try undo(b.first, b))
+            XCTAssertEqual(b.first.date, p.date, "\(style)")
+        }
+    }
+
+    /// A day long past that another session holds: not the day after it, which is past too, but the first free one from today.
+    func test_aPastDayTaken_looksFromToday() throws {
+        let (b, _) = try written()
+        let had = b.first.date
+        try skip(b.first, b)
+        b.second.date = had
+        try b.ctx.save()
+        XCTAssertEqual(plan(b.first, b, day: 18)?.date, cal.date(byAdding: .day, value: 4, to: had), "Dec 18")
+    }
+
+    /// Fixed days: a day in the waiting block's time is not offered, and nothing changes.
+    func test_fixed_aDayInTheNextBlocksTime_isRefused() throws {
+        let (b, _) = try written()
+        let had = b.first.date
+        try skip(b.first, b)
+        b.second.date = had
+        let start = try XCTUnwrap(cal.date(byAdding: .day, value: 1, to: had))
+        let next = MesoBlock(name: "Next", startDate: start, status: .draft, totalWeeks: 4)
+        b.ctx.insert(next)
+        session(b.ctx, next, start, item())                       // a block with no sessions is not waiting
+        try b.ctx.save()
+        let p = try XCTUnwrap(plan(b.first, b))
+        XCTAssertNotNil(p.blockedByNextStart)
+        XCTAssertEqual(UndoSkipText.title(p), "Can't undo this skip")
+        XCTAssertFalse(try undo(b.first, b))
+        XCTAssertNotNil(b.first.skippedAt)
+        XCTAssertEqual(b.first.date, had)
+    }
+
+    func test_aSkipMarkItClearedStaysCleared_andAPainMarkStays() throws {
+        let (b, _) = try written()
+        done(b.first.items[0], reps: nil)
+        b.first.items[0].setFeedbackBySet = [SetFeedback.pain.rawValue, "", ""]
+        try b.ctx.save()
+        try SessionItemEditService.skipUnlogged(b.first, now: at(12, 14, 9), in: b.ctx)
+        let marks = b.first.items[0].restPausePatternsBySet
+        XCTAssertEqual(marks, ["SKIP", "", ""], "control")
+        XCTAssertTrue(try undo(b.first, b, day: 14))
+        XCTAssertEqual(b.first.items[0].restPausePatternsBySet, marks)
+        XCTAssertEqual(b.first.status, .planned)
+    }
+
+    func test_aSkipWithNoRecord_isUndone_andLaterSessionsStay() throws {
+        let (b, coach) = try written()
+        b.first.skippedAt = at(12, 8, 9)
+        b.second.items[0].suggestedLoad = coach
+        try b.ctx.save()
+        let p = try XCTUnwrap(plan(b.first, b))
+        XCTAssertFalse(p.onRecord)
+        XCTAssertTrue(try undo(b.first, b))
+        XCTAssertNil(b.first.skippedAt)
+        XCTAssertEqual(b.second.items[0].suggestedLoad, coach)
+    }
+
+    func test_theSkippedList_isTheCurrentBlocks_inProgramOrder() throws {
+        let (b, _) = try written()
+        XCTAssertTrue(ProgramListSessions.skipped([b.next, b.second, b.first, b.done]).isEmpty)
+        b.next.skippedAt = now; b.first.skippedAt = now; b.done.skippedAt = now
+        XCTAssertEqual(ProgramListSessions.skipped([b.next, b.second, b.first, b.done]).map(\.date), [b.first.date, b.next.date])
+    }
+
+    /// One row, above everything else on the Program tab, closed until tapped, and not there with nothing skipped.
+    func test_theSkippedRow_isFirst_collapsed_andOnlyWithSkips() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let text = try String(contentsOf: root.appendingPathComponent("Features/Home/ProgramPlanView.swift"), encoding: .utf8)
+        let words = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        XCTAssertTrue(words.contains("List { if !skippedSessions.isEmpty { skippedSection } ScheduledBlockSection()"), "first, only with skips")
+        XCTAssertTrue(words.contains("DisclosureGroup(ProgramListSessions.skippedTitle(skippedSessions.count), isExpanded: $showSkipped)"))
+        XCTAssertTrue(words.contains("@State private var showSkipped = false"), "closed to begin with")
+        XCTAssertEqual(ProgramListSessions.skippedTitle(2), "Skipped (2)")
+    }
+
+    func test_theQuestion_saysWhereItGoes_andWhatHappensToTheLoads() throws {
+        func day(_ d: Date) -> String { d.formatted(date: .abbreviated, time: .omitted) }
+        for style in ScheduleStyle.allCases {
+            let (b, _) = try written(style)
+            try skip(b.first, b)
+            let name = try XCTUnwrap(b.first.dayLabel)
+            let moved = "The loads the skip moved to \(name) (\(day(b.second.date))) go back."
+            let flex = style == .flexible ? " It is next in line." : ""
+            XCTAssertEqual(UndoSkipText.message(try XCTUnwrap(plan(b.first, b)), now: at(12, 8, 10)),
+                           "\(name) goes back to \(day(b.first.date)).\(flex) \(moved)", "\(style)")
+            b.second.items[0].planEdited = true
+            XCTAssertTrue(UndoSkipText.message(try XCTUnwrap(plan(b.first, b)), now: at(12, 8, 10))
+                .hasSuffix("has been started or changed since, so it keeps its loads."), "\(style)")
+        }
+    }
+
+    func test_onlyASkippedUnfinishedSessionOfTheCurrentBlock() throws {
+        let (b, _) = try written()
+        XCTAssertNil(plan(b.first, b), "not skipped")
+        b.done.skippedAt = now
+        XCTAssertNil(plan(b.done, b), "finished")
+        try skip(b.first, b)
+        b.first.meso?.status = .archived
+        XCTAssertNil(plan(b.first, b), "block over")
+    }
+}
+
+/// The skip record: what happens when it cannot be written, when it goes, and what it is named by and holds.
+@MainActor
+final class SkipRecordLifeTests: SkipHandForwardTestCase {
+
+    private var dir: URL { SessionItemEditService.skipRecordDirectory() }
+    private func file(_ s: Session) throws -> URL { dir.appendingPathComponent("skip-\(try XCTUnwrap(s.id).uuidString).json") }
+    private func exists(_ url: URL) -> Bool { FileManager.default.fileExists(atPath: url.path) }
+
+    func test_aRecordThatCannotBeWritten_leavesTheSkip_andUndoTakesTheNoRecordPath() throws {
+        let (b, coach) = try written()
+        let blocked = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data().write(to: blocked)                                   // a file where the directory should go
+        defer { try? FileManager.default.removeItem(at: blocked) }
+        try SessionItemEditService.skip(b.first, now: at(12, 8, 9), in: b.ctx, recordDirectory: blocked)
+        XCTAssertEqual(b.first.skippedAt, at(12, 8, 9))
+        XCTAssertFalse(b.ctx.hasChanges, "saved")
+        XCTAssertEqual(loads(b.second), [coach])
+        let p = try XCTUnwrap(SessionItemEditService.planUndoSkip(b.first, context: b.ctx, now: at(12, 8, 10), recordDirectory: blocked))
+        XCTAssertFalse(p.onRecord)
+        XCTAssertTrue(p.restores.isEmpty && p.keeps.isEmpty)
+        XCTAssertTrue(UndoSkipText.message(p, now: at(12, 8, 10)).hasSuffix("isn't on record, so they stay as they are."))
+        XCTAssertTrue(try SessionItemEditService.undoSkip(b.first, context: b.ctx, now: at(12, 8, 10), recordDirectory: blocked))
+        XCTAssertNil(b.first.skippedAt)
+        XCTAssertEqual(loads(b.second), [coach])
+    }
+
+    func test_theRecordGoes_whenTheSkipIsUndone() throws {
+        let (b, _) = try written()
+        try skip(b.first, b)
+        let url = try file(b.first)
+        XCTAssertTrue(exists(url))
+        try SessionItemEditService.undoSkip(b.first, context: b.ctx, now: at(12, 8, 10))
+        XCTAssertFalse(exists(url))
+    }
+
+    /// A waiting block discarded: the session and its record both go.
+    func test_theRecordGoes_whenItsSessionIsDeleted() throws {
+        let ctx = try context(), next = MesoBlock(name: "Next", startDate: at(12, 28), status: .draft, totalWeeks: 4)
+        ctx.insert(next)
+        let s = session(ctx, next, at(12, 28, 9), item())
+        try ctx.save()
+        try SessionItemEditService.skip(s, now: at(12, 26, 9), in: ctx)
+        let url = try file(s)
+        XCTAssertTrue(exists(url), "control")
+        XCTAssertTrue(ScheduledBlockService.discard(next, context: ctx))
+        XCTAssertFalse(exists(url))
+    }
+
+    /// A new program replaces the block: a skipped session before the start stays in the archived block, its record does not.
+    func test_theRecordGoes_whenItsBlockEnds() throws {
+        let (b, _) = try written()
+        try skip(b.first, b)
+        let url = try file(b.first)
+        XCTAssertTrue(exists(url), "control")
+        let start = at(12, 18)
+        try DUPProgramReplaceService.replacePlannedProgram(startDate: start, trainingWeekdays: [1, 2, 3, 4, 6, 7], context: b.ctx, now: start)
+        XCTAssertEqual(b.first.meso?.status, .archived, "control: the session is still there")
+        XCTAssertNotNil(b.first.skippedAt)
+        XCTAssertFalse(exists(url))
+    }
+
+    func test_launchRemovesARecordNothingCanUse_andKeepsALiveOne() throws {
+        let (b, _) = try written()
+        try skip(b.first, b)
+        let live = try file(b.first), stray = dir.appendingPathComponent("skip-\(UUID().uuidString).json")
+        try Data("{}".utf8).write(to: stray)
+        SessionItemEditService.pruneSkipRecords(in: b.ctx)
+        XCTAssertTrue(exists(live))
+        XCTAssertFalse(exists(stray))
+    }
+
+    /// Every file that deletes a session or ends a block clears the records after its save; a new one has to be listed here.
+    func test_everyPlaceThatDeletesOrEnds_clearsTheRecords() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        for (path, calls) in [("Domain/Logic/SessionItemEditService.swift", 1), ("Domain/Logic/SessionItemEditService+NextMeso.swift", 1),
+                              ("Domain/Programs/MaintenanceProgramSeeder.swift", 3), ("Domain/Programs/DUPProgramReplaceService.swift", 1),
+                              ("Domain/Programs/ScheduledBlockService.swift", 2), ("Features/Home/ProgramPlanView.swift", 1),
+                              ("Domain/Backup/BackupSnapshotImporter.swift", 1), ("App/ElitePerformanceApp.swift", 1)] {
+            let text = try String(contentsOf: root.appendingPathComponent(path), encoding: .utf8)
+            let found = text.components(separatedBy: "\n").filter { $0.contains("pruneSkipRecords(in:") && !$0.contains("static func") }
+            XCTAssertEqual(found.count, calls, path)
+        }
+    }
+
+    /// Named by the session's id; inside, ids, numbers and the plan notes, with no exercise id or name; in the app's own container, not the
+    /// app group.
+    func test_theRecord_isNamedByTheSessionId_holdsNoExercise_andStaysInTheAppsContainer() throws {
+        let (b, _) = try written()
+        b.second.items[0].exerciseNameSnapshot = "Barbell Bench Press"
+        try b.ctx.save()
+        try skip(b.first, b)
+        let url = try file(b.first)
+        let text = try String(contentsOf: url, encoding: .utf8)
+        XCTAssertFalse(text.contains("Barbell Bench Press"))
+        XCTAssertFalse(text.contains(b.second.items[0].exerciseId))
+        XCTAssertEqual(url.lastPathComponent, "skip-\(try XCTUnwrap(b.first.id).uuidString).json")
+        XCTAssertTrue(url.path.hasPrefix(NSHomeDirectory()))
+        XCTAssertFalse(url.path.contains("AppGroup"))
     }
 }

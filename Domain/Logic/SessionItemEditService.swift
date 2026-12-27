@@ -1718,6 +1718,7 @@ extension SessionItemEditService {
             abandon()
             throw RemoveDeloadError.saveFailed("\(error)")
         }
+        pruneSkipRecords(in: context)
 
         if let next = MesoLifecycle.scheduledStartDate,
            let moved = calendar.date(byAdding: .day, value: -7, to: next) {
@@ -2458,12 +2459,16 @@ extension SessionItemEditService {
 
     /// "Skip": the lifter chose not to train it. It stays planned and dated where it was, so the missed-session and fatigue signals still
     /// count it; `skippedAt` only takes it off the overdue surfaces.
-    static func skip(_ session: Session, now: Date = Date(), in context: ModelContext) throws {
+    static func skip(_ session: Session, now: Date = Date(), in context: ModelContext,
+                     recordDirectory: URL = skipRecordDirectory()) throws {
         guard session.status == .planned, SessionEditSafety.isSafeToModify(session) else { return }
+        let firstSkip = session.skippedAt == nil
         session.skippedAt = now
         session.clearSetDrafts()
+        let before = itemSnapshots(besides: session, in: context)
         handForward(session, in: context)
         try context.save()
+        if firstSkip { writeSkipRecord(of: session, before: before, in: context, to: recordDirectory) }
     }
 
     /// The skip's own carry-forward (`PlanMemoryEngine.handForward`), saved by the caller with the skip.
@@ -2476,8 +2481,10 @@ extension SessionItemEditService {
     /// planned on its planned date, with `skippedAt`. The skipped rows are unlogged again, except the ones skipped for pain: those keep
     /// their mark and reason, which hold the next load (`PlaceholderRefresh`). No history row, Health link or carry-forward.
     /// Nothing happens when a set was logged or the session is completed.
-    static func skipUnlogged(_ session: Session, now: Date = Date(), in context: ModelContext) throws {
+    static func skipUnlogged(_ session: Session, now: Date = Date(), in context: ModelContext,
+                             recordDirectory: URL = skipRecordDirectory()) throws {
         guard session.status != .completed, !session.hasLoggedSet else { return }
+        let firstSkip = session.skippedAt == nil
         for item in session.items {
             let fingerprint = item.writeFingerprint()
             defer { item.stampIfChanged(since: fingerprint) }
@@ -2498,8 +2505,10 @@ extension SessionItemEditService {
         session.startedAt = nil
         session.skippedAt = now
         session.clearSetDrafts()
+        let before = itemSnapshots(besides: session, in: context)
         handForward(session, in: context)
         do { try context.save() } catch { context.rollback(); throw error }
+        if firstSkip { writeSkipRecord(of: session, before: before, in: context, to: recordDirectory) }
     }
 
     // MARK: Do today / Move
@@ -2975,5 +2984,155 @@ extension SessionItemEditService {
         try context.save()
         try? FileManager.default.removeItem(at: undoURL(forMeso: record.mesoID, in: undoDirectory))
         return (restored, left)
+    }
+}
+
+// MARK: - What a skip moved on (read by Undo skip)
+
+/// The hand-forward of one skip, item by item: what each later item held before it and after it. Kept in a file beside the store, not in
+/// it, so a backup is the same with or without it.
+extension SessionItemEditService {
+
+    struct SkipRecord: Codable {
+        struct Entry: Codable { let sessionID: String; let itemID: String; let before: SameWeekSnapshot; let after: SameWeekSnapshot }
+        let skippedAt: Date
+        let items: [Entry]
+    }
+
+    static func skipRecordDirectory() -> URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first ?? FileManager.default.temporaryDirectory
+        return base.appendingPathComponent("SkipUndo", isDirectory: true)
+    }
+
+    /// Named by the session's id and nothing else. A session or item without one (the launch backfill gives every stored one an id) is not
+    /// recorded.
+    private static func skipRecordURL(_ session: Session, in dir: URL) -> URL? {
+        session.id.map { dir.appendingPathComponent("skip-\($0.uuidString).json") }
+    }
+
+    /// Removes every record that can no longer be used: its session is deleted, is not skipped any more, or its block has ended. Call it
+    /// after a save that does any of those; launch calls it too.
+    static func pruneSkipRecords(in context: ModelContext, directory: URL = skipRecordDirectory()) {
+        let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+        guard !files.isEmpty, let sessions = try? context.fetch(FetchDescriptor<Session>()) else { return }
+        let live = Set(sessions.filter { $0.skippedAt != nil && $0.meso.map { $0.status != .archived } == true }
+            .compactMap { skipRecordURL($0, in: directory)?.lastPathComponent })
+        for file in files where !live.contains(file.lastPathComponent) { try? FileManager.default.removeItem(at: file) }
+    }
+
+    /// The record of this skip of `session`: nil when it was not skipped here (another device, a restored backup, an earlier version).
+    static func skipRecord(of session: Session, in dir: URL = skipRecordDirectory()) -> SkipRecord? {
+        guard let skippedAt = session.skippedAt, let url = skipRecordURL(session, in: dir), let data = try? Data(contentsOf: url),
+              let record = try? JSONDecoder().decode(SkipRecord.self, from: data),
+              abs(record.skippedAt.timeIntervalSince(skippedAt)) < 1 else { return nil }
+        return record
+    }
+
+    private static func itemSnapshots(besides session: Session, in context: ModelContext) -> [(Session, SessionItem, SameWeekSnapshot)] {
+        ((try? context.fetch(FetchDescriptor<Session>())) ?? []).filter { $0 !== session }
+            .flatMap { s in s.items.map { (s, $0, SameWeekSnapshot($0)) } }
+    }
+
+    /// A record that cannot be written only costs Undo skip the way back for the later loads, which it then says.
+    private static func writeSkipRecord(of session: Session, before: [(Session, SessionItem, SameWeekSnapshot)],
+                                        in context: ModelContext, to dir: URL) {
+        guard let skippedAt = session.skippedAt, let url = skipRecordURL(session, in: dir) else { return }
+        var entries: [SkipRecord.Entry] = []
+        for (s, item, old) in before {
+            let new = SameWeekSnapshot(item)
+            guard new != old else { continue }
+            guard let sessionID = s.id?.uuidString, let itemID = item.id?.uuidString else { return }     // part of a record is no record
+            entries.append(SkipRecord.Entry(sessionID: sessionID, itemID: itemID, before: old, after: new))
+        }
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try JSONEncoder().encode(SkipRecord(skippedAt: skippedAt, items: entries)).write(to: url, options: .atomic)
+        } catch {
+            print("⚠️ Could not record what the skip moved on: \(error)")
+        }
+    }
+}
+
+// MARK: - Undo skip
+
+extension SessionItemEditService {
+
+    struct UndoSkipPlan {
+        let session: Session
+        /// Where it goes: the date it has, unless another session holds that day.
+        let date: Date
+        /// The session holding the day it had; nil when it goes back there.
+        let occupant: Session?
+        /// Later sessions that go back to what they held before the skip.
+        let restores: [Session]
+        /// Later sessions the skip wrote that have been started or changed since: left as they are.
+        let keeps: [Session]
+        /// False when this skip left no record, so nothing can be said about what it moved on.
+        let onRecord: Bool
+        /// Fixed days only: the day lands where a waiting block has begun.
+        let blockedByNextStart: Date?
+        fileprivate let entries: [(item: SessionItem, before: SameWeekSnapshot)]
+    }
+
+    /// What Undo skip would do to `session`. nil when it is not a skipped, unfinished session of the current block.
+    static func planUndoSkip(_ session: Session, context: ModelContext, now: Date = Date(), calendar: Calendar = .current,
+                             recordDirectory: URL = skipRecordDirectory()) -> UndoSkipPlan? {
+        guard session.skippedAt != nil, session.status != .completed, let meso = session.meso, meso.status == .active else { return nil }
+        let today = calendar.startOfDay(for: now)
+        let held = Dictionary(BlockReschedule.standing(besides: [session], context: context)
+            .map { (calendar.startOfDay(for: $0.date), $0) }, uniquingKeysWith: { a, _ in a })
+
+        let had = calendar.startOfDay(for: session.date)
+        var day = had
+        if held[had] != nil {
+            day = max(calendar.date(byAdding: .day, value: 1, to: had) ?? had, today)
+            while held[day] != nil { day = calendar.date(byAdding: .day, value: 1, to: day) ?? day }
+        }
+        let shift = calendar.dateComponents([.day], from: had, to: day).day ?? 0
+        let date = calendar.date(byAdding: .day, value: shift, to: session.date) ?? day
+
+        let start = meso.style == .flexible ? nil : BlockReschedule.nextBlockStart(context: context, now: now, calendar: calendar)
+        let blocked = start.flatMap { shift > 0 && day >= $0 ? $0 : nil }
+
+        let record = skipRecord(of: session, in: recordDirectory)
+        let all = (try? context.fetch(FetchDescriptor<Session>())) ?? []
+        let sessionsByKey = Dictionary(all.compactMap { s in s.id.map { ($0.uuidString, s) } }, uniquingKeysWith: { a, _ in a })
+        var restores: [Session] = [], keeps: [Session] = [], entries: [(item: SessionItem, before: SameWeekSnapshot)] = []
+        for (key, written) in Dictionary(grouping: record?.items ?? [], by: \.sessionID) {
+            guard let target = sessionsByKey[key] else { continue }        // deleted since: nothing to put back
+            let items = Dictionary(target.items.compactMap { i in i.id.map { ($0.uuidString, i) } }, uniquingKeysWith: { a, _ in a })
+            // All of the session or none of it: every item must still hold exactly what the skip wrote.
+            let matched = written.compactMap { entry -> (item: SessionItem, before: SameWeekSnapshot)? in
+                guard let item = items[entry.itemID], !item.planEdited else { return nil }
+                var now = SameWeekSnapshot(item), wrote = entry.after
+                now.updatedAt = nil; wrote.updatedAt = nil
+                return now == wrote ? (item, entry.before) : nil
+            }
+            if BlockReschedule.isUnstarted(target), matched.count == written.count {
+                restores.append(target); entries += matched
+            } else {
+                keeps.append(target)
+            }
+        }
+        return UndoSkipPlan(session: session, date: date, occupant: held[had], restores: restores.sorted(by: ProgramOrder.precedes),
+                            keeps: keeps.sorted(by: ProgramOrder.precedes), onRecord: record != nil, blockedByNextStart: blocked, entries: entries)
+    }
+
+    /// Makes `session` unstarted again and reverses its hand-forward, as `planUndoSkip` says. Set skip marks the skip cleared stay cleared.
+    @discardableResult
+    static func undoSkip(_ session: Session, context: ModelContext, now: Date = Date(), calendar: Calendar = .current,
+                         recordDirectory: URL = skipRecordDirectory()) throws -> Bool {
+        guard let plan = planUndoSkip(session, context: context, now: now, calendar: calendar, recordDirectory: recordDirectory),
+              plan.blockedByNextStart == nil else { return false }
+        for entry in plan.entries { entry.before.restore(entry.item) }
+        session.skippedAt = nil
+        session.status = .planned
+        if !calendar.isDate(session.date, inSameDayAs: plan.date) {
+            session.date = plan.date
+            if session.plannedDate != nil { session.plannedDate = plan.date }
+        }
+        do { try context.save() } catch { context.rollback(); throw error }
+        if let url = skipRecordURL(session, in: recordDirectory) { try? FileManager.default.removeItem(at: url) }
+        return true
     }
 }

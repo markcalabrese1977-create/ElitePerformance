@@ -64,6 +64,7 @@ enum ScheduledBlockService {
         for s in block.sessions { context.delete(s) }
         context.delete(block)
         try? context.save()
+        SessionItemEditService.pruneSkipRecords(in: context)
         return true
     }
 
@@ -218,6 +219,7 @@ enum ScheduledBlockService {
             return Activation(outcome: .failed, notice: "\(d.name) couldn't start because your data couldn't be saved. Nothing was changed; it will try again.")
         }
 
+        SessionItemEditService.pruneSkipRecords(in: context)
         MesoLifecycle.confirmStartNewMeso(on: startDay)
         AppStateBridge.setActiveMesoStartDate(startDay, in: context)
 

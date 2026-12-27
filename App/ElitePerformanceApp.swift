@@ -172,6 +172,8 @@ enum StartupBackfills {
             print(line)
             BackfillLog.lineSink?(line)
         }
+        // Not a backfill (the store is not written): drop skip records nothing can use any more.
+        SessionItemEditService.pruneSkipRecords(in: context)
         // Not a backfill (nothing is written): refresh the effort-mode mirror that context-free readers use.
         EffortTracking.resolveOnce(in: context)
         EffortTracking.sync(in: context)

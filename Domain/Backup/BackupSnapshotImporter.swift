@@ -388,6 +388,7 @@ enum BackupSnapshotImporter {
 
         try beforeCommit?()
         try modelContext.save()
+        SessionItemEditService.pruneSkipRecords(in: modelContext)
         progress?.committed = true
         try afterCommit?()
 
