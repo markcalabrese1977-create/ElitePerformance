@@ -248,10 +248,13 @@ enum MaintenanceProgramSeeder {
     }
 
     /// What a maintenance start from `startDay` deletes. Read before the current block is archived. A block scheduled ahead stays. A
-    /// Flexible block loses what is still to do in it, whatever the dates, and never a session with something logged.
+    /// Flexible block loses what is still to do in it, whatever the dates. In both styles a session with something logged is never
+    /// deleted: it stays on the block being ended, as it is. It is not finished for the lifter, because finishing needs every planned
+    /// set logged or skipped.
     private static func sessionsReplaced(in sessions: [Session], from startDay: Date, calendar: Calendar) -> [Session] {
         sessions.filter { s in
             ProgramOrder.isReplaced(s, byDate: calendar.startOfDay(for: s.date) >= startDay && s.status != .completed && s.meso?.status != .draft)
+                && !SessionEditSafety.hasLoggedData(s)
                 && (!ProgramOrder.applies(to: s) || SessionEditSafety.isSafeToModify(s))
         }
     }

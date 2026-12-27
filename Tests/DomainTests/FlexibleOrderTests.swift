@@ -1462,7 +1462,7 @@ final class FlexibleProgramLoadTests: FlexibleOrderTestCase {
             }
             let all = try b.ctx.fetch(FetchDescriptor<Session>())
             let left = all.filter { $0.meso?.name == b.meso.name }
-            XCTAssertEqual(dates(left), fromSource ? [7, 28] : [7, 28], "\(fromSource): the added one, dated from the start, goes by date as before")
+            XCTAssertEqual(dates(left), [7, 26, 28], "\(fromSource): the added one has a logged set, so it stays")
             if fromSource {
                 let labels = Set(all.filter { $0.meso?.isMaintenance == true }.compactMap(\.dayLabel))
                 XCTAssertTrue(labels.contains("Lower A"), "read before it was deleted: \(labels)")
@@ -1476,6 +1476,44 @@ final class FlexibleProgramLoadTests: FlexibleOrderTestCase {
         try b.ctx.save()
         try MaintenanceProgramSeeder.seed(from: b.meso, trainingWeekdays: [2, 6], totalWeeks: 1, startDate: at(12, 25), context: b.ctx)
         XCTAssertTrue(try b.ctx.fetch(FetchDescriptor<Session>()).contains { cal.component(.day, from: $0.date) == 14 })
+    }
+}
+
+/// No maintenance load deletes a session with a logged set, in either style. "Today" is Tue Dec 22.
+@MainActor
+final class MaintenanceKeepsLoggedTests: FlexibleOrderTestCase {
+    private var sandbox: DefaultsSandbox!
+    override func setUp() { super.setUp(); sandbox = DefaultsSandbox() }
+    override func tearDown() { sandbox.restore(); super.tearDown() }
+
+    func test_aLoggedSessionSurvives_withItsSet_andAnUnloggedOneStillGoes() throws {
+        for style in ScheduleStyle.allCases {
+            for fromSource in [true, false] {
+                for status in [SessionStatus.inProgress, .planned] {
+                    let b = try make(style)
+                    // Dated after the maintenance start: the date alone would take it.
+                    b.next.items[0].actualReps = [8]; b.next.items[0].actualLoads = [100]
+                    b.next.status = status
+                    let empty = try added(b, day: 26)
+                    let emptyID = empty.persistentModelID
+                    try b.ctx.save()
+                    if fromSource {
+                        try MaintenanceProgramSeeder.seed(from: b.meso, trainingWeekdays: [2, 6], totalWeeks: 1, startDate: at(12, 25), context: b.ctx)
+                    } else {
+                        try MaintenanceProgramSeeder.seedFromNewProgram(template: PPL3WeekTemplate.template, totalWeeks: 1, startDate: at(12, 25), context: b.ctx)
+                    }
+                    let what = "\(style) \(fromSource) \(status)"
+                    let all = try b.ctx.fetch(FetchDescriptor<Session>())
+                    let kept = try XCTUnwrap(all.first { $0.persistentModelID == b.next.persistentModelID }, what)
+                    XCTAssertEqual(kept.items[0].actualReps.first, 8, what)
+                    XCTAssertEqual(kept.items[0].actualLoads.first, 100, what)
+                    XCTAssertEqual(kept.status, status, what)
+                    XCTAssertEqual(kept.meso?.persistentModelID, b.meso.persistentModelID, what)
+                    XCTAssertEqual(kept.meso?.status, .archived, what)
+                    XCTAssertFalse(all.contains { $0.persistentModelID == emptyID }, what)
+                }
+            }
+        }
     }
 }
 
