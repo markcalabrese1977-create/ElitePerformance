@@ -1478,3 +1478,48 @@ final class FlexibleProgramLoadTests: FlexibleOrderTestCase {
         XCTAssertTrue(try b.ctx.fetch(FetchDescriptor<Session>()).contains { cal.component(.day, from: $0.date) == 14 })
     }
 }
+
+/// Start next meso over a Flexible block. "Today" is Tue Dec 22; Dec 14 and 21 are past-dated and still to do.
+@MainActor
+final class FlexibleNextMesoDateTests: FlexibleOrderTestCase {
+    private var sandbox: DefaultsSandbox!
+    override func setUp() { super.setUp(); sandbox = DefaultsSandbox() }
+    override func tearDown() { sandbox.restore(); super.tearDown() }
+
+    private func dates(_ sessions: [Session]) -> [Int] { sessions.map { cal.component(.day, from: $0.date) }.sorted() }
+
+    private func plan(_ b: Block, ending: Bool = true, start: Date? = nil) -> SessionItemEditService.NextMesoPlan {
+        SessionItemEditService.planNextMeso(meso: b.meso, name: "Next", startDate: start ?? at(12, 25), endOldMesoNow: ending, context: b.ctx, now: now)
+    }
+
+    func test_everySessionStillToDo_isRemaining_andGoesWhenTheBlockIsEnded() throws {
+        for (style, left) in [(ScheduleStyle.flexible, [14, 21, 28]), (.fixed, [28])] {
+            let b = try make(style)
+            XCTAssertEqual(dates(SessionItemEditService.remainingSessions(of: b.meso, now: now)), left, "\(style)")
+            XCTAssertEqual(dates(plan(b).sessionsToDelete), left, "\(style)")
+            XCTAssertEqual(plan(b, ending: false).refusals.contains(.oldMesoHasRemainingSessions), true)
+        }
+    }
+
+    func test_theLatestSessionOfADay_isTheLatestInTheProgram_whateverItsDate() throws {
+        for (style, load) in [(ScheduleStyle.flexible, "next"), (.fixed, "first")] {
+            let b = try make(style)
+            b.next.items[0].targetReps = 11
+            b.first.date = at(12, 30, 12); b.first.items[0].targetReps = 5
+            try b.ctx.save()
+            let tpl = try XCTUnwrap(plan(b, start: at(12, 31)).sessions.first?.templateSession)
+            XCTAssertTrue(tpl === (load == "next" ? b.next : b.first), "\(style)")
+        }
+    }
+
+    func test_aSkippedSessionOfAFlexibleBlock_takesNoDayInTheNewOne() throws {
+        for (style, collides) in [(ScheduleStyle.flexible, false), (.fixed, true)] {
+            let b = try make(style)
+            b.next.skippedAt = at(12, 20)
+            try b.ctx.save()
+            let p = plan(b, start: at(12, 28))
+            XCTAssertEqual(p.refusals.contains(.dateCollision), collides, "\(style) \(p.refusals)")
+            if !collides { XCTAssertNoThrow(try SessionItemEditService.startNextMeso(p, in: b.ctx)) }
+        }
+    }
+}

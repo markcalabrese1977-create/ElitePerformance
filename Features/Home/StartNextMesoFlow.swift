@@ -271,7 +271,7 @@ struct StartNextMesoFlow: View {
                     Section {
                         ForEach(Array(plan.refusals.enumerated()), id: \.offset) { _, r in
                             Text(StartNextMesoModel.refusalText(r, remaining: remaining.count, mesoName: meso.name,
-                                                                lastRemaining: remaining.map(\.date).max())).foregroundStyle(.secondary)
+                                                                lastRemaining: meso.style == .flexible ? nil : remaining.map(\.date).max())).foregroundStyle(.secondary)
                         }
                     }
                     let collisions = StartNextMesoModel.collisionRows(plan)

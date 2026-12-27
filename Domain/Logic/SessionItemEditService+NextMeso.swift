@@ -208,11 +208,17 @@ extension SessionItemEditService {
         NoteFields(intensifier: i.intensifierNotes, prescription: i.prescriptionNotes).displayed
     }
 
-    /// Sessions of `meso` dated today or later that are not finished or skipped: what an unfinished meso still has ahead of it.
+    /// Sessions of `meso` dated today or later that are not finished or skipped: what an unfinished meso still has ahead of it. A Flexible
+    /// block's program sessions are ahead of it whatever their dates.
     static func remainingSessions(of meso: MesoBlock, now: Date = Date(), calendar: Calendar = .current) -> [Session] {
         let startOfToday = calendar.startOfDay(for: now)
-        return meso.sessions.filter { $0.status != .completed && $0.skippedAt == nil && $0.date >= startOfToday }
+        return meso.sessions.filter {
+            $0.status != .completed && $0.skippedAt == nil && (ProgramOrder.applies(to: $0) || $0.date >= startOfToday)
+        }
     }
+
+    /// False for a skipped session of a Flexible block: ending or replacing one skips sessions dated ahead, and they take no day.
+    static func holdsItsDay(_ s: Session) -> Bool { !(s.skippedAt != nil && s.meso?.style == .flexible) }
 
     /// The set count the program prescribed for `item` (an item of `session`), among the meso's sessions `all`.
     /// An item that carries `prescribedSets` answers with it. One that does not (data from before the key
@@ -268,7 +274,7 @@ extension SessionItemEditService {
         let stored = BlockReschedule.storedPattern(of: meso)
 
         let remaining = remainingSessions(of: meso, now: now, calendar: cal)
-        let toDelete = endOldMesoNow ? all.filter { $0.status == .planned && $0.skippedAt == nil && $0.date >= startOfToday && SessionEditSafety.isSafeToModify($0) } : []
+        let toDelete = endOldMesoNow ? remaining.filter { $0.status == .planned && SessionEditSafety.isSafeToModify($0) } : []
 
         func plan(sessions: [NextMesoSession] = [], weeks: Int = 0, collisions: [NextMesoCollision] = []) -> NextMesoPlan {
             var built = NextMesoPlan(oldMeso: meso, name: name, startDate: startDay, endOldMesoNow: endOldMesoNow,
@@ -301,9 +307,8 @@ extension SessionItemEditService {
         }
 
         func label(_ s: Session) -> String { s.dayLabel ?? "" }
-        func ordered(_ ss: [Session]) -> [Session] {
-            ss.sorted { ($0.date, $0.programIndex ?? 0) < ($1.date, $1.programIndex ?? 0) }
-        }
+        // Fixed days: by date. Flexible: by place in the program, so "the latest session of a day" doesn't depend on moved dates.
+        func ordered(_ ss: [Session]) -> [Session] { ss.sorted(by: ProgramOrder.numbering) }
 
         // Week -> letter. A wave letter is a property of the whole week (the majority of its items' waves).
         let weekOrder = Array(Set(sources.map(\.weekIndex))).sorted()
@@ -425,7 +430,7 @@ extension SessionItemEditService {
 
         // Collisions: any existing session (any meso) except the ones this action removes, and the new sessions among themselves.
         let removing = Set(toDelete.map(\.persistentModelID))
-        let occupied = Dictionary(grouping: allSessions.filter { !removing.contains($0.persistentModelID) },
+        let occupied = Dictionary(grouping: allSessions.filter { !removing.contains($0.persistentModelID) && holdsItsDay($0) },
                                   by: { cal.startOfDay(for: $0.date) })
         var collisions: [NextMesoCollision] = []
         var claimed = Set<Date>()
@@ -708,7 +713,7 @@ extension SessionItemEditService {
         }
 
         // Dates: none shares a day with a session that stays, or with another new one.
-        let stayingDays = Dictionary(grouping: otherSessionsBefore, by: { calendar.startOfDay(for: $0.date) })
+        let stayingDays = Dictionary(grouping: otherSessionsBefore.filter(Self.holdsItsDay), by: { calendar.startOfDay(for: $0.date) })
         var claimed = Set<Date>()
         for s in created {
             let day = calendar.startOfDay(for: s.date)
