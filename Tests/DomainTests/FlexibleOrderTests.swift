@@ -1633,3 +1633,91 @@ final class FlexibleProgramAndTodayReadsTests: FlexibleOrderTestCase {
         }
     }
 }
+
+/// The schedule style on the rest days screen. "Today" is Tue Dec 22; Dec 14 and 21 are past-dated and unstarted.
+@MainActor
+final class ScheduleStyleSwitchTests: FlexibleOrderTestCase {
+    private func world(_ style: ScheduleStyle, pattern: Bool = true) throws -> Block {
+        let b = try make(style)
+        b.meso.dayGaps = pattern ? [2] : nil
+        try b.ctx.save()
+        return b
+    }
+    private func plan(_ b: Block, _ style: ScheduleStyle) -> BlockReschedule.Plan {
+        BlockReschedule.planRestore(b.meso, style: style, context: b.ctx, now: now)
+    }
+    private func dates(_ b: Block) -> [Int] { [b.first, b.second, b.next].map { cal.component(.day, from: $0.date) } }
+
+    func test_becomingFlexible_previewsEveryUnstartedSession_andWritesOnlyOnApply() throws {
+        let b = try world(.fixed)
+        let p = plan(b, .flexible)
+        XCTAssertEqual(p.style, .flexible)
+        XCTAssertEqual(p.moves.count, 3)
+        XCTAssertEqual(b.meso.style, .fixed); XCTAssertEqual(dates(b), [14, 21, 28], "the preview writes nothing")
+        XCTAssertTrue(RestoreRestDaysText.summary(p).contains("This block becomes Flexible"))
+        XCTAssertTrue(RestoreRestDaysText.confirmTitle(p).hasPrefix("Back up, switch to Flexible and move"), RestoreRestDaysText.confirmTitle(p))
+        try BlockReschedule.apply(p, in: b.ctx)
+        XCTAssertEqual(b.meso.scheduleStyle, "flexible")
+        XCTAssertEqual(dates(b).first, 22)
+        XCTAssertEqual(cal.component(.day, from: b.done.date), 7)
+    }
+
+    func test_becomingFlexible_laysAPastSessionALaterOneOvertook() throws {
+        let b = try world(.fixed)
+        try finish(b.second, on: 21, in: b.ctx)          // the later Upper A was done: Fixed days lets the Dec 14 one go
+        XCTAssertEqual(SessionItemEditService.overdueSessions(in: b.meso.sessions, now: now).count, 0)
+        XCTAssertTrue(plan(b, .flexible).moves.contains { $0.session === b.first })
+        XCTAssertFalse(BlockReschedule.planRestore(b.meso, context: b.ctx, now: now).moves.contains { $0.session === b.first })
+    }
+
+    func test_goingBack_movesNothing() throws {
+        let b = try world(.flexible)
+        let p = plan(b, .fixed)
+        XCTAssertNil(p.refusal); XCTAssertTrue(p.isApplicable); XCTAssertTrue(p.moves.isEmpty)
+        XCTAssertEqual(RestoreRestDaysText.confirmTitle(p), "Back up and switch to Fixed days")
+        XCTAssertEqual(RestoreRestDaysText.summary(p).last, "This block goes back to Fixed days. Nothing moves; a session dated in the past shows as missed")
+        try BlockReschedule.apply(p, in: b.ctx)
+        XCTAssertNil(b.meso.scheduleStyle); XCTAssertEqual(dates(b), [14, 21, 28])
+    }
+
+    func test_goingBack_withABlockWaiting_saysWhatItsDateWillDo() throws {
+        let b = try world(.flexible)
+        let draft = MesoBlock(name: "Next", startDate: at(12, 18), status: .draft); b.ctx.insert(draft)
+        session(b.ctx, draft, at(12, 18, 12), item(100))
+        try b.ctx.save()
+        XCTAssertTrue(RestoreRestDaysText.summary(plan(b, .fixed)).last?.hasPrefix("Your next block starts") == true)
+    }
+
+    func test_theStyleCanBeSaved_onABlockWithNoPattern() throws {
+        let b = try world(.fixed, pattern: false)
+        XCTAssertEqual(BlockReschedule.planRestore(b.meso, context: b.ctx, now: now).refusal, .noPattern, "no switch, still refused")
+        let p = plan(b, .flexible)
+        XCTAssertNil(p.refusal); XCTAssertTrue(p.isApplicable)
+        try BlockReschedule.apply(p, in: b.ctx)
+        XCTAssertEqual(b.meso.style, .flexible); XCTAssertEqual(dates(b), [14, 21, 28])
+    }
+
+    func test_aFailedSave_leavesTheStyle() throws {
+        let b = try world(.fixed)
+        XCTAssertThrowsError(try BlockReschedule.apply(plan(b, .flexible), in: b.ctx, hooks: .init(forceSaveFailure: true)))
+        XCTAssertEqual(b.meso.scheduleStyle, "fixed", "as it was"); XCTAssertEqual(dates(b), [14, 21, 28])
+    }
+
+    /// The real screen: the two styles with their lines, and nothing to confirm until one is changed.
+    func test_theRealScreen_offersBothStyles() async throws {
+        let b = try world(.fixed)
+        let host = BlockRescheduleTestCase()
+        let window = try host.show(RestoreRestDaysFlow(meso: b.meso, onFinish: {}).modelContext(b.ctx))
+        addTeardownBlock { window.isHidden = true; window.rootViewController = nil }
+        try await host.until("the picker") { host.element("Flexible: sessions are done in program order", in: window) != nil }
+        XCTAssertNotNil(host.element("Fixed days: each session has its own date", in: window))
+        XCTAssertNotNil(host.element("Flexible", in: window))
+        XCTAssertNil(b.meso.scheduleStyle.flatMap { $0 == "flexible" ? $0 : nil })
+    }
+
+    func test_theScreen_saysWhatEachStyleDoes() {
+        let lines = RestoreRestDaysText.styleNotes.split(separator: "\n")
+        XCTAssertEqual(lines.count, 2)
+        XCTAssertTrue(lines[0].hasPrefix("Fixed days:")); XCTAssertTrue(lines[1].hasPrefix("Flexible:"))
+    }
+}

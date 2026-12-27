@@ -49,8 +49,9 @@ enum BlockReschedule {
 
     enum Kind {
         case shift(Session, days: Int)
-        /// `gaps`: the pattern to lay out and store; nil lays out the stored one. `keepsHalvesApart`: the switch as edited; nil leaves it.
-        case restore(MesoBlock, gaps: [Int]?, keepsHalvesApart: Bool?)
+        /// `gaps`: the pattern to lay out and store; nil lays out the stored one. `keepsHalvesApart`, `style`: the switch and the schedule
+        /// style as edited; nil leaves them.
+        case restore(MesoBlock, gaps: [Int]?, keepsHalvesApart: Bool?, style: ScheduleStyle?)
         /// The sessions after this one, laid out from its day.
         case follow(Session)
     }
@@ -70,9 +71,13 @@ enum BlockReschedule {
         var pattern: [Int]? = nil
         /// The switch as the plan stores it on the block; nil when the block keeps the one it has.
         var keepsHalvesApart: Bool? = nil
+        /// The schedule style the plan stores on the block; nil when the block keeps the one it has.
+        var style: ScheduleStyle? = nil
+        /// Going back to Fixed days with a block waiting to start: the day it was to start, which would end this one by date.
+        var scheduledStart: Date? = nil
 
         var changes: [Move] { moves.filter(\.changes) }
-        var isApplicable: Bool { refusal == nil && (!changes.isEmpty || pattern != nil || keepsHalvesApart != nil) }
+        var isApplicable: Bool { refusal == nil && (!changes.isEmpty || pattern != nil || keepsHalvesApart != nil || style != nil) }
     }
 
     // MARK: Plan (no writes)
@@ -101,24 +106,25 @@ enum BlockReschedule {
     }
 
     /// The checks every plan goes through, and its preview figures.
-    static func plan(_ kind: Kind, _ meso: MesoBlock?, _ moves: [Move], refusal: Refusal?, context: ModelContext, now: Date, calendar: Calendar) -> Plan {
+    static func plan(_ kind: Kind, _ meso: MesoBlock?, _ moves: [Move], refusal: Refusal?, context: ModelContext, now: Date, calendar: Calendar,
+                     style: ScheduleStyle? = nil) -> Plan {
         guard refusal == nil, let meso else {
             return Plan(kind: kind, meso: meso, now: now, moves: [], refusal: refusal ?? .notMovable, endBefore: nil, endAfter: nil, longestRunBefore: nil, longestRunAfter: nil)
         }
         let changes = moves.filter(\.changes)
         let newDates = Dictionary(uniqueKeysWithValues: moves.map { ($0.session.persistentModelID, $0.newDate) })
-        return Plan(kind: kind, meso: meso, now: now, moves: moves, refusal: check(changes, in: meso, context: context, now: now, calendar: calendar),
+        return Plan(kind: kind, meso: meso, now: now, moves: moves, refusal: check(changes, flexible: (style ?? meso.style) == .flexible, context: context, now: now, calendar: calendar),
                     endBefore: meso.sessions.map(\.date).max(),
                     endAfter: meso.sessions.map { newDates[$0.persistentModelID] ?? $0.date }.max(),
                     longestRunBefore: longestRun(in: meso, dates: [:], now: now, calendar: calendar),
                     longestRunAfter: longestRun(in: meso, dates: newDates, now: now, calendar: calendar))
     }
 
-    private static func check(_ changes: [Move], in meso: MesoBlock, context: ModelContext, now: Date, calendar: Calendar) -> Refusal? {
+    private static func check(_ changes: [Move], flexible: Bool, context: ModelContext, now: Date, calendar: Calendar) -> Refusal? {
         let today = calendar.startOfDay(for: now)
         if changes.contains(where: { calendar.startOfDay(for: $0.newDate) < today }) { return .targetInPast }
         // A Flexible block's dates are only the earliest expected, and a waiting block doesn't cut them off.
-        if meso.style != .flexible, let start = nextBlockStart(context: context, now: now, calendar: calendar),
+        if !flexible, let start = nextBlockStart(context: context, now: now, calendar: calendar),
            let late = changes.filter({ calendar.startOfDay(for: $0.newDate) >= start }).min(by: { $0.newDate < $1.newDate }) {
             return .nextBlockStarts(day: late.newDate, start: start)
         }
@@ -160,7 +166,7 @@ enum BlockReschedule {
     private static func replan(_ p: Plan, context: ModelContext, calendar: Calendar) -> Plan {
         switch p.kind {
         case .shift(let session, let days): return planShift(session, days: days, context: context, now: p.now, calendar: calendar)
-        case .restore(let meso, let gaps, let apart): return planRestore(meso, gaps: gaps, keepsHalvesApart: apart, context: context, now: p.now, calendar: calendar)
+        case .restore(let meso, let gaps, let apart, let style): return planRestore(meso, gaps: gaps, keepsHalvesApart: apart, style: style, context: context, now: p.now, calendar: calendar)
         case .follow(let session): return planFollow(session, context: context, now: p.now, calendar: calendar)
         }
     }
@@ -178,7 +184,7 @@ enum BlockReschedule {
         if let r = live.refusal { throw RescheduleError.refused(r) }
         guard live.moves.map({ $0.session.persistentModelID }) == plan.moves.map({ $0.session.persistentModelID }),
               live.moves.map(\.oldDate) == plan.moves.map(\.oldDate), live.moves.map(\.newDate) == plan.moves.map(\.newDate),
-              live.pattern == plan.pattern, live.keepsHalvesApart == plan.keepsHalvesApart
+              live.pattern == plan.pattern, live.keepsHalvesApart == plan.keepsHalvesApart, live.style == plan.style, live.scheduledStart == plan.scheduledStart
         else { throw RescheduleError.planStale }
         let changes = live.changes
         guard live.isApplicable, let meso = live.meso else { throw RescheduleError.nothingToChange }
@@ -191,20 +197,24 @@ enum BlockReschedule {
             let all = (try? context.fetch(FetchDescriptor<Session>())) ?? []
             return sources.map { PlanMemoryEngine.nextTargetItem(for: $0.item, after: $0.session, in: all)?.persistentModelID }
         }
-        let keepsOrder = zip(live.moves, live.moves.dropFirst()).allSatisfy { $0.oldDate <= $1.oldDate }
+        // A change of style changes what order means, so it is not compared then.
+        let keepsOrder = live.style == nil && zip(live.moves, live.moves.dropFirst()).allSatisfy { $0.oldDate <= $1.oldDate }
         let chainsBefore = keepsOrder ? chains() : []
 
         let before = changes.map { (session: $0.session, date: $0.session.date, planned: $0.session.plannedDate) }
         let patternBefore = meso.dayGaps
         let switchBefore = meso.noBackToBackHalves
+        let styleBefore = meso.scheduleStyle
         func putBack() {
             meso.dayGaps = patternBefore
             meso.noBackToBackHalves = switchBefore
+            meso.scheduleStyle = styleBefore
             for b in before { b.session.date = b.date; b.session.plannedDate = b.planned }
             context.rollback()
         }
         if let pattern = live.pattern { meso.dayGaps = pattern }
         if let apart = live.keepsHalvesApart { meso.noBackToBackHalves = apart ? true : nil }
+        if let style = live.style { meso.scheduleStyle = style == .flexible ? style.rawValue : nil }
         for m in changes {
             m.session.date = m.newDate
             if m.session.plannedDate != nil { m.session.plannedDate = m.newDate }       // unknown stays unknown

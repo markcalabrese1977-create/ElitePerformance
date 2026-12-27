@@ -12,30 +12,39 @@ import SwiftData
 /// - A session the lifter added isn't part of the pattern and keeps its date. A day that is already taken is stepped over.
 extension BlockReschedule {
 
-    static func planRestore(_ meso: MesoBlock, gaps edited: [Int]? = nil, keepsHalvesApart apart: Bool? = nil, context: ModelContext, now: Date = Date(), calendar: Calendar = .current) -> Plan {
+    static func planRestore(_ meso: MesoBlock, gaps edited: [Int]? = nil, keepsHalvesApart apart: Bool? = nil, style: ScheduleStyle? = nil, context: ModelContext, now: Date = Date(), calendar: Calendar = .current) -> Plan {
+        let newStyle = style.flatMap { $0 == meso.style ? nil : $0 }, target = newStyle ?? meso.style
         func result(_ moves: [Move], _ r: Refusal?) -> Plan {
-            var p = plan(.restore(meso, gaps: edited, keepsHalvesApart: apart), meso, moves, refusal: r, context: context, now: now, calendar: calendar)
+            var p = plan(.restore(meso, gaps: edited, keepsHalvesApart: apart, style: style), meso, moves, refusal: r, context: context, now: now,
+                         calendar: calendar, style: target)
+            if r == nil { p.style = newStyle }
+            if newStyle == .fixed { p.scheduledStart = ScheduledBlockService.draft(in: context).map { calendar.startOfDay(for: $0.startDate) } }
             if let edited, edited != meso.dayGaps { p.pattern = edited }
             if let apart, apart != meso.keepsHalvesApart { p.keepsHalvesApart = apart }
             return p
         }
         let today = calendar.startOfDay(for: now)
         let program = program(of: meso)
-        guard let stored = meso.dayGaps, (edited ?? stored).count == stored.count, let slots = slots(of: program, days: stored.count) else { return result([], .noPattern) }
+        // Going back to Fixed days moves nothing; an edited pattern or switch is still saved with it.
+        if newStyle == .fixed { return result([], nil) }
+        // A style can be saved on a block with nothing to lay out.
+        func nothing(_ r: Refusal) -> Plan { result([], newStyle == nil ? r : nil) }
+        guard let stored = meso.dayGaps, (edited ?? stored).count == stored.count, let slots = slots(of: program, days: stored.count) else { return nothing(.noPattern) }
         let gaps = edited ?? stored
-        guard gaps.allSatisfy({ $0 > 0 }) else { return result([], .noPattern) }
+        guard gaps.allSatisfy({ $0 > 0 }) else { return nothing(.noPattern) }
 
         let missed = Set(SessionItemEditService.overdueSessions(in: meso.sessions, now: now, calendar: calendar).map(\.persistentModelID))
         let remaining = program.indices.filter { i in
-            isUnstarted(program[i]) && (calendar.startOfDay(for: program[i].date) >= today || missed.contains(program[i].persistentModelID))
+            // Becoming Flexible: every unstarted one is still ahead, whatever its date.
+            isUnstarted(program[i]) && (newStyle == .flexible || calendar.startOfDay(for: program[i].date) >= today || missed.contains(program[i].persistentModelID))
         }
-        guard let next = remaining.map({ program[$0].date }).min() else { return result([], .nothingLeft) }
+        guard let next = remaining.map({ program[$0].date }).min() else { return nothing(.nothingLeft) }
         // A block waiting to start is no day to step over: reaching it refuses the plan.
         let taken = Set(standing(besides: remaining.map { program[$0] }, context: context).filter { $0.meso?.status != .draft }.map { calendar.startOfDay(for: $0.date) })
 
         var daysBefore = spacing(program, slots: slots, gaps: gaps), trainedBefore: Int?
         var day = max(calendar.startOfDay(for: next), today), previous: Int?
-        if meso.style == .flexible {
+        if target == .flexible {
             daysBefore = keepingSimilarDaysApart(daysBefore, program: program, slots: slots, days: gaps.count,
                                                  halvesApart: apart ?? meso.keepsHalvesApart, context: context)
             // The session trained the day before the layout starts is a neighbour too.
