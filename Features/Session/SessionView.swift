@@ -42,6 +42,15 @@ struct SessionView: View {
     @State private var finishReadinessContinues = false
     /// Finish with no set logged: "Nothing was logged. Skip this session?"
     @State private var showNothingLogged = false
+    /// A swap picked for an exercise with logged sets, held until the lifter agrees to lose them.
+    @State private var pendingSwap: (index: Int, replacement: CatalogExercise, question: String)?
+
+    private func swap(_ index: Int, to replacement: CatalogExercise) {
+        viewModel.swapExercise(at: index, with: replacement, context: modelContext)
+        viewModel.persist(using: modelContext)
+        activeSheet = nil
+    }
+
     /// Flexible, before a session's first set: "Lower C was yesterday. Start anyway?" and the log it holds back.
     @State private var startQuestion: (question: String, log: () -> Void)?
 
@@ -456,12 +465,21 @@ struct SessionView: View {
                             currentName: viewModel.exercises[target.exerciseIndex].name,
                             footer: ReplaceExerciseModel.todayInSessionNote),
                 onSelect: { catalogExercise in
-                    viewModel.swapExercise(at: target.exerciseIndex, with: catalogExercise, context: modelContext)
-                    viewModel.persist(using: modelContext)
-                    activeSheet = nil
+                    if let question = viewModel.swapQuestion(at: target.exerciseIndex) {
+                        pendingSwap = (target.exerciseIndex, catalogExercise, question)
+                    } else {
+                        swap(target.exerciseIndex, to: catalogExercise)
+                    }
                 },
                 onCancel: { activeSheet = nil }
             )
+            .alert(SwapConfirmText.title, isPresented: Binding(get: { pendingSwap != nil }, set: { if !$0 { pendingSwap = nil } }),
+                   presenting: pendingSwap) { pending in
+                Button(SwapConfirmText.confirm, role: .destructive) { swap(pending.index, to: pending.replacement) }
+                Button("Cancel", role: .cancel) { }
+            } message: { pending in
+                Text(pending.question)
+            }
 
         case .recap(let recap):
             SessionRecapSheet(
@@ -1677,6 +1695,15 @@ enum LogRefusalText {
     static let noReps = "Enter the reps first."
 }
 
+/// Asked before a swap throws logged sets away.
+enum SwapConfirmText {
+    static let title = "Swap this exercise?"
+    static let confirm = "Swap and remove"
+    static func message(logged: Int, name: String) -> String {
+        "\(logged) logged \(logged == 1 ? "set" : "sets") of \(name) will be removed."
+    }
+}
+
 enum NothingLoggedText {
     static let title = "Nothing was logged. Skip this session?"
     /// Every Skip confirmation says this: Finish and Today with nothing logged, and Skip on a missed session (Today, Program).
@@ -2350,6 +2377,13 @@ final class SessionScreenViewModel: ObservableObject {
     static func sessionItem(for exercise: UISessionExercise, in session: Session) -> SessionItem? {
         guard let itemID = exercise.itemID else { return nil }
         return session.items.first { $0.id == itemID }
+    }
+
+    /// What to ask before swapping the exercise at `index`; nil when it has no logged set to lose.
+    func swapQuestion(at index: Int) -> String? {
+        guard exercises.indices.contains(index) else { return nil }
+        let logged = exercises[index].sets.filter(\.isLogged).count
+        return logged == 0 ? nil : SwapConfirmText.message(logged: logged, name: exercises[index].name)
     }
 
     func swapExercise(at index: Int, with catalogExercise: CatalogExercise, context: ModelContext) {

@@ -58,3 +58,27 @@ final class LogRefusalTests: XCTestCase {
         }
     }
 }
+
+/// A swap that would throw logged sets away asks first, and says how many.
+@MainActor
+final class SwapConfirmTests: XCTestCase {
+    private var keep: [ModelContainer] = []
+
+    func test_swapQuestion_countsTheLoggedSets_andIsSilentWithNone() throws {
+        let c = try ModelContainer(for: AppSchema.makeSchema(), configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none))
+        keep.append(c)
+        let ctx = ModelContext(c)
+        let item = SessionItem(order: 1, exerciseId: "push_up", targetReps: 8, targetSets: 3, targetRIR: 2, suggestedLoad: 0)
+        let session = Session(date: Date(), status: .planned, weekIndex: 1, dayLabel: "Upper A", items: [item])
+        ctx.insert(session)
+        try ctx.save()
+        let vm = SessionScreenViewModel(session: session)
+        let id = vm.exercises[0].id, name = vm.exercises[0].name
+        XCTAssertNil(vm.swapQuestion(at: 0))
+        vm.handleSetLogged(exerciseID: id, setIndex: 1, context: ctx)
+        XCTAssertEqual(vm.swapQuestion(at: 0), "1 logged set of \(name) will be removed.")
+        vm.handleSetLogged(exerciseID: id, setIndex: 2, context: ctx)
+        XCTAssertEqual(vm.swapQuestion(at: 0), "2 logged sets of \(name) will be removed.")
+        XCTAssertNil(vm.swapQuestion(at: 5))
+    }
+}
