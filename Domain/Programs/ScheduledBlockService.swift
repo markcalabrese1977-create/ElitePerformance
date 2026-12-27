@@ -24,6 +24,17 @@ enum ScheduledBlockService {
             .map { calendar.startOfDay(for: $0.startDate) }.min()
     }
 
+    /// Today's one line while a due block waits for a Flexible block to be finished; nil when none does.
+    static func todayLine(in sessions: [Session], calendar: Calendar = .current, now: Date = Date()) -> String? {
+        let blocks = sessions.compactMap(\.meso)
+        guard let d = blocks.filter({ $0.status == .draft && !$0.isMaintenance && calendar.startOfDay(for: $0.startDate) <= calendar.startOfDay(for: now) })
+            .min(by: { $0.startDate < $1.startDate }) else { return nil }
+        var seen = Set<PersistentIdentifier>()
+        let left = blocks.filter { $0.status == .active && seen.insert($0.persistentModelID).inserted }.flatMap(ProgramOrder.unfinished).count
+        guard left > 0 else { return nil }
+        return "\(d.name) is waiting: \(left) session\(left == 1 ? "" : "s") left in your current block."
+    }
+
     /// True for a session activation will delete: the active block's (an active maintenance block's too) planned, unlogged session on or after the scheduled start. Lists
     /// hide these (the scheduled block's sessions stand in their place), so the same day never shows twice and an edit is never made to
     /// a session that is about to go. The same rule as `activateIfDue`'s deletion.

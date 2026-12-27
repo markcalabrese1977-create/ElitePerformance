@@ -1329,6 +1329,20 @@ final class FlexibleScheduledBlockTests: FlexibleOrderTestCase {
         XCTAssertEqual(ScheduledBlockService.endCurrentMessage, "Its sessions not yet done are marked skipped. Nothing is deleted, and History doesn't change.")
     }
 
+    func test_today_saysABlockIsWaiting_onlyOnceItsDateHasCome_andOnlyOnFlexible() throws {
+        func line(_ w: (b: Block, draft: MesoBlock, opener: Session), on day: Int) throws -> String? {
+            ScheduledBlockService.todayLine(in: try w.b.ctx.fetch(FetchDescriptor<Session>()), now: at(12, day, 9))
+        }
+        let w = try world(.flexible)
+        XCTAssertNil(try line(w, on: 17))
+        XCTAssertEqual(try line(w, on: 18), "Next is waiting: 3 sessions left in your current block.")
+        w.b.first.skippedAt = now; w.b.second.skippedAt = now
+        XCTAssertEqual(try line(w, on: 22), "Next is waiting: 1 session left in your current block.")
+        w.b.next.status = .completed
+        XCTAssertNil(try line(w, on: 22))
+        XCTAssertNil(try line(try world(.fixed), on: 22))
+    }
+
     func test_aFixedBlock_startsOnItsDate_asBefore() throws {
         let w = try world(.fixed)
         XCTAssertFalse(ScheduledBlockService.canEndCurrent(in: w.b.ctx, now: at(12, 22, 9)))
@@ -1786,5 +1800,21 @@ final class ScheduleStyleSwitchTests: FlexibleOrderTestCase {
         let lines = RestoreRestDaysText.styleNotes.split(separator: "\n")
         XCTAssertEqual(lines.count, 2)
         XCTAssertTrue(lines[0].hasPrefix("Fixed days:")); XCTAssertTrue(lines[1].hasPrefix("Flexible:"))
+    }
+}
+
+@MainActor
+final class TodayWaitingLineScreenTests: BlockRescheduleTestCase {
+    func test_theRealTodayScreen_showsTheLine() async throws {
+        let ctx = try context()
+        let current = block(ctx, start: at(12, 7)); current.scheduleStyle = ScheduleStyle.flexible.rawValue
+        session(ctx, current, at(12, 14, 12), week: 1, item(100)).programIndex = 1
+        let draft = MesoBlock(name: "Next", startDate: at(12, 18), status: .draft)
+        ctx.insert(draft)
+        session(ctx, draft, at(12, 18, 12), week: 1, item(100)).programIndex = 1
+        try ctx.save()
+        let window = try show(TodayTabView().modelContainer(keep.last!))
+        defer { window.isHidden = true }
+        try await until("the line") { self.element("Next is waiting: 1 session left in your current block.", in: window) != nil }
     }
 }

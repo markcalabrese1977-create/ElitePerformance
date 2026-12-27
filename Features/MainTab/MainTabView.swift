@@ -147,6 +147,12 @@ struct TodayTabView: View {
                     }
                 }
 
+                if let line = ScheduledBlockService.todayLine(in: sessions) {
+                    Section {
+                        Text(line).font(.footnote).foregroundStyle(.orange)
+                    }
+                }
+
                 Section {
                     headerCard
                 }
