@@ -2869,11 +2869,10 @@ final class SessionScreenViewModel: ObservableObject {
             var ending: String?
             if !session.countsAsPerformance {
                 ending = CoachingEngine.shortItemReducedEnding
-            } else if let target = PlanMemoryEngine.nextTargetItem(for: item, after: session, in: all, includingStarted: true) {
-                // Once the next one is started the note stays as it was: nothing more is written there.
-                guard let next = all.first(where: { s in s.items.contains { $0 === target } }), PlanMemoryEngine.takesCarryForward(next)
-                else { continue }
+            } else if let target = PlanMemoryEngine.writableTarget(for: item, after: session, in: all) {
                 ending = CoachingEngine.shortItemEnding(source: item, target: target, unit: loadUnit)
+            } else if PlanMemoryEngine.nextTargetItem(for: item, after: session, in: all, includingStarted: true) != nil {
+                continue   // once the next one is started the note stays as it was: nothing more is written there
             }
             guard let note = exercises[i].shortItemNote(ending: ending) else { continue }
             exercises[i].coachMessage = note

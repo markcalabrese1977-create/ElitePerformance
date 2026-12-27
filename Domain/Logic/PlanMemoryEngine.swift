@@ -485,6 +485,19 @@ struct PlanMemoryEngine {
     static func writableTarget(for sourceItem: SessionItem, after session: Session, in sessions: [Session]) -> SessionItem? {
         guard let item = nextTargetItem(for: sourceItem, after: session, in: sessions, includingStarted: true),
               let target = sessions.first(where: { $0.items.contains { $0 === item } }), takesCarryForward(target) else { return nil }
+        // Nor past a started one that did not hold the lift: in a block, no session of this day (and week letter) trained since may lie
+        // between. A deload week carries nothing on, so it does not count.
+        let day = session.dayLabel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard let block = session.meso?.persistentModelID, !day.isEmpty else { return item }
+        func letter(_ i: SessionItem) -> String { i.waveRaw?.trimmingCharacters(in: .whitespaces).lowercased() ?? "" }
+        let wave = letter(sourceItem)
+        for between in sessionsAfter(session, in: sessions, includingStarted: true) {
+            if between === target { break }
+            guard between.meso?.persistentModelID == block, SessionDayLabelMatcher.matches(between.dayLabel, session.dayLabel),
+                  !between.items.contains(where: { letter($0) == "deload" }),
+                  wave.isEmpty || between.items.contains(where: { letter($0) == wave }) else { continue }
+            if !takesCarryForward(between) { return nil }
+        }
         return item
     }
 

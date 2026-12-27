@@ -7847,6 +7847,25 @@ final class CarryForwardStartedTargetTests: XCTestCase {
     func test_flexible_aNextSessionWithALoggedSet_isNotWritten() throws { try check(true, oneSetLogged) }
     func test_flexible_aNextSessionWithASkippedSet_isNotWritten() throws { try check(true, oneSetSkipped) }
 
+    /// The next one was trained with another lift in this one's place: it is still started, and nothing goes past it.
+    func test_aFinishedNextSessionWithoutTheLift_stopsTheWrite() throws {
+        for flexible in [false, true] {
+            try check(flexible) { i, s in
+                s.status = .completed; i.exerciseId = "leg_press"; i.actualReps = [8]; i.actualLoads = [90]
+            }
+        }
+    }
+
+    func test_anUnstartedNextSessionWithoutTheLift_isPassedOver() throws {
+        let ctx = try context()
+        let b = block(ctx, flexible: false)
+        let source = week(ctx, b, 1, .completed, source: true)
+        week(ctx, b, 2, .planned).items[0].exerciseId = "leg_press"
+        let later = week(ctx, b, 3, .planned)
+        try replay(ctx, source)
+        XCTAssertGreaterThan(loads(later), 0)
+    }
+
     func test_anUnstartedNextSession_isStillWritten() throws {
         for flexible in [false, true] {
             let ctx = try context()
