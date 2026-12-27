@@ -242,7 +242,11 @@ enum MesoComparer {
         }
 
         func adherence(_ key: String) -> AdherenceStat {
-            let rs = snapshot.sessions.filter { $0.mesoKey == key && !$0.isMaintenance && (($0.plannedDate ?? $0.date) <= asOf) }
+            // Fixed days: done out of what was dated by now. Flexible: done out of the block's own sessions.
+            let rs = snapshot.sessions.filter {
+                $0.mesoKey == key && !$0.isMaintenance
+                    && ($0.isFlexibleBlock ? !$0.isAddedByLifter : (($0.plannedDate ?? $0.date) <= asOf))
+            }
             return AdherenceStat(completed: rs.filter(\.isPerformed).count, planned: rs.count)
         }
 

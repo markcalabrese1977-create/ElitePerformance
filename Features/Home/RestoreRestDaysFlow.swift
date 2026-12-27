@@ -1,15 +1,18 @@
 import SwiftUI
 import SwiftData
 
-/// Text for the "Restore rest days" screen. Pure, so the tests read the same strings the screen shows.
+/// Text for the "Schedule and rest days" screen. Pure, so the tests read the same strings the screen shows.
 enum RestoreRestDaysText {
-    static let title = "Restore rest days"
-    static let footer = "Only dates, this rest pattern and the switch above change: loads, weeks, exercises and logged work stay as they are. A backup is made first."
+    static let title = "Schedule and rest days"
+    static let styleHeader = "Schedule"
+    static func styleName(_ s: ScheduleStyle) -> String { s == .flexible ? "Flexible" : "Fixed days" }
+    static let styleNotes = "Fixed days: each session has its own date, and one that passes is shown as missed.\nFlexible: sessions are done in program order whenever you train; a date is only the earliest it is expected."
+    static let footer = "Only dates, the schedule style, this rest pattern and the switch change: loads, weeks, exercises and logged work stay as they are. A backup is made first."
     static let switchTitle = "No same body half on back-to-back days"
     static let switchNote = "Counts two upper days, or two lower days, as too alike to train back to back. Your rest pattern changes only if you change it."
     static let nothingToChange = "Your sessions already have their rest days, so there's nothing to move."
 
-    /// The menu item is there only for a block that knows its rest pattern.
+    /// The menu item is there for any block; the rest pattern's controls only for one that knows its pattern.
     static let suggestTitle = "Suggest"
     static func editorFooter(keepingHalvesApart: Bool) -> String {
         "Suggest fills in a rest day only where two neighbouring days train \(keepingHalvesApart ? "the same half of the body" : "mostly the same muscles"). Add more if you want them. Nothing changes until you confirm."
@@ -22,7 +25,7 @@ enum RestoreRestDaysText {
         return days % 7 == 0 ? nil : "This pattern repeats every \(days) days, not 7, so your training days will stop falling on the same weekdays."
     }
 
-    static func isOffered(for block: MesoBlock?) -> Bool { block?.dayGaps != nil }
+    static func isOffered(for block: MesoBlock?) -> Bool { block != nil }
 
     static func day(_ d: Date) -> String { d.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day()) }
     static func sessions(_ n: Int) -> String { "\(n) session\(n == 1 ? "" : "s")" }
@@ -50,6 +53,13 @@ enum RestoreRestDaysText {
         }
         if plan.pattern != nil { lines.append("The new rest pattern is saved to this block") }
         if let apart = plan.keepsHalvesApart { lines.append("The switch is saved to this block as \(apart ? "on" : "off")") }
+        if plan.style == .flexible { lines.append("This block becomes Flexible") }
+        if plan.style == .fixed {
+            lines.append("This block goes back to Fixed days. Nothing moves; a session dated in the past shows as missed")
+            if let start = plan.scheduledStart {
+                lines.append("Your next block starts \(day(start)): from that day, sessions of this block not done are skipped and later ones removed")
+            }
+        }
         return lines
     }
 
@@ -60,6 +70,10 @@ enum RestoreRestDaysText {
     }
 
     static func confirmTitle(_ plan: BlockReschedule.Plan) -> String {
+        if let style = plan.style {
+            return plan.changes.isEmpty ? "Back up and switch to \(styleName(style))"
+                : "Back up, switch to \(styleName(style)) and move \(sessions(plan.changes.count))"
+        }
         if !plan.changes.isEmpty { return "Back up and move \(sessions(plan.changes.count))" }
         return plan.pattern == nil && plan.keepsHalvesApart != nil ? "Back up and save the switch" : "Back up and save the pattern"
     }
@@ -97,6 +111,8 @@ struct RestoreRestDaysFlow: View {
     @State private var gaps: [Int] = []
     /// The switch as edited here, stored with the pattern on confirm.
     @State private var keepsHalvesApart = false
+    /// The schedule style as chosen here, stored on confirm.
+    @State private var style = ScheduleStyle.fixed
     @State private var suggestion: RestPatternSuggestion.Suggestion?
     @State private var errorMessage: String?
     @StateObject private var seedGuard = SeedBackupGuard()
@@ -104,11 +120,22 @@ struct RestoreRestDaysFlow: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    Picker(RestoreRestDaysText.styleHeader, selection: $style) {
+                        ForEach(ScheduleStyle.allCases, id: \.self) { Text(RestoreRestDaysText.styleName($0)).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                } header: {
+                    Text(RestoreRestDaysText.styleHeader)
+                } footer: {
+                    Text(RestoreRestDaysText.styleNotes)
+                }
                 if let names = BlockReschedule.dayNames(meso), names.count == gaps.count { editor(names) }
                 if let plan { preview(plan) }
                 if let errorMessage { Section { Text(errorMessage).foregroundStyle(.red).font(.callout) } }
             }
-            .onAppear { if plan == nil { gaps = meso.dayGaps ?? []; keepsHalvesApart = meso.keepsHalvesApart; refresh() } }
+            .onAppear { if plan == nil { gaps = meso.dayGaps ?? []; keepsHalvesApart = meso.keepsHalvesApart; style = meso.style; refresh() } }
+            .onChange(of: style) { refresh() }
             .onChange(of: gaps) { refresh() }
             .onChange(of: keepsHalvesApart) { suggestion = nil; refresh() }
             .seedBackupGuard(seedGuard)
@@ -193,7 +220,7 @@ struct RestoreRestDaysFlow: View {
     }
 
     private func refresh() {
-        plan = BlockReschedule.planRestore(meso, gaps: gaps.isEmpty ? nil : gaps, keepsHalvesApart: keepsHalvesApart, context: modelContext)
+        plan = BlockReschedule.planRestore(meso, gaps: gaps.isEmpty ? nil : gaps, keepsHalvesApart: keepsHalvesApart, style: style, context: modelContext)
     }
 
     /// A verified backup first; if it fails nothing is changed (see SeedBackupGuard).

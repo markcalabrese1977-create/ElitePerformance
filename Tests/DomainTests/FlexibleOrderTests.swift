@@ -1,6 +1,7 @@
 import XCTest
 import SwiftData
 import SwiftUI
+import Combine
 @testable import ElitePerformance
 
 /// A Flexible block is followed in program order, whatever the dates. Blocks as in `StillAheadTestCase`: Upper A done Dec 7, then
@@ -1285,5 +1286,687 @@ final class FlexibleSimilarDayTests: FlexibleRulesTestCase {
         let apart = try XCTUnwrap(RestPatternSuggestion.suggest(for: r.meso, keepingHalvesApart: true, context: r.ctx))
         XCTAssertEqual(RestPatternSuggestion.suggest(for: r.meso, context: r.ctx), apart, "Suggest reads the block")
         XCTAssertNotEqual(RestPatternSuggestion.suggest(for: r.meso, keepingHalvesApart: false, context: r.ctx), apart)
+    }
+}
+
+/// A scheduled block and a Flexible current block: the date alone ends nothing.
+@MainActor
+final class FlexibleScheduledBlockTests: FlexibleOrderTestCase {
+    private var sandbox: DefaultsSandbox!
+    override func setUp() { super.setUp(); sandbox = DefaultsSandbox() }
+    override func tearDown() { sandbox.restore(); super.tearDown() }
+
+    /// A draft due Fri Dec 18, "today" Tue Dec 22.
+    private func world(_ style: ScheduleStyle) throws -> (b: Block, draft: MesoBlock, opener: Session) {
+        let b = try make(style)
+        let draft = MesoBlock(name: "Next", startDate: at(12, 18), status: .draft)
+        b.ctx.insert(draft)
+        let opener = session(b.ctx, draft, at(12, 18, 12), item(100))
+        opener.programIndex = 1; opener.plannedDate = at(12, 18, 12)
+        try b.ctx.save()
+        return (b, draft, opener)
+    }
+
+    private func activate(_ b: Block, on day: Int = 22, ending: Bool = false) -> ScheduledBlockService.Activation {
+        ScheduledBlockService.activateIfDue(context: b.ctx, now: at(12, day, 9), endingCurrent: ending)
+    }
+
+    func test_onItsDate_aFlexibleBlockWithSessionsToDo_isLeftAlone() throws {
+        let w = try world(.flexible)
+        let r = activate(w.b)
+        XCTAssertEqual(r.outcome, .waiting)
+        XCTAssertEqual(r.notice, "Next is waiting: your current block still has 3 sessions to do. It starts when they are done, or end the block to start it now.")
+        XCTAssertEqual(w.draft.status, .draft); XCTAssertEqual(w.b.meso.status, .active)
+        XCTAssertTrue([w.b.first, w.b.second, w.b.next].allSatisfy { $0.skippedAt == nil && $0.status == .planned })
+        XCTAssertEqual(try w.b.ctx.fetch(FetchDescriptor<Session>()).count, 5, "nothing deleted")
+        XCTAssertTrue(ScheduledBlockService.canEndCurrent(in: w.b.ctx, now: at(12, 22, 9)))
+    }
+
+    func test_endingTheCurrentBlock_doesNotPromiseItsSkippedSessionsAreInHistory() throws {
+        let w = try world(.flexible)
+        let before = try w.b.ctx.fetch(FetchDescriptor<SessionHistory>()).count
+        XCTAssertEqual(activate(w.b, ending: true).outcome, .activated)
+        XCTAssertEqual(try w.b.ctx.fetch(FetchDescriptor<SessionHistory>()).count, before)
+        XCTAssertEqual(ScheduledBlockService.endCurrentMessage, "Its sessions not yet done are marked skipped. Nothing is deleted, and History doesn't change.")
+    }
+
+    func test_today_saysABlockIsWaiting_onlyOnceItsDateHasCome_andOnlyOnFlexible() throws {
+        func line(_ w: (b: Block, draft: MesoBlock, opener: Session), on day: Int) throws -> String? {
+            ScheduledBlockService.todayLine(in: try w.b.ctx.fetch(FetchDescriptor<Session>()), now: at(12, day, 9))
+        }
+        let w = try world(.flexible)
+        XCTAssertNil(try line(w, on: 17))
+        XCTAssertEqual(try line(w, on: 18), "Next is waiting: 3 sessions left in your current block.")
+        w.b.first.skippedAt = now; w.b.second.skippedAt = now
+        XCTAssertEqual(try line(w, on: 22), "Next is waiting: 1 session left in your current block.")
+        w.b.next.status = .completed
+        XCTAssertNil(try line(w, on: 22))
+        XCTAssertNil(try line(try world(.fixed), on: 22))
+    }
+
+    func test_aFixedBlock_startsOnItsDate_asBefore() throws {
+        let w = try world(.fixed)
+        XCTAssertFalse(ScheduledBlockService.canEndCurrent(in: w.b.ctx, now: at(12, 22, 9)))
+        XCTAssertEqual(activate(w.b).outcome, .activated)
+        XCTAssertNotNil(w.b.first.skippedAt)
+        XCTAssertEqual(w.draft.startDate, at(12, 18), "Fixed days keeps the date")
+        XCTAssertEqual(try w.b.ctx.fetch(FetchDescriptor<Session>()).count, 3, "done, the skipped one and the new one")
+    }
+
+    func test_nothingOfAFlexibleBlock_isHiddenAsReplaced() throws {
+        for (style, replaced) in [(ScheduleStyle.flexible, false), (.fixed, true)] {
+            let w = try world(style)
+            XCTAssertEqual(ScheduledBlockService.isReplaced(w.b.next, scheduledStart: at(12, 18)), replaced, "\(style)")
+            XCTAssertEqual(ProgramListSessions.activeBlockFuture([w.b.first, w.b.second, w.b.next, w.opener], now: at(12, 22, 9)).contains { $0 === w.b.next }, !replaced, "\(style)")
+        }
+    }
+
+    func test_endingTheBlock_skipsWhatIsLeft_deletesNothing_andMovesTheNewBlockByAWeek() throws {
+        let w = try world(.flexible)
+        XCTAssertEqual(activate(w.b, ending: true).outcome, .activated)
+        XCTAssertEqual(w.draft.status, .active); XCTAssertEqual(w.b.meso.status, .archived)
+        XCTAssertTrue([w.b.first, w.b.second, w.b.next].allSatisfy { $0.skippedAt != nil })
+        XCTAssertEqual(try w.b.ctx.fetch(FetchDescriptor<Session>()).count, 5)
+        XCTAssertEqual(w.draft.startDate, at(12, 25))
+        XCTAssertEqual(w.opener.date, at(12, 25, 12)); XCTAssertEqual(w.opener.plannedDate, at(12, 25, 12))
+    }
+
+    func test_finishedAfterItsDate_theNewBlockStarts_movedByAWeek() throws {
+        let w = try world(.flexible)
+        for s in [w.b.first, w.b.second, w.b.next] { try finish(s, on: 21, in: w.b.ctx) }
+        XCTAssertEqual(activate(w.b).outcome, .activated)
+        XCTAssertEqual(w.draft.startDate, at(12, 25))
+    }
+
+    func test_finishedBeforeItsDate_theNewBlockKeepsItsDate() throws {
+        let w = try world(.flexible)
+        for s in [w.b.first, w.b.second, w.b.next] { try finish(s, on: 17, in: w.b.ctx) }
+        XCTAssertEqual(activate(w.b).outcome, .activated)
+        XCTAssertEqual(w.draft.startDate, at(12, 18))
+    }
+
+    func test_aStartedSession_holdsEvenWhenEnding() throws {
+        let w = try world(.flexible)
+        w.b.first.items[0].actualReps = [8]; w.b.first.items[0].actualLoads = [100]
+        try w.b.ctx.save()
+        XCTAssertTrue(ScheduledBlockService.canEndCurrent(in: w.b.ctx, now: at(12, 22, 9)), "offered, and refused on the tap")
+        XCTAssertTrue(ScheduledBlockService.hasStartedSession(in: w.b.ctx))
+        let r = activate(w.b, ending: true)
+        XCTAssertEqual(r.outcome, .waiting)
+        XCTAssertEqual(r.notice, "Finish your session in progress first: log or skip its remaining sets.")
+        XCTAssertNil(w.b.second.skippedAt)
+        XCTAssertEqual(w.b.meso.status, .active)
+    }
+
+    func test_aFailedSave_putsTheNewBlocksDatesBack() throws {
+        struct Failure: Error {}
+        let w = try world(.flexible)
+        var saves = 0
+        ScheduledBlockService.saveContext = { saves += 1; if saves > 1 { throw Failure() }; try $0.save() }
+        defer { ScheduledBlockService.saveContext = { try $0.save() } }
+        XCTAssertEqual(activate(w.b, ending: true).outcome, .failed)
+        XCTAssertEqual(w.draft.startDate, at(12, 18)); XCTAssertEqual(w.opener.date, at(12, 18, 12))
+        XCTAssertNil(w.b.first.skippedAt); XCTAssertEqual(w.b.meso.status, .active)
+    }
+
+    func test_aWaitingBlock_doesNotStopAFlexibleBlockFromLayingItsDays() throws {
+        for (style, refused) in [(ScheduleStyle.flexible, false), (.fixed, true)] {
+            let w = try world(style)
+            let plan = BlockReschedule.planShift(w.b.first, days: 14, context: w.b.ctx, now: at(12, 14, 9))
+            XCTAssertEqual(plan.refusal != nil, refused, "\(style) \(String(describing: plan.refusal))")
+        }
+    }
+
+    func test_theWords_sayItWaits() throws {
+        for (style, waits) in [(ScheduleStyle.flexible, true), (.fixed, false)] {
+            let w = try world(style)
+            for text in [ScheduledBlockService.startRule(for: w.draft, waitsFor: w.b.meso),
+                         PreparedProgramSeeder.scheduleText(startDay: at(12, 18), context: w.b.ctx),
+                         PreparedProgramSeeder.scheduleConfirmText(startDay: at(12, 18), context: w.b.ctx)] {
+                XCTAssertEqual(text.contains("once your current block is finished"), waits, text)
+            }
+        }
+    }
+}
+
+/// Loading or replacing a program over a Flexible block goes by program order, not by date. "Today" is Tue Dec 22; Dec 14 and 21 are
+/// past-dated and still to do.
+@MainActor
+final class FlexibleProgramLoadTests: FlexibleOrderTestCase {
+    private var sandbox: DefaultsSandbox!
+    override func setUp() { super.setUp(); sandbox = DefaultsSandbox() }
+    override func tearDown() { sandbox.restore(); super.tearDown() }
+
+    /// `next` (Dec 28) skipped, so the one future-dated session is not still to do.
+    private func world(_ style: ScheduleStyle = .flexible) throws -> Block {
+        let b = try make(style)
+        b.next.skippedAt = at(12, 20)
+        try b.ctx.save()
+        return b
+    }
+
+    private func dates(_ sessions: [Session]) -> [Int] { sessions.map { cal.component(.day, from: $0.date) }.sorted() }
+
+    func test_replacing_takesWhatIsStillToDo_whateverItsDate_andKeepsASkippedOne() throws {
+        for (style, gone) in [(ScheduleStyle.flexible, [14, 21]), (.fixed, [28])] {
+            let b = try world(style)
+            let plan = DUPProgramReplaceService.plan(startDate: at(12, 25), context: b.ctx, now: now)
+            XCTAssertEqual(dates(plan.sessionsToDelete), gone, "\(style)")
+            XCTAssertEqual(plan.byProgramOrder, style == .flexible)
+            XCTAssertEqual(plan.message.hasPrefix("2 sessions not yet done"), style == .flexible, plan.message)
+        }
+    }
+
+    func test_aStartedSession_stopsTheReplacement_evenThoughItsDateIsPast() throws {
+        let b = try world()
+        b.first.items[0].actualReps = [8]; b.first.items[0].actualLoads = [100]
+        try b.ctx.save()
+        let plan = DUPProgramReplaceService.plan(startDate: at(12, 25), context: b.ctx, now: now)
+        XCTAssertEqual(dates(plan.blockers), [14])
+        XCTAssertTrue(plan.message.contains("of your current block is in progress"), plan.message)
+    }
+
+    func test_thePreparedProgram_offersToSkipEverythingStillToDo_andDeletesNone() throws {
+        let b = try world()
+        let plan = PreparedProgramSeeder.plan(startDate: at(12, 25), deloadFirst: false, context: b.ctx, now: now)
+        XCTAssertEqual(dates(plan.toSkip), [14, 21])
+        XCTAssertEqual(plan.issues, ["Your current block still has 2 sessions to do. Finish them first; nothing was changed."])
+        try PreparedProgramSeeder.apply(startDate: at(12, 25), deloadFirst: false, skipping: Set(plan.toSkip.compactMap(\.id)), context: b.ctx, now: now)
+        XCTAssertEqual(dates(b.meso.sessions), [7, 14, 21, 28])
+        XCTAssertNotNil(b.first.skippedAt); XCTAssertNotNil(b.second.skippedAt)
+    }
+
+    func test_aMaintenanceBlock_takesWhatIsStillToDo_keepsTheRest_andItsDayFromTheDeletedOnes() throws {
+        for fromSource in [true, false] {
+            let b = try world()
+            b.first.dayLabel = "Lower A"
+            let logged = try added(b, day: 26); logged.items[0].actualReps = [8]; logged.status = .completed
+            try b.ctx.save()
+            if fromSource {
+                try MaintenanceProgramSeeder.seed(from: b.meso, trainingWeekdays: [2, 6], totalWeeks: 1, startDate: at(12, 25), context: b.ctx)
+            } else {
+                try MaintenanceProgramSeeder.seedFromNewProgram(template: PPL3WeekTemplate.template, totalWeeks: 1, startDate: at(12, 25), context: b.ctx)
+            }
+            let all = try b.ctx.fetch(FetchDescriptor<Session>())
+            let left = all.filter { $0.meso?.name == b.meso.name }
+            XCTAssertEqual(dates(left), [7, 26, 28], "\(fromSource): the added one was finished, so it stays")
+            if fromSource {
+                let labels = Set(all.filter { $0.meso?.isMaintenance == true }.compactMap(\.dayLabel))
+                XCTAssertTrue(labels.contains("Lower A"), "read before it was deleted: \(labels)")
+            }
+        }
+    }
+
+}
+
+/// No maintenance load ends a block that holds a started session: it refuses and changes nothing. "Today" is Tue Dec 22.
+@MainActor
+final class MaintenanceRefusesStartedTests: FlexibleOrderTestCase {
+    private var sandbox: DefaultsSandbox!
+    override func setUp() { super.setUp(); sandbox = DefaultsSandbox() }
+    override func tearDown() { sandbox.restore(); super.tearDown() }
+
+    private let message = "Finish your session in progress first: log or skip its remaining sets."
+
+    private func load(_ b: Block, fromSource: Bool) throws {
+        if fromSource {
+            try MaintenanceProgramSeeder.seed(from: b.meso, trainingWeekdays: [2, 6], totalWeeks: 1, startDate: at(12, 25), context: b.ctx)
+        } else {
+            try MaintenanceProgramSeeder.seedFromNewProgram(template: PPL3WeekTemplate.template, totalWeeks: 1, startDate: at(12, 25), context: b.ctx)
+        }
+    }
+
+    func test_aStartedSession_refusesTheLoad_andNothingChanges() throws {
+        for style in ScheduleStyle.allCases {
+            for fromSource in [true, false] {
+                for (status, logged) in [(SessionStatus.inProgress, true), (.planned, true), (.inProgress, false)] {
+                    let b = try make(style)
+                    if logged { b.next.items[0].actualReps = [8]; b.next.items[0].actualLoads = [100] }
+                    b.next.status = status
+                    try b.ctx.save()
+                    let what = "\(style) \(fromSource) \(status) \(logged)"
+                    let sessions = try b.ctx.fetch(FetchDescriptor<Session>()).count
+                    XCTAssertThrowsError(try load(b, fromSource: fromSource), what) { XCTAssertEqual($0.localizedDescription, message) }
+                    XCTAssertEqual(try b.ctx.fetch(FetchDescriptor<Session>()).count, sessions, what)
+                    XCTAssertEqual(try b.ctx.fetch(FetchDescriptor<MesoBlock>()).count, 1, what)
+                    XCTAssertEqual(b.meso.status, .active, what)
+                }
+            }
+        }
+    }
+
+    func test_onceFinished_orSkippedWithNothingLogged_theLoadGoesAhead() throws {
+        for style in ScheduleStyle.allCases {
+            for finish in [true, false] {
+                let b = try make(style)
+                b.next.status = .inProgress
+                if finish {
+                    b.next.items[0].actualReps = [8]; b.next.items[0].actualLoads = [100]
+                    b.next.status = .completed
+                } else {
+                    try SessionItemEditService.skipUnlogged(b.next, in: b.ctx)
+                }
+                try b.ctx.save()
+                XCTAssertNoThrow(try load(b, fromSource: true), "\(style) \(finish)")
+                XCTAssertEqual(b.meso.status, .archived)
+            }
+        }
+    }
+
+    /// Replace Program (and the prepared program, which goes through it): a started session dated before the new start counts too.
+    func test_replacingTheProgram_refusesOverAStartedSessionFromBeforeTheStart() throws {
+        for style in ScheduleStyle.allCases {
+            let b = try make(style)
+            b.first.status = .inProgress
+            b.first.items[0].actualReps = [8]; b.first.items[0].actualLoads = [100]
+            try b.ctx.save()
+            XCTAssertThrowsError(try DUPProgramReplaceService.replacePlannedProgram(
+                startDate: at(12, 25), trainingWeekdays: [2, 4, 6], context: b.ctx, template: PPL3WeekTemplate.template, now: at(12, 22))) {
+                if style == .fixed { XCTAssertEqual($0.localizedDescription, message) }
+            }
+            XCTAssertEqual(b.meso.status, .active, "\(style)")
+            XCTAssertEqual(try b.ctx.fetch(FetchDescriptor<MesoBlock>()).count, 1, "\(style)")
+        }
+    }
+
+    func test_repairingAnExtension_refusesWhenOneOfItsSessionsIsStarted() throws {
+        for style in ScheduleStyle.allCases {
+            let b = try make(style)
+            b.meso.totalWeeks = 4
+            b.next.items[0].actualReps = [8]; b.next.items[0].actualLoads = [100]
+            try b.ctx.save()
+            let before = try b.ctx.fetch(FetchDescriptor<Session>()).count
+            XCTAssertThrowsError(try MaintenanceProgramSeeder.repairExtension(block: b.meso, originalWeeks: 2, additionalWeeks: 1, context: b.ctx)) {
+                XCTAssertEqual($0.localizedDescription, message)
+            }
+            let all = try b.ctx.fetch(FetchDescriptor<Session>())
+            XCTAssertEqual(all.count, before, "\(style): nothing deleted, the unlogged week 3 included")
+            XCTAssertEqual(b.next.items[0].actualReps.first, 8)
+            XCTAssertEqual(b.meso.totalWeeks, 4)
+        }
+    }
+}
+
+/// Start next meso over a Flexible block. "Today" is Tue Dec 22; Dec 14 and 21 are past-dated and still to do.
+@MainActor
+final class FlexibleNextMesoDateTests: FlexibleOrderTestCase {
+    private var sandbox: DefaultsSandbox!
+    override func setUp() { super.setUp(); sandbox = DefaultsSandbox() }
+    override func tearDown() { sandbox.restore(); super.tearDown() }
+
+    private func dates(_ sessions: [Session]) -> [Int] { sessions.map { cal.component(.day, from: $0.date) }.sorted() }
+
+    private func plan(_ b: Block, ending: Bool = true, start: Date? = nil) -> SessionItemEditService.NextMesoPlan {
+        SessionItemEditService.planNextMeso(meso: b.meso, name: "Next", startDate: start ?? at(12, 25), endOldMesoNow: ending, context: b.ctx, now: now)
+    }
+
+    func test_everySessionStillToDo_isRemaining_andGoesWhenTheBlockIsEnded() throws {
+        for (style, left) in [(ScheduleStyle.flexible, [14, 21, 28]), (.fixed, [28])] {
+            let b = try make(style)
+            XCTAssertEqual(dates(SessionItemEditService.remainingSessions(of: b.meso, now: now)), left, "\(style)")
+            XCTAssertEqual(dates(plan(b).sessionsToDelete), left, "\(style)")
+            XCTAssertEqual(plan(b, ending: false).refusals.contains(.oldMesoHasRemainingSessions), true)
+        }
+    }
+
+    func test_theLatestSessionOfADay_isTheLatestInTheProgram_whateverItsDate() throws {
+        for (style, load) in [(ScheduleStyle.flexible, "next"), (.fixed, "first")] {
+            let b = try make(style)
+            b.next.items[0].targetReps = 11
+            b.first.date = at(12, 30, 12); b.first.items[0].targetReps = 5
+            try b.ctx.save()
+            let tpl = try XCTUnwrap(plan(b, start: at(12, 31)).sessions.first?.templateSession)
+            XCTAssertTrue(tpl === (load == "next" ? b.next : b.first), "\(style)")
+        }
+    }
+
+    func test_aSkippedSessionOfAFlexibleBlock_takesNoDayInTheNewOne() throws {
+        for (style, collides) in [(ScheduleStyle.flexible, false), (.fixed, true)] {
+            let b = try make(style)
+            b.next.skippedAt = at(12, 20)
+            try b.ctx.save()
+            let p = plan(b, start: at(12, 28))
+            XCTAssertEqual(p.refusals.contains(.dateCollision), collides, "\(style) \(p.refusals)")
+            if !collides { XCTAssertNoThrow(try SessionItemEditService.startNextMeso(p, in: b.ctx)) }
+        }
+    }
+}
+
+/// The Meso Summary of a Flexible block counts sessions, not dates. "Today" is Tue Dec 22.
+@MainActor
+final class FlexibleSummaryTests: FlexibleOrderTestCase {
+    func test_theHeader_isDoneOutOfTheBlocksTotal() throws {
+        for (style, text) in [(ScheduleStyle.flexible, "Week 2 of 4 · 1/4 sessions"), (.fixed, "Week 4 of 4 · 1/3 sessions")] {
+            let b = try make(style)
+            b.meso.totalWeeks = 4
+            _ = try added(b, day: 30)
+            b.meso.sessions.first { $0.programIndex == nil }?.date = at(12, 30, 12)
+            try b.ctx.save()
+            let h = MesoHeader.of(b.meso, now: now)
+            if style == .flexible { XCTAssertEqual("\(h.weekText) · \(h.sessionsText)", text) }
+            else { XCTAssertNotEqual("\(h.sessionsText)", "1/4 sessions", "Fixed days still counts what is due") }
+        }
+    }
+
+    func test_whatIsLeft_isACount_andAPastDateDoesNotMakeItTheFinalWeek() throws {
+        let b = try make(.flexible)
+        for s in [b.first, b.second, b.next] { s.date = at(12, 1, 12) }
+        try b.ctx.save()
+        let r = MesoRemaining.of(b.meso, now: now)
+        XCTAssertEqual(r.remainingSessions, 3); XCTAssertEqual(r.weeksRemaining, 3); XCTAssertFalse(r.isFinalWeekOrOver)
+        XCTAssertNil(r.lastPlannedDate)
+        XCTAssertEqual(r.defaultStart, at(12, 23))
+        XCTAssertEqual(r.cardHeadline(week: 2, totalWeeks: 4, finalWeekGuidance: "x"),
+                       "Week 2 of 4 · 3 sessions left. Pick the next block when this one is nearly done.")
+    }
+}
+
+/// Adherence against the previous block, for a Flexible block: nothing is due by a date. "Today" is Tue Dec 22.
+@MainActor
+final class FlexibleAdherenceTests: FlexibleOrderTestCase {
+    func test_adherenceAgainstThePreviousBlock_isDoneOutOfTheBlocksSessions() throws {
+        for (style, planned) in [(ScheduleStyle.flexible, 4), (.fixed, 3)] {
+            let b = try make(style)
+            let previous = block(b.ctx, start: at(11, 2))
+            previous.status = .archived
+            let s = session(b.ctx, previous, at(11, 2, 12), item(100), status: .completed)
+            done(s.items[0], reps: 8, load: 100); s.completedAt = s.date; s.programIndex = 1
+            _ = try added(b, day: 30)
+            b.meso.sessions.first { $0.programIndex == nil }?.date = at(12, 15, 12)
+            try b.ctx.save()
+            let engine = AnalyticsEngine(sessions: try b.ctx.fetch(FetchDescriptor<Session>()), customExercises: [], bodyWeight: nil)
+            let c = try XCTUnwrap(engine.mesoComparison(blocks: [previous, b.meso], customs: [], profile: nil, asOf: now,
+                                                        currentKey: b.meso.id?.uuidString ?? "\(b.meso.persistentModelID)"))
+            XCTAssertEqual(c.adherenceCurrent.completed, 1)
+            // Flexible: the block's four own sessions. Fixed days: the three dated by now, the added one among them.
+            XCTAssertEqual(c.adherenceCurrent.planned, planned, "\(style)")
+        }
+    }
+}
+
+/// Adherence and weekly sets for a Flexible block: nothing is due by a date. "Today" is Tue Dec 22.
+@MainActor
+final class FlexibleAnalyticsTests: FlexibleOrderTestCase {
+    private func snapshot(_ b: Block) throws -> AnalyticsSnapshot {
+        AnalyticsEngine(sessions: try b.ctx.fetch(FetchDescriptor<Session>()), customExercises: [], bodyWeight: nil).snapshot
+    }
+}
+
+/// Weekly sets per muscle for a Flexible block: a session still to do is due in no week. "Today" is Tue Dec 22.
+@MainActor
+final class FlexibleWeeklySetsTests: FlexibleOrderTestCase {
+    /// The week of Dec 7 (the done session), with two more sessions dated in it: one still to do, one skipped.
+    private func week(_ style: ScheduleStyle) throws -> MuscleWeek {
+        let b = try make(style)
+        b.first.date = at(12, 8, 12); b.first.plannedDate = b.first.date
+        b.second.date = at(12, 9, 12); b.second.plannedDate = b.second.date; b.second.skippedAt = at(12, 9, 12)
+        try b.ctx.save()
+        let snap = AnalyticsEngine(sessions: try b.ctx.fetch(FetchDescriptor<Session>()), customExercises: [], bodyWeight: nil).snapshot
+        return try XCTUnwrap(MuscleVolume.weekly(in: snap, asOf: now).first)
+    }
+
+    func test_aSessionStillToDo_countsInNoWeek_aSkippedOneDoes() throws {
+        let flexible = try week(.flexible), fixed = try week(.fixed)
+        XCTAssertEqual([flexible.completedSessions, flexible.plannedSessions], [1, 2])
+        XCTAssertEqual([fixed.completedSessions, fixed.plannedSessions], [1, 3])
+        XCTAssertTrue(flexible.isFlexible); XCTAssertFalse(fixed.isFlexible)
+        XCTAssertEqual(flexible.sessionsText, "1"); XCTAssertEqual(fixed.sessionsText, "1/3")
+    }
+
+    func test_aSessionDone_countsInTheWeekItWasDone() throws {
+        let b = try make(.flexible)
+        done(b.first.items[0], reps: 8, load: 100)
+        b.first.status = .completed; b.first.date = at(12, 9, 12); b.first.completedAt = b.first.date; b.first.plannedDate = at(12, 16, 12)
+        try b.ctx.save()
+        let snap = AnalyticsEngine(sessions: try b.ctx.fetch(FetchDescriptor<Session>()), customExercises: [], bodyWeight: nil).snapshot
+        XCTAssertEqual(MuscleVolume.weekly(in: snap, asOf: now).first?.completedSessions, 2)
+    }
+}
+
+/// The Program tab and Today, for a Flexible block: a count done out of the total, and dates named as the earliest.
+@MainActor
+final class FlexibleProgramAndTodayReadsTests: FlexibleOrderTestCase {
+    func test_theProgramTab_countsDoneOutOfTheTotal() throws {
+        for (style, text) in [(ScheduleStyle.flexible, "1 of 4 sessions done"), (.fixed, "3 upcoming sessions")] {
+            XCTAssertEqual(ProgramListSessions.countText(try make(style).meso, upcoming: 3), text)
+        }
+    }
+
+    func test_todaysDates_areTheEarliest_onlyInAFlexibleBlock() throws {
+        for (style, flexible) in [(ScheduleStyle.flexible, true), (.fixed, false)] {
+            let b = try make(style)
+            XCTAssertEqual(TodaySessions.earliestText(b.next), flexible ? "Earliest December 28, 2026" : nil)
+            XCTAssertNil(TodaySessions.earliestText(b.done))
+            XCTAssertEqual(TodaySessions.nextLine(b.next).contains("earliest "), flexible)
+        }
+    }
+}
+
+/// The schedule style on the rest days screen. "Today" is Tue Dec 22; Dec 14 and 21 are past-dated and unstarted.
+@MainActor
+final class ScheduleStyleSwitchTests: FlexibleOrderTestCase {
+    private func world(_ style: ScheduleStyle, pattern: Bool = true) throws -> Block {
+        let b = try make(style)
+        b.meso.dayGaps = pattern ? [2] : nil
+        try b.ctx.save()
+        return b
+    }
+    private func plan(_ b: Block, _ style: ScheduleStyle) -> BlockReschedule.Plan {
+        BlockReschedule.planRestore(b.meso, style: style, context: b.ctx, now: now)
+    }
+    private func dates(_ b: Block) -> [Int] { [b.first, b.second, b.next].map { cal.component(.day, from: $0.date) } }
+
+    func test_becomingFlexible_previewsEveryUnstartedSession_andWritesOnlyOnApply() throws {
+        let b = try world(.fixed)
+        let p = plan(b, .flexible)
+        XCTAssertEqual(p.style, .flexible)
+        XCTAssertEqual(p.moves.count, 3)
+        XCTAssertEqual(b.meso.style, .fixed); XCTAssertEqual(dates(b), [14, 21, 28], "the preview writes nothing")
+        XCTAssertTrue(RestoreRestDaysText.summary(p).contains("This block becomes Flexible"))
+        XCTAssertTrue(RestoreRestDaysText.confirmTitle(p).hasPrefix("Back up, switch to Flexible and move"), RestoreRestDaysText.confirmTitle(p))
+        try BlockReschedule.apply(p, in: b.ctx)
+        XCTAssertEqual(b.meso.scheduleStyle, "flexible")
+        XCTAssertEqual(dates(b).first, 22)
+        XCTAssertEqual(cal.component(.day, from: b.done.date), 7)
+    }
+
+    func test_becomingFlexible_laysAPastSessionALaterOneOvertook() throws {
+        let b = try world(.fixed)
+        try finish(b.second, on: 21, in: b.ctx)          // the later Upper A was done: Fixed days lets the Dec 14 one go
+        XCTAssertEqual(SessionItemEditService.overdueSessions(in: b.meso.sessions, now: now).count, 0)
+        XCTAssertTrue(plan(b, .flexible).moves.contains { $0.session === b.first })
+        XCTAssertFalse(BlockReschedule.planRestore(b.meso, context: b.ctx, now: now).moves.contains { $0.session === b.first })
+    }
+
+    func test_goingBack_movesNothing() throws {
+        let b = try world(.flexible)
+        let p = plan(b, .fixed)
+        XCTAssertNil(p.refusal); XCTAssertTrue(p.isApplicable); XCTAssertTrue(p.moves.isEmpty)
+        XCTAssertEqual(RestoreRestDaysText.confirmTitle(p), "Back up and switch to Fixed days")
+        XCTAssertEqual(RestoreRestDaysText.summary(p).last, "This block goes back to Fixed days. Nothing moves; a session dated in the past shows as missed")
+        try BlockReschedule.apply(p, in: b.ctx)
+        XCTAssertNil(b.meso.scheduleStyle); XCTAssertEqual(dates(b), [14, 21, 28])
+    }
+
+    func test_goingBack_withABlockWaiting_saysWhatItsDateWillDo() throws {
+        let b = try world(.flexible)
+        let draft = MesoBlock(name: "Next", startDate: at(12, 18), status: .draft); b.ctx.insert(draft)
+        session(b.ctx, draft, at(12, 18, 12), item(100))
+        try b.ctx.save()
+        XCTAssertTrue(RestoreRestDaysText.summary(plan(b, .fixed)).last?.hasPrefix("Your next block starts") == true)
+    }
+
+    func test_theStyleCanBeSaved_onABlockWithNoPattern() throws {
+        let b = try world(.fixed, pattern: false)
+        XCTAssertEqual(BlockReschedule.planRestore(b.meso, context: b.ctx, now: now).refusal, .noPattern, "no switch, still refused")
+        let p = plan(b, .flexible)
+        XCTAssertNil(p.refusal); XCTAssertTrue(p.isApplicable)
+        try BlockReschedule.apply(p, in: b.ctx)
+        XCTAssertEqual(b.meso.style, .flexible); XCTAssertEqual(dates(b), [14, 21, 28])
+    }
+
+    func test_aFailedSave_leavesTheStyle() throws {
+        let b = try world(.fixed)
+        XCTAssertThrowsError(try BlockReschedule.apply(plan(b, .flexible), in: b.ctx, hooks: .init(forceSaveFailure: true)))
+        XCTAssertEqual(b.meso.scheduleStyle, "fixed", "as it was"); XCTAssertEqual(dates(b), [14, 21, 28])
+    }
+
+    /// The real screen: the two styles with their lines, and nothing to confirm until one is changed.
+    func test_theRealScreen_offersBothStyles() async throws {
+        let b = try world(.fixed)
+        let host = BlockRescheduleTestCase()
+        let window = try host.show(RestoreRestDaysFlow(meso: b.meso, onFinish: {}).modelContext(b.ctx))
+        addTeardownBlock { window.isHidden = true; window.rootViewController = nil }
+        try await host.until("the picker") { host.element("Flexible: sessions are done in program order", in: window) != nil }
+        XCTAssertNotNil(host.element("Fixed days: each session has its own date", in: window))
+        XCTAssertNotNil(host.element("Flexible", in: window))
+        XCTAssertNil(b.meso.scheduleStyle.flatMap { $0 == "flexible" ? $0 : nil })
+    }
+
+    func test_theScreensName_coversBothJobs() {
+        XCTAssertEqual(RestoreRestDaysText.title, "Schedule and rest days")
+    }
+
+    func test_theScreen_saysWhatEachStyleDoes() {
+        let lines = RestoreRestDaysText.styleNotes.split(separator: "\n")
+        XCTAssertEqual(lines.count, 2)
+        XCTAssertTrue(lines[0].hasPrefix("Fixed days:")); XCTAssertTrue(lines[1].hasPrefix("Flexible:"))
+    }
+}
+
+@MainActor
+final class TodayWaitingLineScreenTests: BlockRescheduleTestCase {
+    func test_theRealTodayScreen_showsTheLine() async throws {
+        let ctx = try context()
+        let current = block(ctx, start: at(12, 7)); current.scheduleStyle = ScheduleStyle.flexible.rawValue
+        session(ctx, current, at(12, 14, 12), week: 1, item(100)).programIndex = 1
+        let draft = MesoBlock(name: "Next", startDate: at(12, 18), status: .draft)
+        ctx.insert(draft)
+        session(ctx, draft, at(12, 18, 12), week: 1, item(100)).programIndex = 1
+        try ctx.save()
+        let window = try show(TodayTabView().modelContainer(keep.last!))
+        defer { window.isHidden = true }
+        try await until("the line") { self.element("Next is waiting: 1 session left in your current block.", in: window) != nil }
+    }
+}
+
+/// A screen that stays up while a load deletes sessions it listed.
+@MainActor
+final class DeletedSessionScreenTests: BlockRescheduleTestCase {
+    private var sandbox: DefaultsSandbox!
+    override func setUp() { super.setUp(); sandbox = DefaultsSandbox() }
+    override func tearDown() { sandbox.restore(); super.tearDown() }
+
+    private func world() throws -> (ModelContext, MesoBlock) {
+        _ = try context()
+        let ctx = keep.last!.mainContext
+        let b = block(ctx, start: at(12, 7)); b.scheduleStyle = ScheduleStyle.flexible.rawValue
+        for (n, day) in [14, 21, 28].enumerated() { session(ctx, b, at(12, day, 12), week: n + 1, item(100)).programIndex = n + 1 }
+        try ctx.save()
+        return (ctx, b)
+    }
+
+    /// Shows `screen`, loads maintenance underneath it and lets it redraw. A screen that reads a deleted session stops the app.
+    private func loadUnder<V: View>(_ screen: (ModelContext, MesoBlock) -> V) async throws {
+        let (ctx, b) = try world()
+        let window = try show(screen(ctx, b).modelContainer(keep.last!))
+        defer { window.isHidden = true }
+        try await Task.sleep(nanoseconds: 700_000_000)
+        try MaintenanceProgramSeeder.seed(from: b, trainingWeekdays: [2, 6], totalWeeks: 1, startDate: at(12, 25), context: ctx)
+        try await Task.sleep(nanoseconds: 1_500_000_000)
+        XCTAssertEqual(try ctx.fetch(FetchDescriptor<Session>()).filter { $0.meso === b }.count, 0, "the load deleted them")
+    }
+
+    func test_today_survivesTheLoad() async throws { try await loadUnder { _, _ in TodayTabView() } }
+    func test_program_survivesTheLoad() async throws { try await loadUnder { _, _ in NavigationStack { ProgramPlanView() } } }
+    func test_analytics_survivesTheLoad() async throws { try await loadUnder { _, _ in AnalyticsView() } }
+    func test_history_survivesTheLoad() async throws { try await loadUnder { _, _ in HistoryView() } }
+    func test_mesoSummary_survivesTheLoad() async throws { try await loadUnder { _, b in MesoSummaryView(meso: b, onNextBlock: { _ in }) } }
+    func test_anOpenSessionScreen_survivesTheLoad() async throws {
+        try await loadUnder { _, b in NavigationStack { SessionView(session: ProgramOrder.listed(b.sessions)[0]) } }
+    }
+    func test_anOpenDayEditor_survivesTheLoad() async throws {
+        try await loadUnder { _, b in NavigationStack { ProgramDayDetailView(session: ProgramOrder.listed(b.sessions)[0]) } }
+    }
+
+    /// A session screen left open on one tab while the load runs from another, then returned to.
+    private func comeBack<V: View>(to screen: @escaping (Session) -> V) async throws {
+        let (ctx, b) = try world()
+        let tabs = TabSwitch()
+        let open = ProgramOrder.listed(b.sessions)[0]
+        let window = try show(TwoTabs(tabs: tabs, first: NavigationStack { screen(open) }).modelContainer(keep.last!))
+        defer { window.isHidden = true }
+        try await Task.sleep(nanoseconds: 700_000_000)
+        tabs.selection = 1
+        try await Task.sleep(nanoseconds: 700_000_000)
+        try MaintenanceProgramSeeder.seed(from: b, trainingWeekdays: [2, 6], totalWeeks: 1, startDate: at(12, 25), context: ctx)
+        tabs.selection = 0
+        try await Task.sleep(nanoseconds: 1_500_000_000)
+    }
+
+    func test_returningToAnOpenSessionScreen_afterTheLoad_doesNotReadIt() async throws { try await comeBack { SessionView(session: $0) } }
+    func test_returningToAnOpenDayEditor_afterTheLoad_doesNotReadIt() async throws { try await comeBack { ProgramDayDetailView(session: $0) } }
+}
+
+private final class TabSwitch: ObservableObject { @Published var selection = 0 }
+
+private struct TwoTabs<First: View>: View {
+    @ObservedObject var tabs: TabSwitch
+    let first: First
+    var body: some View {
+        TabView(selection: $tabs.selection) {
+            first.tabItem { Text("One") }.tag(0)
+            Text("Other").tabItem { Text("Two") }.tag(1)
+        }
+    }
+}
+
+/// The Program tab's header card: its "Sets per muscle" row is its own List row, so a tap on it is its own.
+@MainActor
+final class SetsPerMuscleRowTests: BlockRescheduleTestCase {
+    func test_setsPerMuscle_hasItsOwnRow_apartFromChangeProgram() async throws {
+        let ctx = try context()
+        let current = block(ctx, start: at(12, 7))
+        session(ctx, current, at(12, 28, 12), week: 1, item(100)).programIndex = 1
+        try ctx.save()
+        let window = try show(NavigationStack { ProgramPlanView(onViewMesoSummary: {}, onChangeProgram: {}) }.modelContainer(keep.last!))
+        defer { window.isHidden = true }
+        try await until("the rows") { self.element("Sets per muscle", in: window) != nil && self.element(ChangeProgramRow.subtitle, in: window) != nil }
+        try await Task.sleep(nanoseconds: 700_000_000)
+        func lists(_ v: UIView) -> [UICollectionView] { (v as? UICollectionView).map { [$0] } ?? v.subviews.flatMap(lists) }
+        let list = try XCTUnwrap(lists(window).first)
+        func row(_ text: String) throws -> IndexPath {
+            let frame = try XCTUnwrap(element(text, in: window), text).accessibilityFrame
+            let point = list.convert(CGPoint(x: frame.midX, y: frame.midY), from: window)
+            return try XCTUnwrap(list.indexPathForItem(at: point), "the row of \(text)")
+        }
+        XCTAssertNotEqual(try row("Sets per muscle"), try row(ChangeProgramRow.subtitle), "one row per destination")
+    }
+}
+
+// MARK: - Fixed maintenance keeps every program day
+
+@MainActor
+final class MaintenanceDaysTests: XCTestCase {
+    private var keep: [ModelContainer] = []
+
+    /// Mark's block on Dec 25 has trained two of its six days. Maintenance started Dec 27 still has all six.
+    func test_markDec25_maintenanceFromDec27_hasAllSixDays() throws {
+        guard let path = ProcessInfo.processInfo.environment["EP_MARK_1225"] else { throw XCTSkip("set TEST_RUNNER_EP_MARK_1225") }
+        let c = try ModelContainer(for: AppSchema.makeSchema(), configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none))
+        keep.append(c)
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: c)
+        let ctx = ModelContext(c)
+        let meso = try XCTUnwrap(try ctx.fetch(FetchDescriptor<MesoBlock>()).first { $0.status == .active })
+        XCTAssertEqual(meso.style, .fixed)
+        let start = try XCTUnwrap(Calendar.current.date(from: DateComponents(year: 2026, month: 12, day: 27, hour: 9)))
+        try MaintenanceProgramSeeder.seed(from: meso, trainingWeekdays: [1, 2, 3, 4, 6, 7], totalWeeks: 4, startDate: start, context: ctx)
+        let block = try XCTUnwrap(try ctx.fetch(FetchDescriptor<MesoBlock>()).first { $0.status == .active })
+        XCTAssertTrue(block.isMaintenance)
+        let sessions = block.sessions.sorted { $0.date < $1.date }
+        XCTAssertEqual(Set(sessions.compactMap(\.dayLabel)), ["Push A", "Legs A", "Pull A", "Push B", "Legs B", "Pull B"])
+        XCTAssertEqual(sessions.prefix(6).compactMap(\.dayLabel), ["Push A", "Legs A", "Pull A", "Push B", "Legs B", "Pull B"])
+        XCTAssertEqual(sessions.count, 24)
+        XCTAssertTrue(sessions.allSatisfy { !$0.items.isEmpty })
     }
 }

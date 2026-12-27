@@ -83,6 +83,8 @@ struct MuscleWeek: Equatable {
     var sessions: Int
     /// Sessions the block scheduled in the week (by planned date, else date), and how many of them were completed.
     var plannedSessions: Int = 0
+    /// The week's sessions are a Flexible block's: no number was planned for it.
+    var isFlexible: Bool = false
     var completedSessions: Int = 0
     /// Any session of the week was a deload (its sets are not hard sets of regular training).
     var hasDeload = false
@@ -93,6 +95,9 @@ struct MuscleWeek: Equatable {
     var adherence: Double { plannedSessions == 0 ? 1 : Double(completedSessions) / Double(plannedSessions) }
     /// A week with fewer than `MuscleVolume.minAdherence` of its planned sessions done: its volume understates the plan.
     var isIncomplete: Bool { adherence < MuscleVolume.minAdherence }
+
+    /// The week's cell on Analytics.
+    var sessionsText: String { (isFlexible ? "\(completedSessions)" : "\(completedSessions)/\(plannedSessions)") + (hasDeload ? " D" : "") }
 }
 
 extension MuscleWeek {
@@ -167,12 +172,15 @@ enum MuscleVolume {
         for r in snapshot.sessions where r.date <= asOf || (r.plannedDate ?? r.date) <= asOf {
             if let mesoKey, r.mesoKey != mesoKey { continue }
             if r.isMaintenance || (r.isInsertedDeload && !r.isPerformed) { continue }
-            let ws = FatigueMonitor.weekStart(r.plannedDate ?? r.date)
+            // A Flexible block has no sessions due in a week: one counts in the week it was done, or as planned in the week it was skipped.
+            if r.isFlexibleBlock && !r.isPerformed && !r.isSkipped { continue }
+            let ws = FatigueMonitor.weekStart(r.isFlexibleBlock && r.isPerformed ? r.date : r.plannedDate ?? r.date)
             guard byWeek[ws] != nil else { continue }
             var w = byWeek[ws]!
             w.plannedSessions += 1
             if r.isPerformed { w.completedSessions += 1 }
             if r.isDeloadWeek || r.isInsertedDeload { w.hasDeload = true }
+            if r.isFlexibleBlock { w.isFlexible = true }
             byWeek[ws] = w
         }
         return byWeek.keys.sorted().map { ws in

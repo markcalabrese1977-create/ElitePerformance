@@ -32,6 +32,9 @@ enum PreparedProgramSeeder {
         var issues: [String] {
             guard let first = toSkip.first else { return hardIssues }
             let n = toSkip.count
+            if replace.byProgramOrder {
+                return hardIssues + ["Your current block still has \(n) session\(n == 1 ? "" : "s") to do. Finish \(n == 1 ? "it" : "them") first; nothing was changed."]
+            }
             return hardIssues + ["Your current block still has \(n) unfinished session\(n == 1 ? "" : "s") before \(startDay.formatted(startFormat)) (the first is \(first.date.formatted(startFormat))). Finish or move \(n == 1 ? "it" : "them") first; nothing was changed."]
         }
 
@@ -95,7 +98,11 @@ enum PreparedProgramSeeder {
         let today = calendar.startOfDay(for: now)
         let unfinished = blocks.filter { $0.status == .active && !$0.isMaintenance }
             .flatMap(\.sessions)
-            .filter { $0.status != .completed && $0.skippedAt == nil && calendar.startOfDay(for: $0.date) >= today && calendar.startOfDay(for: $0.date) < startDay }
+            .filter {
+                // Fixed days: the unfinished ones between today and the start. Flexible: everything still to do, whatever its date.
+                ProgramOrder.isReplaced($0, byDate: $0.status != .completed && $0.skippedAt == nil
+                    && calendar.startOfDay(for: $0.date) >= today && calendar.startOfDay(for: $0.date) < startDay)
+            }
             .sorted { $0.date < $1.date }
         // Only a planned session with nothing logged can be skipped; one that is started (in progress) or has logged data stays a hard stop.
         let skippable = unfinished.filter { $0.status == .planned && SessionEditSafety.isSafeToModify($0) }
@@ -103,7 +110,8 @@ enum PreparedProgramSeeder {
         if let first = started.first {
             let f = Date.FormatStyle(date: .abbreviated, time: .omitted)
             let n = started.count
-            hard.append("Your current block has \(n) session\(n == 1 ? "" : "s") before \(startDay.formatted(f)) that \(n == 1 ? "is" : "are") started or logged (the first is \(first.date.formatted(f))). Finish \(n == 1 ? "it" : "them") first; nothing was changed.")
+            let which = first.meso?.style == .flexible ? "of its sessions still to do" : "session\(n == 1 ? "" : "s") before \(startDay.formatted(f))"
+            hard.append("Your current block has \(n) \(which) that \(n == 1 ? "is" : "are") started or logged (the first is \(first.date.formatted(f))). Finish \(n == 1 ? "it" : "them") first; nothing was changed.")
         }
 
         if let waiting = ScheduledBlockService.refusalMessage(in: context) { hard.append(waiting) }
@@ -237,6 +245,28 @@ enum PreparedProgramSeeder {
     }
 
     // MARK: - Schedule ahead
+
+    private static func currentIsFlexible(_ context: ModelContext) -> Bool {
+        ((try? context.fetch(FetchDescriptor<MesoBlock>())) ?? []).contains { $0.status == .active && $0.style == .flexible }
+    }
+
+    /// The sheet's "What happens" line for a scheduled block: a Flexible current block is never ended by the date.
+    static func scheduleText(startDay: Date, context: ModelContext) -> String {
+        let day = startDay.formatted(date: .abbreviated, time: .omitted)
+        let lead = "The program is seeded now as your next block"
+        let edit = "you can view and edit the new block in the Program tab. When it starts, the opening loads are recalculated from your latest data (what you edit stays)"
+        if currentIsFlexible(context) {
+            return "\(lead). It starts \(day), or once your current block is finished if that is later; you can also end that block then. Until then \(edit). Nothing in your current block is skipped or removed by date."
+        }
+        return "The program is seeded now as your next block and starts \(day). Your current block and its sessions are not touched until then; you can view and edit the new block in the Program tab. On the start day the opening loads are recalculated from your latest data (what you edit stays), sessions of the old block still unfinished are skipped, and its planned sessions from the start day on are removed."
+    }
+
+    static func scheduleConfirmText(startDay: Date, context: ModelContext) -> String {
+        let day = startDay.formatted(date: .abbreviated, time: .omitted)
+        return currentIsFlexible(context)
+            ? "It becomes your active block on \(day), or once your current block is finished if that is later. A backup is taken first."
+            : "It becomes your active block on \(day). Your current block keeps running until then. A backup is taken first."
+    }
 
     /// Why a block cannot be scheduled for `startDate`: it must be a Friday after today (a start today is a plain load).
     static func scheduleIssues(startDate: Date, calendar: Calendar = .current, now: Date = Date()) -> [String] {

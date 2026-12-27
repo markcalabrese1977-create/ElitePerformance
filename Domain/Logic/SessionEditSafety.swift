@@ -1,4 +1,5 @@
 import Foundation
+import SwiftData
 
 /// Shared safety rules for edits that rewrite a planned session's items in place
 /// (exercise replacement, one-off cleanup migrations).
@@ -44,4 +45,9 @@ enum SessionDayLabelMatcher {
     static func matches(_ lhs: Session, _ rhs: Session) -> Bool {
         matches(lhs.dayLabel, rhs.dayLabel)
     }
+}
+
+extension PersistentModel {
+    /// false once this object's delete has been saved (or is pending). Reading a stored value of one stops the app.
+    var isLive: Bool { modelContext != nil && !isDeleted }
 }

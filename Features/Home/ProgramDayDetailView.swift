@@ -471,7 +471,7 @@ struct ProgramDayDetailView: View {
     }
 
     private func itemName(_ item: SessionItem) -> String {
-        ExerciseCatalog.displayName(for: ExerciseCatalog.canonicalExerciseId(for: item.exerciseId))
+        ExerciseCatalog.name(of: item)
     }
 
     private var sessionTitle: String {
@@ -981,19 +981,7 @@ private struct ProgramExercisePlanRow: View {
     // MARK: - Display helpers
 
     private var displayName: String {
-        let canonicalId = ExerciseCatalog.canonicalExerciseId(for: item.exerciseId)
-
-        if let snapshot = item.exerciseNameSnapshot?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           !snapshot.isEmpty {
-            return snapshot
-        }
-
-        if let catalog = ExerciseCatalog.all.first(where: { $0.id == canonicalId }) {
-            return catalog.name
-        }
-
-        return ExerciseCatalog.displayName(for: canonicalId)
+        ExerciseCatalog.name(of: item)
     }
 
     private var detailLine: String {

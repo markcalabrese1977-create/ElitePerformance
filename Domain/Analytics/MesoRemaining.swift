@@ -15,6 +15,8 @@ struct MesoRemaining: Equatable {
     let isFinalWeekOrOver: Bool
     /// The default start date of the next block.
     let defaultStart: Date
+    /// A Flexible block: what is left is a count of sessions, and no date says when it ends.
+    var byProgramOrder = false
 
     static func compute(sessions: [(date: Date, status: SessionStatus)], anyDate: Bool = false, now: Date = Date(),
                         calendar: Calendar = .current) -> MesoRemaining {
@@ -34,8 +36,22 @@ struct MesoRemaining: Equatable {
 
     /// How much of a stored block is left. A skipped session is not left to do.
     static func of(_ meso: MesoBlock, now: Date = Date(), calendar: Calendar = .current) -> MesoRemaining {
-        compute(sessions: meso.sessions.filter { $0.skippedAt == nil }.map { ($0.date, $0.status) },
-                anyDate: meso.style == .flexible, now: now, calendar: calendar)
+        if meso.style == .flexible { return byOrder(meso, now: now, calendar: calendar) }
+        return compute(sessions: meso.sessions.filter { $0.skippedAt == nil }.map { ($0.date, $0.status) },
+                now: now, calendar: calendar)
+    }
+
+    /// A Flexible block: the program sessions still to do, in weeks of this block's own size. A past date on one changes nothing.
+    private static func byOrder(_ meso: MesoBlock, now: Date, calendar: Calendar) -> MesoRemaining {
+        let today = calendar.startOfDay(for: now)
+        let tomorrow = calendar.date(byAdding: .day, value: 1, to: today)!
+        let left = ProgramOrder.unfinished(in: meso)
+        let perWeek = max(1, Dictionary(grouping: meso.sessions.filter { !$0.isAddedByLifter }, by: \.weekIndex).values.map(\.count).max() ?? 1)
+        let final = left.count <= perWeek
+        let after = left.map { calendar.startOfDay(for: $0.date) }.max().flatMap { calendar.date(byAdding: .day, value: 1, to: $0) }
+        return MesoRemaining(
+            remainingSessions: left.count, lastPlannedDate: nil, weeksRemaining: (left.count + perWeek - 1) / perWeek,
+            isFinalWeekOrOver: final, defaultStart: final ? tomorrow : max(tomorrow, after ?? tomorrow), byProgramOrder: true)
     }
 }
 
@@ -53,7 +69,8 @@ extension MesoRemaining {
         guard let line = statusLine(week: week, totalWeeks: totalWeeks) else { return nil }
         let guidance = isFinalWeekOrOver
             ? finalWeekGuidance
-            : "The next block starts the day after the last planned session; pick it when this one is nearly done."
+            : byProgramOrder ? "Pick the next block when this one is nearly done."
+                : "The next block starts the day after the last planned session; pick it when this one is nearly done."
         return "\(line). \(guidance)"
     }
 }
@@ -92,7 +109,15 @@ struct MesoHeader: Equatable {
     /// The header of a stored block. Its completed count is of performed sessions (`Session.isPerformed`); one completed with nothing
     /// logged, or skipped, still counts as due; a skipped one is not the session the lifter is at.
     static func of(_ meso: MesoBlock, now: Date = Date(), calendar: Calendar = .current) -> MesoHeader {
-        compute(
+        if meso.style == .flexible {
+            // Done out of the block's total, at the next session in program order: nothing is due by a date.
+            let program = meso.sessions.filter { !$0.isAddedByLifter }
+            let weeks = max(meso.totalWeeks ?? program.map(\.weekIndex).max() ?? 1, 1)
+            let next = ProgramOrder.unfinished(in: meso).first
+            return MesoHeader(name: meso.name, currentWeek: min(next?.weekIndex ?? weeks, weeks), totalWeeks: weeks,
+                              completed: program.filter(\.isPerformed).count, planned: program.count)
+        }
+        return compute(
             name: meso.name, totalWeeks: meso.totalWeeks,
             sessions: meso.sessions.map { ($0.date, $0.plannedDate, $0.status, $0.weekIndex) },
             completed: meso.sessions.filter(\.isPerformed).count,

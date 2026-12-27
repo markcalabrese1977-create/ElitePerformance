@@ -1145,6 +1145,18 @@ extension ExerciseCatalog {
         ExerciseNameRules.normalized(value)
     }
     
+    /// What a session row is called: the name stored on it, else the saved custom exercise's, else the catalog's.
+    static func name(of item: SessionItem) -> String {
+        if let snapshot = item.exerciseNameSnapshot?.trimmingCharacters(in: .whitespacesAndNewlines), !snapshot.isEmpty {
+            return snapshot
+        }
+        let id = canonicalExerciseId(for: item.exerciseId)
+        if let context = item.modelContext, let record = customExercises(in: context).first(where: { $0.id == id }) {
+            return record.name
+        }
+        return displayName(for: id)
+    }
+
     static func displayName(for exerciseId: String) -> String {
         let trimmedId = exerciseId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedId.isEmpty else { return "Unknown Exercise" }
@@ -1166,6 +1178,9 @@ extension ExerciseCatalog {
         if looksLikeOpaqueLegacyId(trimmedId) || looksLikeOpaqueLegacyId(canonicalId) {
             return "Legacy / Custom Exercise"
         }
+
+        // A custom exercise nothing here knows by name: its id is never shown.
+        if canonicalId.hasPrefix("custom_") { return "Custom exercise" }
 
         // 4) Prettified fallback
         let pretty = canonicalId

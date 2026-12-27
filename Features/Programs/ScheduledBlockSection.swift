@@ -10,13 +10,27 @@ struct ScheduledBlockSection: View {
     @State private var notice = ScheduledBlockService.pendingNotice
     @State private var confirmDiscard = false
     @State private var waiting: String?
+    @State private var confirmEnd = false
+    @StateObject private var seedGuard = SeedBackupGuard()
 
     private var draft: MesoBlock? { blocks.filter { $0.status == .draft && !$0.isMaintenance && !$0.sessions.isEmpty }.min { $0.startDate < $1.startDate } }
 
     var body: some View {
         Group {
         if let waiting {
-            Section { Text(waiting).font(.footnote).foregroundStyle(.orange) }
+            Section {
+                Text(waiting).font(.footnote).foregroundStyle(.orange)
+                if let d = draft, ScheduledBlockService.canEndCurrent(in: context) {
+                    Button("End current block and start \(d.name)", role: .destructive) {
+                        // Refused before the question, so nothing is confirmed or backed up for an end that would not happen.
+                        if ScheduledBlockService.hasStartedSession(in: context) { self.waiting = ScheduledBlockService.startedRefusal }
+                        else { confirmEnd = true }
+                    }
+                        .confirmationDialog("End your current block?", isPresented: $confirmEnd, titleVisibility: .visible) {
+                            Button("Back up, end it and start", role: .destructive) { endCurrent() }
+                        } message: { Text(ScheduledBlockService.endCurrentMessage) }
+                }
+            }
         }
         if let notice {
             Section {
@@ -32,7 +46,8 @@ struct ScheduledBlockSection: View {
             Section {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Next block: \(d.name)").font(.headline)
-                    Text("Starts \(d.startDate.formatted(.dateTime.weekday(.wide).month(.abbreviated).day())) · \(sessions.count) sessions. Your current block runs until then; opening loads are recalculated that day, and what you edit here stays.")
+                    let current = blocks.first { $0.status == .active }
+                    Text(ScheduledBlockService.startRule(for: d, waitsFor: current) + (current?.style == .flexible ? " " : "; ") + "\(sessions.count) sessions. Opening loads are recalculated that day, and what you edit here stays.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 NavigationLink("View and edit sessions") { ScheduledBlockSessionsView(block: d) }
@@ -44,10 +59,16 @@ struct ScheduledBlockSection: View {
             } message: { Text("Nothing in it has been done. Your current block is not affected.") }
         }
         }
-        .onAppear {
-            let r = ScheduledBlockService.activateIfDue(context: context)
-            if r.outcome == .waiting || r.outcome == .failed { waiting = r.notice } else { waiting = nil; if r.outcome == .activated { notice = r.notice } }
-        }
+        .onAppear { show(ScheduledBlockService.activateIfDue(context: context)) }
+        .seedBackupGuard(seedGuard)
+    }
+
+    private func show(_ r: ScheduledBlockService.Activation) {
+        if r.outcome == .waiting || r.outcome == .failed { waiting = r.notice } else { waiting = nil; if r.outcome == .activated { notice = r.notice } }
+    }
+
+    private func endCurrent() {
+        seedGuard.run(container: context.container) { show(ScheduledBlockService.activateIfDue(context: context, endingCurrent: true)) }
     }
 }
 

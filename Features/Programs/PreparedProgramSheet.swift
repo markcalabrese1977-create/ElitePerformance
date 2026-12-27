@@ -59,7 +59,7 @@ struct PreparedProgramSheet: View {
                         }
                     } else if !scheduling && !plan.toSkip.isEmpty {
                         // Planned sessions of the current block between today and the start: they can be skipped to load now.
-                        Section("\(plan.toSkip.count) unfinished session\(plan.toSkip.count == 1 ? "" : "s") before the start") {
+                        Section("\(plan.toSkip.count) \(plan.replace.byProgramOrder ? "session\(plan.toSkip.count == 1 ? "" : "s") still to do" : "unfinished session\(plan.toSkip.count == 1 ? "" : "s") before the start")") {
                             ForEach(plan.toSkip, id: \.persistentModelID) { s in
                                 Text("\(s.date.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day())) · \(s.dayLabel ?? "Session")")
                             }
@@ -69,7 +69,7 @@ struct PreparedProgramSheet: View {
                     }
                     Section("What happens") {
                         if scheduling {
-                            Text("The program is seeded now as your next block and starts \(plan.startDay.formatted(date: .abbreviated, time: .omitted)). Your current block and its sessions are not touched until then; you can view and edit the new block in the Program tab. On the start day the opening loads are recalculated from your latest data (what you edit stays), sessions of the old block still unfinished are skipped, and its planned sessions from the start day on are removed.")
+                            Text(PreparedProgramSeeder.scheduleText(startDay: plan.startDay, context: context))
                             if let waiting = ScheduledBlockService.draft(in: context) {
                                 Text("This replaces the block already scheduled: \(ScheduledBlockService.description(of: waiting)).").font(.footnote).foregroundStyle(.orange)
                             }
@@ -112,12 +112,12 @@ struct PreparedProgramSheet: View {
                 Button("Cancel", role: .cancel) { skipIDs = nil }
             } message: {
                 Text(skipIDs == nil ? "\(plan.replace.message) A backup is taken first."
-                     : "The \(skipIDs?.count ?? 0) unfinished sessions before the start are marked skipped. \(plan.replace.message) A backup is taken first.")
+                     : "The \(skipIDs?.count ?? 0) \(plan.replace.byProgramOrder ? "sessions still to do" : "unfinished sessions before the start") are marked skipped. \(plan.replace.message) A backup is taken first.")
             }
             .alert("Schedule this program?", isPresented: $scheduleConfirm) {
                 Button("Schedule") { scheduleBlock() }
                 Button("Cancel", role: .cancel) {}
-            } message: { Text("It becomes your active block on \(startDate.formatted(date: .abbreviated, time: .omitted)). Your current block keeps running until then. A backup is taken first.") }
+            } message: { Text(PreparedProgramSeeder.scheduleConfirmText(startDay: startDate, context: context)) }
             .alert("Couldn't load the program", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
                 Button("OK", role: .cancel) {}
             } message: { Text(failure ?? "") }

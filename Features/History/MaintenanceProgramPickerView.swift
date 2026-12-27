@@ -119,7 +119,8 @@ struct MaintenanceProgramPickerView: View {
             dismiss()
         } catch {
             isSeeding = false
-            errorMessage = "Couldn't start the new program: \(error.localizedDescription)"
+            errorMessage = error is ScheduledBlockService.StartedSessionError ? error.localizedDescription
+                : "Couldn't start the new program: \(error.localizedDescription)"
         }
     }
 }

@@ -30,6 +30,8 @@ struct MesoSummaryView: View {
         @State private var analysisComplete: Bool = false
     @State private var expandedExerciseId: String? = nil
     @State private var showMaintenancePathChoice: Bool = false
+    /// Why a maintenance block can't start now; shown instead of the path question.
+    @State private var maintenanceRefusal: String?
     @State private var showProgramPicker: Bool = false
     @State private var showStartNextMeso: Bool = false
     @State private var mesoStartDate: Date = MesoLifecycle.defaultMesoStartDate
@@ -216,7 +218,7 @@ struct MesoSummaryView: View {
                 onNextBlock(.maintenanceBlock)
                 dismiss()
             } catch {
-                print("ERROR MaintenanceProgramSeeder: \(error)")
+                maintenanceRefusal = error.localizedDescription
             }
         }
 
@@ -829,8 +831,16 @@ struct MesoSummaryView: View {
                                     icon: "equal.circle",
                                     color: .green
                                 ) {
-                                    showMaintenancePathChoice = true
+                                    // Asked before the path question, so nothing is backed up or chosen for a load that would refuse.
+                                    if ScheduledBlockService.hasStartedSession(in: context, from: mesoStartDate) {
+                                        maintenanceRefusal = ScheduledBlockService.startedRefusal
+                                    } else {
+                                        showMaintenancePathChoice = true
+                                    }
                                 }
+                                .alert("Can't start maintenance yet", isPresented: Binding(get: { maintenanceRefusal != nil }, set: { if !$0 { maintenanceRefusal = nil } })) {
+                                    Button("OK", role: .cancel) { }
+                                } message: { Text(maintenanceRefusal ?? "") }
                                 .confirmationDialog(
                                     "Start maintenance block",
                                     isPresented: $showMaintenancePathChoice,

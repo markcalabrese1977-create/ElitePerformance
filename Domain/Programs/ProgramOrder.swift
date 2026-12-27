@@ -11,6 +11,19 @@ enum ProgramOrder {
     /// True when `session`'s block is followed in program order and the session has a place in it.
     static func applies(to session: Session) -> Bool { session.meso?.style == .flexible && !session.isAddedByLifter }
 
+    /// The program sessions of a Flexible block still to do, whatever their dates. None for a Fixed days block.
+    static func unfinished(in meso: MesoBlock) -> [Session] {
+        guard meso.style == .flexible else { return [] }
+        return meso.sessions.filter { applies(to: $0) && $0.status != .completed && $0.skippedAt == nil }.sorted(by: precedes)
+    }
+
+    /// Whether loading or replacing a program takes `session` off the current block. `byDate` is the Fixed days rule (dated from the new
+    /// start on). A Flexible block is not cut by date: its program sessions still to do are the ones replaced, whatever their dates.
+    static func isReplaced(_ session: Session, byDate: Bool) -> Bool {
+        guard applies(to: session) else { return byDate }
+        return session.meso?.status == .active && session.status != .completed && session.skippedAt == nil
+    }
+
     /// The order the sessions of one block are numbered and checked in when weeks are inserted or removed. Fixed days: by date. Flexible:
     /// by week and place in the program, so a date the lifter moved never changes a session's place. An inserted session shares its source's
     /// program index but sits in the earlier week, so it comes first in both.

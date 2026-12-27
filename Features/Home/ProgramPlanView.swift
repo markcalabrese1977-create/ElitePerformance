@@ -115,7 +115,7 @@ struct ProgramPlanView: View {
                             .foregroundStyle(.secondary)
                     }
 
-                    Text("\(activeBlockSessionCount) upcoming session\(activeBlockSessionCount == 1 ? "" : "s")")
+                    Text(ProgramListSessions.countText(activeMesoBlock, upcoming: activeBlockSessionCount))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     if replacedCount > 0, let start = ScheduledBlockService.scheduledStart(in: sessions) {
@@ -130,12 +130,6 @@ struct ProgramPlanView: View {
                             .padding(.top, 6)
                     }
 
-                    if let block = activeMesoBlock {
-                        NavigationLink { SetsPerMuscleView(block: block) } label: {
-                            Label("Sets per muscle", systemImage: "chart.bar.doc.horizontal").font(.caption)
-                        }
-                    }
-
                     if onViewMesoSummary != nil {
                         Button {
                             onViewMesoSummary?()
@@ -148,6 +142,13 @@ struct ProgramPlanView: View {
                     }
                 }
                 .padding(.vertical, 4)
+
+                // Its own row: a link inside the card above took its tap on Change program.
+                if let block = activeMesoBlock {
+                    NavigationLink { SetsPerMuscleView(block: block) } label: {
+                        Label("Sets per muscle", systemImage: "chart.bar.doc.horizontal").font(.caption)
+                    }
+                }
             }
         }
     
@@ -727,6 +728,15 @@ enum ProgramListSessions {
     static func replacedCount(_ sessions: [Session], calendar: Calendar = .current) -> Int {
         let start = ScheduledBlockService.scheduledStart(in: sessions, calendar: calendar)
         return sessions.filter { ScheduledBlockService.isReplaced($0, scheduledStart: start, calendar: calendar) }.count
+    }
+
+    /// Under the block's name. Flexible: done out of the block's total.
+    static func countText(_ block: MesoBlock?, upcoming: Int) -> String {
+        if let block, block.style == .flexible {
+            let h = MesoHeader.of(block)
+            return "\(h.completed) of \(h.planned) sessions done"
+        }
+        return "\(upcoming) upcoming session\(upcoming == 1 ? "" : "s")"
     }
 
     /// A row's date. In a Flexible block an unstarted program session's date is only the earliest it is expected.

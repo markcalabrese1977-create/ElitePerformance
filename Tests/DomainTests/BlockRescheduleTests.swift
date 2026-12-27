@@ -219,7 +219,7 @@ final class RestoreRestDaysTextTests: BlockRescheduleTestCase {
         XCTAssertEqual(RestoreRestDaysText.startLine(p), "Starts today with the 2 sessions you missed, in program order. Skip a missed session first if you don't want to do it.")
         XCTAssertEqual(RestoreRestDaysText.summary(p)[1], "The block ends Sat, Dec 26 (now Thu, Dec 24)")
         XCTAssertEqual(RestoreRestDaysText.refusalText(.nextBlockStarts(day: at(12, 26), start: at(12, 25))), "A session would land on Sat, Dec 26, and your next block starts Fri, Dec 25. Move that start later, or let this block end there.")
-        b.dayGaps = nil; XCTAssertFalse(RestoreRestDaysText.isOffered(for: b), "no stored pattern, no menu item")
+        b.dayGaps = nil; XCTAssertTrue(RestoreRestDaysText.isOffered(for: b), "offered without a pattern: the schedule style is chosen there")
     }
 }
 
@@ -456,6 +456,8 @@ extension BlockRescheduleTestCase {
         let window = UIWindow(windowScene: scene)
         window.rootViewController = UIHostingController(rootView: view)
         window.windowLevel = .alert
+        // Tall, so a Form builds the rows a phone would scroll to.
+        window.frame = CGRect(x: 0, y: 0, width: window.frame.width, height: 2000)
         window.isHidden = false
         return window
     }

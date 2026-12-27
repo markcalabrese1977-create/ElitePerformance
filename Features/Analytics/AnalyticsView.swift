@@ -295,13 +295,13 @@ struct MuscleVolumeSection: View {
 
     private func adherenceHeader(_ s: MuscleVolumeSummary) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("Last 4 weeks (sessions done / planned)")
+            Text(s.windowWeeks.allSatisfy(\.isFlexible) && !s.windowWeeks.isEmpty ? "Last 4 weeks (sessions done)" : "Last 4 weeks (sessions done / planned)")
                 .font(.caption).foregroundStyle(.secondary)
             HStack(spacing: 8) {
                 ForEach(Array(s.windowWeeks.enumerated()), id: \.offset) { _, w in
                     VStack(spacing: 2) {
                         Text(w.weekStart, format: .dateTime.month(.abbreviated).day()).font(.caption2)
-                        Text("\(w.completedSessions)/\(w.plannedSessions)\(w.hasDeload ? " D" : "")")
+                        Text(w.sessionsText)
                             .font(.caption2).fontWeight(.semibold)
                             .foregroundStyle(w.isIncomplete ? Color.orange : (w.hasDeload ? Color.blue : Color.green))
                     }
