@@ -1287,3 +1287,117 @@ final class FlexibleSimilarDayTests: FlexibleRulesTestCase {
         XCTAssertNotEqual(RestPatternSuggestion.suggest(for: r.meso, keepingHalvesApart: false, context: r.ctx), apart)
     }
 }
+
+/// A scheduled block and a Flexible current block: the date alone ends nothing.
+@MainActor
+final class FlexibleScheduledBlockTests: FlexibleOrderTestCase {
+    private var sandbox: DefaultsSandbox!
+    override func setUp() { super.setUp(); sandbox = DefaultsSandbox() }
+    override func tearDown() { sandbox.restore(); super.tearDown() }
+
+    /// A draft due Fri Dec 18, "today" Tue Dec 22.
+    private func world(_ style: ScheduleStyle) throws -> (b: Block, draft: MesoBlock, opener: Session) {
+        let b = try make(style)
+        let draft = MesoBlock(name: "Next", startDate: at(12, 18), status: .draft)
+        b.ctx.insert(draft)
+        let opener = session(b.ctx, draft, at(12, 18, 12), item(100))
+        opener.programIndex = 1; opener.plannedDate = at(12, 18, 12)
+        try b.ctx.save()
+        return (b, draft, opener)
+    }
+
+    private func activate(_ b: Block, on day: Int = 22, ending: Bool = false) -> ScheduledBlockService.Activation {
+        ScheduledBlockService.activateIfDue(context: b.ctx, now: at(12, day, 9), endingCurrent: ending)
+    }
+
+    func test_onItsDate_aFlexibleBlockWithSessionsToDo_isLeftAlone() throws {
+        let w = try world(.flexible)
+        let r = activate(w.b)
+        XCTAssertEqual(r.outcome, .waiting)
+        XCTAssertEqual(r.notice, "Next is waiting: your current block still has 3 sessions to do. It starts when they are done, or end the block to start it now.")
+        XCTAssertEqual(w.draft.status, .draft); XCTAssertEqual(w.b.meso.status, .active)
+        XCTAssertTrue([w.b.first, w.b.second, w.b.next].allSatisfy { $0.skippedAt == nil && $0.status == .planned })
+        XCTAssertEqual(try w.b.ctx.fetch(FetchDescriptor<Session>()).count, 5, "nothing deleted")
+        XCTAssertTrue(ScheduledBlockService.canEndCurrent(in: w.b.ctx, now: at(12, 22, 9)))
+    }
+
+    func test_aFixedBlock_startsOnItsDate_asBefore() throws {
+        let w = try world(.fixed)
+        XCTAssertFalse(ScheduledBlockService.canEndCurrent(in: w.b.ctx, now: at(12, 22, 9)))
+        XCTAssertEqual(activate(w.b).outcome, .activated)
+        XCTAssertNotNil(w.b.first.skippedAt)
+        XCTAssertEqual(w.draft.startDate, at(12, 18), "Fixed days keeps the date")
+        XCTAssertEqual(try w.b.ctx.fetch(FetchDescriptor<Session>()).count, 3, "done, the skipped one and the new one")
+    }
+
+    func test_nothingOfAFlexibleBlock_isHiddenAsReplaced() throws {
+        for (style, replaced) in [(ScheduleStyle.flexible, false), (.fixed, true)] {
+            let w = try world(style)
+            XCTAssertEqual(ScheduledBlockService.isReplaced(w.b.next, scheduledStart: at(12, 18)), replaced, "\(style)")
+            XCTAssertEqual(ProgramListSessions.activeBlockFuture([w.b.first, w.b.second, w.b.next, w.opener], now: at(12, 22, 9)).contains { $0 === w.b.next }, !replaced, "\(style)")
+        }
+    }
+
+    func test_endingTheBlock_skipsWhatIsLeft_deletesNothing_andMovesTheNewBlockByAWeek() throws {
+        let w = try world(.flexible)
+        XCTAssertEqual(activate(w.b, ending: true).outcome, .activated)
+        XCTAssertEqual(w.draft.status, .active); XCTAssertEqual(w.b.meso.status, .archived)
+        XCTAssertTrue([w.b.first, w.b.second, w.b.next].allSatisfy { $0.skippedAt != nil })
+        XCTAssertEqual(try w.b.ctx.fetch(FetchDescriptor<Session>()).count, 5)
+        XCTAssertEqual(w.draft.startDate, at(12, 25))
+        XCTAssertEqual(w.opener.date, at(12, 25, 12)); XCTAssertEqual(w.opener.plannedDate, at(12, 25, 12))
+    }
+
+    func test_finishedAfterItsDate_theNewBlockStarts_movedByAWeek() throws {
+        let w = try world(.flexible)
+        for s in [w.b.first, w.b.second, w.b.next] { try finish(s, on: 21, in: w.b.ctx) }
+        XCTAssertEqual(activate(w.b).outcome, .activated)
+        XCTAssertEqual(w.draft.startDate, at(12, 25))
+    }
+
+    func test_finishedBeforeItsDate_theNewBlockKeepsItsDate() throws {
+        let w = try world(.flexible)
+        for s in [w.b.first, w.b.second, w.b.next] { try finish(s, on: 17, in: w.b.ctx) }
+        XCTAssertEqual(activate(w.b).outcome, .activated)
+        XCTAssertEqual(w.draft.startDate, at(12, 18))
+    }
+
+    func test_aStartedSession_holdsEvenWhenEnding() throws {
+        let w = try world(.flexible)
+        w.b.first.items[0].actualReps = [8]; w.b.first.items[0].actualLoads = [100]
+        try w.b.ctx.save()
+        XCTAssertFalse(ScheduledBlockService.canEndCurrent(in: w.b.ctx, now: at(12, 22, 9)))
+        XCTAssertEqual(activate(w.b, ending: true).outcome, .waiting)
+        XCTAssertNil(w.b.second.skippedAt)
+    }
+
+    func test_aFailedSave_putsTheNewBlocksDatesBack() throws {
+        struct Failure: Error {}
+        let w = try world(.flexible)
+        var saves = 0
+        ScheduledBlockService.saveContext = { saves += 1; if saves > 1 { throw Failure() }; try $0.save() }
+        defer { ScheduledBlockService.saveContext = { try $0.save() } }
+        XCTAssertEqual(activate(w.b, ending: true).outcome, .failed)
+        XCTAssertEqual(w.draft.startDate, at(12, 18)); XCTAssertEqual(w.opener.date, at(12, 18, 12))
+        XCTAssertNil(w.b.first.skippedAt); XCTAssertEqual(w.b.meso.status, .active)
+    }
+
+    func test_aWaitingBlock_doesNotStopAFlexibleBlockFromLayingItsDays() throws {
+        for (style, refused) in [(ScheduleStyle.flexible, false), (.fixed, true)] {
+            let w = try world(style)
+            let plan = BlockReschedule.planShift(w.b.first, days: 14, context: w.b.ctx, now: at(12, 14, 9))
+            XCTAssertEqual(plan.refusal != nil, refused, "\(style) \(String(describing: plan.refusal))")
+        }
+    }
+
+    func test_theWords_sayItWaits() throws {
+        for (style, waits) in [(ScheduleStyle.flexible, true), (.fixed, false)] {
+            let w = try world(style)
+            for text in [ScheduledBlockService.startRule(for: w.draft, waitsFor: w.b.meso),
+                         PreparedProgramSeeder.scheduleText(startDay: at(12, 18), context: w.b.ctx),
+                         PreparedProgramSeeder.scheduleConfirmText(startDay: at(12, 18), context: w.b.ctx)] {
+                XCTAssertEqual(text.contains("once your current block is finished"), waits, text)
+            }
+        }
+    }
+}

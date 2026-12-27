@@ -238,6 +238,28 @@ enum PreparedProgramSeeder {
 
     // MARK: - Schedule ahead
 
+    private static func currentIsFlexible(_ context: ModelContext) -> Bool {
+        ((try? context.fetch(FetchDescriptor<MesoBlock>())) ?? []).contains { $0.status == .active && $0.style == .flexible }
+    }
+
+    /// The sheet's "What happens" line for a scheduled block: a Flexible current block is never ended by the date.
+    static func scheduleText(startDay: Date, context: ModelContext) -> String {
+        let day = startDay.formatted(date: .abbreviated, time: .omitted)
+        let lead = "The program is seeded now as your next block"
+        let edit = "you can view and edit the new block in the Program tab. When it starts, the opening loads are recalculated from your latest data (what you edit stays)"
+        if currentIsFlexible(context) {
+            return "\(lead). It starts \(day), or once your current block is finished if that is later; you can also end that block then. Until then \(edit). Nothing in your current block is skipped or removed by date."
+        }
+        return "The program is seeded now as your next block and starts \(day). Your current block and its sessions are not touched until then; you can view and edit the new block in the Program tab. On the start day the opening loads are recalculated from your latest data (what you edit stays), sessions of the old block still unfinished are skipped, and its planned sessions from the start day on are removed."
+    }
+
+    static func scheduleConfirmText(startDay: Date, context: ModelContext) -> String {
+        let day = startDay.formatted(date: .abbreviated, time: .omitted)
+        return currentIsFlexible(context)
+            ? "It becomes your active block on \(day), or once your current block is finished if that is later. A backup is taken first."
+            : "It becomes your active block on \(day). Your current block keeps running until then. A backup is taken first."
+    }
+
     /// Why a block cannot be scheduled for `startDate`: it must be a Friday after today (a start today is a plain load).
     static func scheduleIssues(startDate: Date, calendar: Calendar = .current, now: Date = Date()) -> [String] {
         let startDay = calendar.startOfDay(for: startDate)

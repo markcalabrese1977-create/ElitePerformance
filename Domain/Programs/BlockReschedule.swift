@@ -107,17 +107,18 @@ enum BlockReschedule {
         }
         let changes = moves.filter(\.changes)
         let newDates = Dictionary(uniqueKeysWithValues: moves.map { ($0.session.persistentModelID, $0.newDate) })
-        return Plan(kind: kind, meso: meso, now: now, moves: moves, refusal: check(changes, context: context, now: now, calendar: calendar),
+        return Plan(kind: kind, meso: meso, now: now, moves: moves, refusal: check(changes, in: meso, context: context, now: now, calendar: calendar),
                     endBefore: meso.sessions.map(\.date).max(),
                     endAfter: meso.sessions.map { newDates[$0.persistentModelID] ?? $0.date }.max(),
                     longestRunBefore: longestRun(in: meso, dates: [:], now: now, calendar: calendar),
                     longestRunAfter: longestRun(in: meso, dates: newDates, now: now, calendar: calendar))
     }
 
-    private static func check(_ changes: [Move], context: ModelContext, now: Date, calendar: Calendar) -> Refusal? {
+    private static func check(_ changes: [Move], in meso: MesoBlock, context: ModelContext, now: Date, calendar: Calendar) -> Refusal? {
         let today = calendar.startOfDay(for: now)
         if changes.contains(where: { calendar.startOfDay(for: $0.newDate) < today }) { return .targetInPast }
-        if let start = nextBlockStart(context: context, now: now, calendar: calendar),
+        // A Flexible block's dates are only the earliest expected, and a waiting block doesn't cut them off.
+        if meso.style != .flexible, let start = nextBlockStart(context: context, now: now, calendar: calendar),
            let late = changes.filter({ calendar.startOfDay(for: $0.newDate) >= start }).min(by: { $0.newDate < $1.newDate }) {
             return .nextBlockStarts(day: late.newDate, start: start)
         }
