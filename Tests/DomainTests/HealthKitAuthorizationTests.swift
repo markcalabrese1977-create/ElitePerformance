@@ -411,6 +411,25 @@ final class HealthKitLinkKeptTests: XCTestCase {
         ["\(s.hkWorkoutUUID ?? "-")", "\(s.hkDuration)", "\(s.hkActiveCalories)", "\(s.hkTotalCalories)", "\(s.hkHeartRateSeriesBPM)", "\(s.hkZone2Seconds)"]
     }
 
+    func test_recoveryIsFilledForSessionsCompletedInTheLastTwoDays_only() async throws {
+        let ctx = try makeContext()
+        let mine = workout()
+        let recent = linked(ctx, to: mine.uuid), old = linked(ctx, to: mine.uuid)
+        old.completedAt = end.addingTimeInterval(-2 * 3600)
+        let now = end.addingTimeInterval(47 * 3600)
+        await HealthKitWorkoutSummarySyncService.refreshRecentRecovery(in: ctx, now: now, source: FakeSource(workouts: [mine], samples: beats([10, 60], bpm: 118)))
+        XCTAssertEqual(recent.hkPostWorkoutHeartRateBPM.first, 118, "completed 47 hours ago")
+        XCTAssertEqual(old.hkPostWorkoutHeartRateBPM, [], "completed 49 hours ago")
+    }
+
+    /// Structure: app open (both ways) and History ask for it.
+    func test_appOpenAndHistoryRefreshRecovery() throws {
+        XCTAssertEqual(try HealthKitSource.text("App/ContentView.swift").components(separatedBy: "lookAtHealthAgain()").count - 1, 3,
+                       "defined once, called on appear and on becoming active")
+        XCTAssertTrue(try HealthKitSource.text("App/ContentView.swift").contains("refreshRecentRecovery(in: modelContext)"))
+        XCTAssertTrue(try HealthKitSource.text("Features/History/HistoryView.swift").contains("refreshRecentRecovery(in: modelContext)"))
+    }
+
     /// The path of a second Complete and of the launch auto-finish: both call this.
     func test_syncingALinkedSession_keepsTheLink_andFillsOnlyRecovery() async throws {
         let ctx = try makeContext()
@@ -457,5 +476,14 @@ final class HealthKitLinkKeptTests: XCTestCase {
         await HealthKitWorkoutSummarySyncService.syncForCompletedSession(session, in: ctx, source: source)
         XCTAssertNil(session.hkWorkoutUUID)
         XCTAssertEqual(session.hkTotalCalories, 0)
+    }
+}
+
+/// A source file of the app, with comments removed.
+private enum HealthKitSource {
+    static func text(_ path: String) throws -> String {
+        var dir = URL(fileURLWithPath: "\(#filePath)").deletingLastPathComponent()
+        while dir.path != "/", !FileManager.default.fileExists(atPath: dir.appendingPathComponent(path).path) { dir.deleteLastPathComponent() }
+        return UniversalityGuardTests.strippingComments(try String(contentsOf: dir.appendingPathComponent(path), encoding: .utf8))
     }
 }

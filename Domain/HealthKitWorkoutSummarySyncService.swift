@@ -246,6 +246,29 @@ enum HealthKitWorkoutSummarySyncService {
         }
     }
 
+    // MARK: - Recent sessions
+
+    /// How long after completion Health is still looked at again.
+    static let recentAge: TimeInterval = 48 * 3600
+
+    /// Completed sessions whose completion is within `recentAge`, newest first.
+    @MainActor
+    static func recentlyCompleted(in context: ModelContext, now: Date) -> [Session] {
+        let all = (try? context.fetch(FetchDescriptor<Session>(sortBy: [SortDescriptor(\Session.date, order: .reverse)]))) ?? []
+        return all.filter { s in
+            guard s.status == .completed, let done = s.completedAt else { return false }
+            return done >= now.addingTimeInterval(-recentAge)
+        }
+    }
+
+    /// Run at app open and when History opens.
+    @MainActor
+    static func refreshRecentRecovery(in context: ModelContext, now: Date = Date(), source: HealthKitDataSource = LiveDataSource()) async {
+        for session in recentlyCompleted(in: context, now: now) {
+            await refreshRecovery(session, in: context, now: now, source: source)
+        }
+    }
+
     private static func fetchWorkout(id: UUID) async throws -> HKWorkout? {
         try await withCheckedThrowingContinuation { continuation in
             let query = HKSampleQuery(sampleType: HKObjectType.workoutType(), predicate: HKQuery.predicateForObject(with: id),
