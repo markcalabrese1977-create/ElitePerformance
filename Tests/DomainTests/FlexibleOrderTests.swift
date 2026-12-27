@@ -1553,6 +1553,22 @@ final class MaintenanceRefusesStartedTests: FlexibleOrderTestCase {
         }
     }
 
+    /// Replace Program (and the prepared program, which goes through it): a started session dated before the new start counts too.
+    func test_replacingTheProgram_refusesOverAStartedSessionFromBeforeTheStart() throws {
+        for style in ScheduleStyle.allCases {
+            let b = try make(style)
+            b.first.status = .inProgress
+            b.first.items[0].actualReps = [8]; b.first.items[0].actualLoads = [100]
+            try b.ctx.save()
+            XCTAssertThrowsError(try DUPProgramReplaceService.replacePlannedProgram(
+                startDate: at(12, 25), trainingWeekdays: [2, 4, 6], context: b.ctx, template: PPL3WeekTemplate.template, now: at(12, 22))) {
+                if style == .fixed { XCTAssertEqual($0.localizedDescription, message) }
+            }
+            XCTAssertEqual(b.meso.status, .active, "\(style)")
+            XCTAssertEqual(try b.ctx.fetch(FetchDescriptor<MesoBlock>()).count, 1, "\(style)")
+        }
+    }
+
     func test_repairingAnExtension_refusesWhenOneOfItsSessionsIsStarted() throws {
         for style in ScheduleStyle.allCases {
             let b = try make(style)

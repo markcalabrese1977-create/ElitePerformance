@@ -13,7 +13,10 @@ enum DUPProgramReplaceService {
         /// The current block is Flexible: what goes is what is still to do in it, not what is dated from the start day on.
         let byProgramOrder: Bool
 
-        var isAllowed: Bool { blockers.isEmpty }
+        /// A started session of the current block that the replacement would not reach (dated before the start): it would be
+        /// left behind on the ended block, so it refuses too.
+        var startedEarlier = false
+        var isAllowed: Bool { blockers.isEmpty && !startedEarlier }
         var dateRange: (first: Date, last: Date)? {
             let dates = sessionsToDelete.map(\.date)
             guard let a = dates.min(), let b = dates.max() else { return nil }
@@ -30,6 +33,7 @@ enum DUPProgramReplaceService {
                 }
                 return "\(n) session\(n == 1 ? "" : "s") on or after \(startDay.formatted(f)) \(n == 1 ? "is" : "are") in progress or already \(n == 1 ? "has" : "have") logged sets. Finish \(n == 1 ? "it" : "them") first; nothing was changed. Logged work is never deleted."
             }
+            if startedEarlier { return ScheduledBlockService.startedRefusal }
             guard let range = dateRange else { return "No planned sessions will be deleted. The new program starts \(startDay.formatted(f)); your completed history is kept." }
             let n = sessionsToDelete.count
             if byProgramOrder {
@@ -55,8 +59,11 @@ enum DUPProgramReplaceService {
         }
         let blockers = affected.filter { $0.status == .inProgress || SessionEditSafety.hasLoggedData($0) }
         let deletable = affected.filter { $0.status == .planned && !SessionEditSafety.hasLoggedData($0) }
+        let reached = Set(blockers.map(\.persistentModelID))
+        let startedEarlier = all.contains { $0.meso?.status == .active && ScheduledBlockService.isStarted($0) && !reached.contains($0.persistentModelID) }
         return Plan(startDay: startDay, sessionsToDelete: deletable, blockers: blockers,
-                    byProgramOrder: all.contains { $0.meso?.status == .active && $0.meso?.isMaintenance != true && $0.meso?.style == .flexible })
+                    byProgramOrder: all.contains { $0.meso?.status == .active && $0.meso?.isMaintenance != true && $0.meso?.style == .flexible },
+                    startedEarlier: startedEarlier)
     }
     /// The day this service will actually seed from, for a requested start date:
     /// normalized to the start of its day, then clamped forward to today because
