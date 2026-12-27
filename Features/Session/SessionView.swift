@@ -2394,6 +2394,7 @@ final class SessionScreenViewModel: ObservableObject {
         exercise.name = catalogExercise.name
 
         // Reset loads, text fields, and logged data when we swap to a new exercise.
+        let toBodyweight = Self.isBodyweight(catalogExercise.id, in: session)
         for i in exercise.sets.indices {
             // numeric values
             exercise.sets[i].plannedLoad = 0.0
@@ -2407,8 +2408,8 @@ final class SessionScreenViewModel: ObservableObject {
             exercise.sets[i].usedDropSet = false
             exercise.sets[i].dropSets = []
 
-            // a swap to a bodyweight lift never waits for a load
-            exercise.sets[i].requiresLoadEntry = exercise.sets[i].requiresLoadEntry && !Self.isBodyweight(catalogExercise.id, in: session)
+            // Recomputed for the new lift, by the rule a normal open uses: a planned or top set of a weighted lift waits for a load.
+            exercise.sets[i].requiresLoadEntry = !toBodyweight && (exercise.sets[i].index <= exercise.targetSets || exercise.sets[i].isTop)
 
             // text fields shown in the UI
             exercise.sets[i].plannedLoadText = "0"

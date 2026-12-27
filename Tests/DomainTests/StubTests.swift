@@ -4639,6 +4639,49 @@ final class SwapLoadFieldTests: XCTestCase {
         XCTAssertNil(item.actualLoads.first { $0 > 0 })
     }
 
+    /// From a bodyweight lift the rows did not ask for a load; after the swap they must, and stop again on the way back.
+    func test_swapFromABodyweightLift_toAWeightedOne_asksForALoad_andSwappingBackStopsAsking() throws {
+        let (ctx, session, item) = try makeSession(from: "push_up", historyLift: nil)
+        item.suggestedLoad = 0
+        item.plannedLoadsBySet = [0, 0, 0]
+        let vm = SessionScreenViewModel(session: session)
+        XCTAssertFalse(vm.exercises[0].sets[0].requiresLoadEntry)
+
+        vm.swapExercise(at: 0, with: try catalog("seated_cable_row"), context: ctx)
+        vm.persist(using: ctx)
+        for set in vm.exercises[0].sets.prefix(3) {
+            XCTAssertEqual(set.actualLoadText, "")
+            XCTAssertTrue(set.requiresLoadEntry)
+        }
+        XCTAssertEqual(SessionScreenViewModel(session: session).exercises[0].sets[0].actualLoadText, "", "and after reopening")
+        vm.handleSetLogged(exerciseID: vm.exercises[0].id, setIndex: 1, context: ctx)
+        XCTAssertEqual(vm.logRefusal, LogRefusalText.noLoad)
+        XCTAssertNil(item.actualReps.first { $0 > 0 })
+
+        vm.logRefusal = nil
+        vm.swapExercise(at: 0, with: try catalog("push_up"), context: ctx)
+        vm.persist(using: ctx)
+        for set in vm.exercises[0].sets {
+            XCTAssertEqual(set.actualLoadText, "0")
+            XCTAssertFalse(set.requiresLoadEntry)
+        }
+        vm.handleSetLogged(exerciseID: vm.exercises[0].id, setIndex: 1, context: ctx)
+        XCTAssertNil(vm.logRefusal)
+        XCTAssertEqual(item.actualReps.first, 8)
+    }
+
+    /// The same direction with history: the field shows the load Log will save, not the bodyweight "0".
+    func test_swapFromABodyweightLift_toALiftWithHistory_fieldShowsThatLoad_andLogSavesIt() throws {
+        let (ctx, session, item) = try makeSession(from: "push_up", historyLift: "close_grip_bench_press", historyLoad: 80)
+        item.suggestedLoad = 0
+        item.plannedLoadsBySet = [0, 0, 0]
+        let vm = SessionScreenViewModel(session: session)
+        vm.swapExercise(at: 0, with: try catalog("close_grip_bench_press"), context: ctx)
+        XCTAssertEqual(vm.exercises[0].sets[0].actualLoadText, "80")
+        vm.handleSetLogged(exerciseID: vm.exercises[0].id, setIndex: 1, context: ctx)
+        XCTAssertEqual(item.actualLoads.first, 80)
+    }
+
     func test_swapToABodyweightLift_isUnchanged() throws {
         let (ctx, session, _) = try makeSession(historyLift: nil)
         let vm = SessionScreenViewModel(session: session)
