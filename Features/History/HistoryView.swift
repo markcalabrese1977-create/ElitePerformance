@@ -85,7 +85,7 @@ struct HistoryView: View {
             }
             .clearsFloatingTabBar()
             .navigationTitle("History")
-            .task { await HealthKitWorkoutSummarySyncService.refreshRecentRecovery(in: modelContext) }
+            .task { await HealthKitWorkoutSummarySyncService.refreshRecentLinked(in: modelContext) }
             .sheet(isPresented: $showBlockRecap) {
                 if let meso = activeMeso {
                     // "New program from template" needs the Today tab's onboarding flow, so it is not offered from here.

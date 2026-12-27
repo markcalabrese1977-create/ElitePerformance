@@ -151,9 +151,9 @@ enum HealthKitWorkoutSummarySyncService {
             // foreground moment with nothing presented.
             print("ℹ️ HK sync: using existing grants (authorization is not requested here)")
 
-            // A linked session keeps its link: a save, a second Complete or the launch auto-finish only fills in recovery.
+            // A linked session keeps its link: a save, a second Complete or the launch auto-finish only fills in what is empty.
             if session.hkWorkoutUUID != nil {
-                await refreshRecovery(session, in: context, source: source)
+                await refreshLinked(session, in: context, source: source)
                 return
             }
 
@@ -225,25 +225,83 @@ enum HealthKitWorkoutSummarySyncService {
         return (series, step)
     }
 
-    /// Fill the recovery heart rate of an already linked session, only while it is empty. The link, calories, zones and graph are
-    /// never touched.
+    /// What Health did not have yet when an already linked session was synced, read from the linked workout. Only empty values are
+    /// written and the link is never changed. Recovery heart rate at any age; the graph, zones and zero calories only for a session
+    /// completed within `recentAge`.
     @MainActor
-    static func refreshRecovery(_ session: Session, in context: ModelContext, now: Date = Date(),
-                                source: HealthKitDataSource = LiveDataSource()) async {
-        guard session.hkPostWorkoutHeartRateBPM.isEmpty, let id = session.hkWorkoutUUID.flatMap(UUID.init(uuidString:)) else { return }
+    static func refreshLinked(_ session: Session, in context: ModelContext, now: Date = Date(),
+                              source: HealthKitDataSource = LiveDataSource()) async {
+        guard let id = session.hkWorkoutUUID.flatMap(UUID.init(uuidString:)) else { return }
+        let recent = session.completedAt.map { $0 >= now.addingTimeInterval(-recentAge) } ?? false
+        let needsSeries = recent && (session.hkHeartRateSeriesBPM.isEmpty || hasNoZones(session))
+        let needsRecovery = session.hkPostWorkoutHeartRateBPM.isEmpty
+        guard needsSeries || needsRecovery else { return }
         do {
-            guard let workout = try await source.workout(id: id),
-                  // Before the two minutes are over the series would be kept short for good.
-                  now >= workout.endDate.addingTimeInterval(recoveryLength),
-                  let post = try await recoverySeries(after: workout.endDate, source: source),
-                  session.hkPostWorkoutHeartRateBPM.isEmpty else { return }
-            session.hkPostWorkoutHeartRateBPM = post.series
-            session.hkPostWorkoutHeartRateStepSeconds = post.step
+            guard let workout = try await source.workout(id: id) else { return }
+            var changed = false
+            if needsSeries { changed = try await fillSeries(session, from: workout, in: context, source: source) }
+            // Before the two minutes are over the series would be kept short for good.
+            if needsRecovery, now >= workout.endDate.addingTimeInterval(recoveryLength),
+               let post = try await recoverySeries(after: workout.endDate, source: source),
+               session.hkPostWorkoutHeartRateBPM.isEmpty {
+                session.hkPostWorkoutHeartRateBPM = post.series
+                session.hkPostWorkoutHeartRateStepSeconds = post.step
+                changed = true
+            }
+            guard changed else { return }
             try context.save()
-            print("✅ HK recovery heart rate filled in")
+            print("✅ HK linked session filled in")
         } catch {
-            print("⚠️ HK recovery refresh failed: \(error)")
+            print("⚠️ HK refresh failed: \(error)")
         }
+    }
+
+    private static func hasNoZones(_ s: Session) -> Bool {
+        [s.hkZone1Seconds, s.hkZone2Seconds, s.hkZone3Seconds, s.hkZone4Seconds, s.hkZone5Seconds].allSatisfy { $0 == 0 }
+    }
+
+    /// The empty graph, empty zones and zero calories of a linked session. Every read happens before the first write.
+    /// Returns whether anything was written.
+    @MainActor
+    private static func fillSeries(_ session: Session, from workout: HKWorkout, in context: ModelContext,
+                                   source: HealthKitDataSource) async throws -> Bool {
+        let start = workout.startDate, end = workout.endDate
+        let active = workout.totalEnergyBurned?.doubleValue(for: .kilocalorie()) ?? 0
+        var total = 0.0
+        if session.hkTotalCalories == 0 {
+            total = active + BasalEnergy.kilocalories(try await source.basalSamples(from: start, to: end), from: start, to: end)
+        }
+        let samples = try await source.heartRateSamples(from: start, to: end)
+        var series: (series: [Double], step: Double)?
+        var zones: (z1: Double, z2: Double, z3: Double, z4: Double, z5: Double)?
+        if samples.count >= 2 {
+            let graph = downsampleHRSeries(samples: samples, start: start, end: end, maxPoints: 140)
+            series = (graph.0, graph.1)
+            if hasNoZones(session) {
+                var maxHR = session.hkMaxHeartRate
+                if maxHR <= 0 { maxHR = try await source.heartRateStats(from: start, to: end).max }
+                let birth = (try? context.fetch(FetchDescriptor<UserProfile>()))?.first?.birthDateOverride
+                zones = try await zoneDurations(samples, workoutStart: start, maxHR: maxHR, profileBirthDate: birth, source: source)
+            }
+        }
+
+        var changed = false
+        if session.hkActiveCalories == 0, active > 0 { session.hkActiveCalories = active; changed = true }
+        if session.hkTotalCalories == 0, total > 0 { session.hkTotalCalories = total; changed = true }
+        if session.hkHeartRateSeriesBPM.isEmpty, let series {
+            session.hkHeartRateSeriesBPM = series.series
+            session.hkHeartRateSeriesStepSeconds = series.step
+            changed = true
+        }
+        if let zones, hasNoZones(session), [zones.z1, zones.z2, zones.z3, zones.z4, zones.z5].contains(where: { $0 > 0 }) {
+            session.hkZone1Seconds = zones.z1
+            session.hkZone2Seconds = zones.z2
+            session.hkZone3Seconds = zones.z3
+            session.hkZone4Seconds = zones.z4
+            session.hkZone5Seconds = zones.z5
+            changed = true
+        }
+        return changed
     }
 
     // MARK: - Recent sessions
@@ -271,9 +329,9 @@ enum HealthKitWorkoutSummarySyncService {
 
     /// Run at app open and when History opens.
     @MainActor
-    static func refreshRecentRecovery(in context: ModelContext, now: Date = Date(), source: HealthKitDataSource = LiveDataSource()) async {
+    static func refreshRecentLinked(in context: ModelContext, now: Date = Date(), source: HealthKitDataSource = LiveDataSource()) async {
         for session in recentlyCompleted(in: context, now: now) {
-            await refreshRecovery(session, in: context, now: now, source: source)
+            await refreshLinked(session, in: context, now: now, source: source)
         }
     }
 
@@ -405,35 +463,14 @@ enum HealthKitWorkoutSummarySyncService {
             session.hkHeartRateSeriesBPM = series
             session.hkHeartRateSeriesStepSeconds = step
 
-            // ✅ v2 Zones: HRR (Karvonen) using 30-day resting HR average and an age from
-            // HealthKit (or the Settings birthdate). With no age there is no HRR model: the
-            // legacy %-of-max zones are used instead, never an assumed age.
-            let rhr30 = try await source.restingHeartRateAverage(endingAt: workoutStart, lookbackDays: 30)
-            let ageYears = HeartRateAge.ageYears(
-                healthKitBirth: try? source.dateOfBirthComponents(),
-                profileOverride: profileBirthDate,
-                at: workoutStart
-            )
-
-            if case .hrr(let age, let restingHR) = HeartRateAge.zoneModel(ageYears: ageYears, restingHR: rhr30) {
-                let hrMax = hrMaxFormula.estimate(ageYears: age)
-                let zones = computeZoneDurationsHRR(samples: samples, hrMax: hrMax, restingHR: restingHR)
-
-                session.hkZone1Seconds = zones.z1
-                session.hkZone2Seconds = zones.z2
-                session.hkZone3Seconds = zones.z3
-                session.hkZone4Seconds = zones.z4
-                session.hkZone5Seconds = zones.z5
-            } else {
-                let effectiveMax = maxHR > 0 ? maxHR : (session.hkMaxHeartRate > 0 ? session.hkMaxHeartRate : 180)
-                let zones = computeZoneDurationsPercentMax(samples: samples, maxHR: effectiveMax)
-
-                session.hkZone1Seconds = zones.z1
-                session.hkZone2Seconds = zones.z2
-                session.hkZone3Seconds = zones.z3
-                session.hkZone4Seconds = zones.z4
-                session.hkZone5Seconds = zones.z5
-            }
+            let zones = try await zoneDurations(samples, workoutStart: workoutStart,
+                                                maxHR: maxHR > 0 ? maxHR : session.hkMaxHeartRate,
+                                                profileBirthDate: profileBirthDate, source: source)
+            session.hkZone1Seconds = zones.z1
+            session.hkZone2Seconds = zones.z2
+            session.hkZone3Seconds = zones.z3
+            session.hkZone4Seconds = zones.z4
+            session.hkZone5Seconds = zones.z5
 
             // Post-workout HR (first 2 minutes after end)
             if let post = try await recoverySeries(after: workoutEnd, source: source) {
@@ -447,6 +484,22 @@ enum HealthKitWorkoutSummarySyncService {
         } catch {
             print("⚠️ HK HR series/zones failed: \(error)")
         }
+    }
+
+    /// ✅ v2 Zones: HRR (Karvonen) using 30-day resting HR average and an age from HealthKit (or the Settings birthdate).
+    /// With no age there is no HRR model: the legacy %-of-max zones are used instead, never an assumed age.
+    private static func zoneDurations(_ samples: [HKQuantitySample], workoutStart: Date, maxHR: Double, profileBirthDate: Date?,
+                                      source: HealthKitDataSource) async throws -> (z1: Double, z2: Double, z3: Double, z4: Double, z5: Double) {
+        let rhr30 = try await source.restingHeartRateAverage(endingAt: workoutStart, lookbackDays: 30)
+        let ageYears = HeartRateAge.ageYears(
+            healthKitBirth: try? source.dateOfBirthComponents(),
+            profileOverride: profileBirthDate,
+            at: workoutStart
+        )
+        if case .hrr(let age, let restingHR) = HeartRateAge.zoneModel(ageYears: ageYears, restingHR: rhr30) {
+            return computeZoneDurationsHRR(samples: samples, hrMax: hrMaxFormula.estimate(ageYears: age), restingHR: restingHR)
+        }
+        return computeZoneDurationsPercentMax(samples: samples, maxHR: maxHR > 0 ? maxHR : 180)
     }
 
     private static func fetchHeartRateSamples(from start: Date, to end: Date) async throws -> [HKQuantitySample] {

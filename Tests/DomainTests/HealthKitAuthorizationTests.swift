@@ -417,7 +417,7 @@ final class HealthKitLinkKeptTests: XCTestCase {
         let recent = linked(ctx, to: mine.uuid), old = linked(ctx, to: mine.uuid)
         old.completedAt = end.addingTimeInterval(-2 * 3600)
         let now = end.addingTimeInterval(47 * 3600)
-        await HealthKitWorkoutSummarySyncService.refreshRecentRecovery(in: ctx, now: now, source: FakeSource(workouts: [mine], samples: beats([10, 60], bpm: 118)))
+        await HealthKitWorkoutSummarySyncService.refreshRecentLinked(in: ctx, now: now, source: FakeSource(workouts: [mine], samples: beats([10, 60], bpm: 118)))
         XCTAssertEqual(recent.hkPostWorkoutHeartRateBPM.first, 118, "completed 47 hours ago")
         XCTAssertEqual(old.hkPostWorkoutHeartRateBPM, [], "completed 49 hours ago")
     }
@@ -426,8 +426,8 @@ final class HealthKitLinkKeptTests: XCTestCase {
     func test_appOpenAndHistoryRefreshRecovery() throws {
         XCTAssertEqual(try HealthKitSource.text("App/ContentView.swift").components(separatedBy: "lookAtHealthAgain()").count - 1, 3,
                        "defined once, called on appear and on becoming active")
-        XCTAssertTrue(try HealthKitSource.text("App/ContentView.swift").contains("refreshRecentRecovery(in: modelContext)"))
-        XCTAssertTrue(try HealthKitSource.text("Features/History/HistoryView.swift").contains("refreshRecentRecovery(in: modelContext)"))
+        XCTAssertTrue(try HealthKitSource.text("App/ContentView.swift").contains("refreshRecentLinked(in: modelContext)"))
+        XCTAssertTrue(try HealthKitSource.text("Features/History/HistoryView.swift").contains("refreshRecentLinked(in: modelContext)"))
     }
 
     private func unlinked(_ ctx: ModelContext, completed: Date) -> Session {
@@ -455,6 +455,65 @@ final class HealthKitLinkKeptTests: XCTestCase {
         XCTAssertTrue(try HealthKitSource.text("App/ContentView.swift").contains("retryRecentUnlinked(in: modelContext)"))
     }
 
+    /// A linked session with nothing but the link: what a first sync before the heart rate arrived leaves.
+    private func bare(_ ctx: ModelContext, to id: UUID) -> Session {
+        let s = Session(date: end, status: .completed, weekIndex: 1, dayLabel: "Push", items: [])
+        s.completedAt = end
+        s.hkWorkoutUUID = id.uuidString
+        ctx.insert(s)
+        return s
+    }
+
+    private func zoneTotal(_ s: Session) -> Double { s.hkZone1Seconds + s.hkZone2Seconds + s.hkZone3Seconds + s.hkZone4Seconds + s.hkZone5Seconds }
+
+    /// Heart rate through the 45-minute workout.
+    private var during: [HKQuantitySample] { beats([-2400, -1800, -1200, -600, -60], bpm: 140) }
+
+    func test_anEmptyGraphAndZones_areFilledFromTheLinkedWorkout() async throws {
+        let ctx = try makeContext()
+        let mine = workout(), other = workout()
+        let session = bare(ctx, to: mine.uuid)
+        let source = FakeSource(workouts: [other, mine], samples: during)
+        await HealthKitWorkoutSummarySyncService.refreshRecentLinked(in: ctx, now: end.addingTimeInterval(3600), source: source)
+        XCTAssertEqual(session.hkWorkoutUUID, mine.uuid.uuidString, "the link is the same")
+        XCTAssertEqual(session.hkHeartRateSeriesBPM.first, 140)
+        XCTAssertGreaterThan(session.hkHeartRateSeriesStepSeconds, 0)
+        XCTAssertGreaterThan(zoneTotal(session), 0)
+        XCTAssertEqual(session.hkTotalCalories, 120, accuracy: 0.001, "was zero")
+        XCTAssertFalse(source.calls.contains("workouts"), "no search for another workout")
+    }
+
+    func test_nothingStoredIsOverwritten() async throws {
+        let ctx = try makeContext()
+        let mine = workout()
+        let graphOnly = bare(ctx, to: mine.uuid)
+        graphOnly.hkHeartRateSeriesBPM = [99]; graphOnly.hkHeartRateSeriesStepSeconds = 7; graphOnly.hkTotalCalories = 22
+        let zonesOnly = bare(ctx, to: mine.uuid)
+        zonesOnly.hkZone2Seconds = 33
+        await HealthKitWorkoutSummarySyncService.refreshRecentLinked(in: ctx, now: end.addingTimeInterval(3600),
+                                                                     source: FakeSource(workouts: [mine], samples: during))
+        XCTAssertEqual(graphOnly.hkHeartRateSeriesBPM, [99])
+        XCTAssertEqual(graphOnly.hkHeartRateSeriesStepSeconds, 7)
+        XCTAssertEqual(graphOnly.hkTotalCalories, 22)
+        XCTAssertGreaterThan(zoneTotal(graphOnly), 0, "its zones were empty")
+        XCTAssertEqual(zoneTotal(zonesOnly), 33)
+        XCTAssertEqual(zonesOnly.hkZone2Seconds, 33)
+        XCTAssertEqual(zonesOnly.hkHeartRateSeriesBPM.first, 140, "its graph was empty")
+    }
+
+    func test_aSessionCompletedMoreThanTwoDaysAgo_getsNoGraphZonesOrCalories() async throws {
+        let ctx = try makeContext()
+        let mine = workout()
+        let session = bare(ctx, to: mine.uuid)
+        let now = end.addingTimeInterval(49 * 3600)
+        let source = FakeSource(workouts: [mine], samples: during)
+        await HealthKitWorkoutSummarySyncService.refreshRecentLinked(in: ctx, now: now, source: source)
+        await HealthKitWorkoutSummarySyncService.refreshLinked(session, in: ctx, now: now, source: source)   // a second Complete
+        XCTAssertEqual(session.hkHeartRateSeriesBPM, [])
+        XCTAssertEqual(zoneTotal(session), 0)
+        XCTAssertEqual(session.hkTotalCalories, 0)
+    }
+
     /// The path of a second Complete and of the launch auto-finish: both call this.
     func test_syncingALinkedSession_keepsTheLink_andFillsOnlyRecovery() async throws {
         let ctx = try makeContext()
@@ -475,7 +534,7 @@ final class HealthKitLinkKeptTests: XCTestCase {
         let mine = workout()
         let session = linked(ctx, to: mine.uuid)
         session.hkPostWorkoutHeartRateBPM = [101, 90]; session.hkPostWorkoutHeartRateStepSeconds = 5
-        await HealthKitWorkoutSummarySyncService.refreshRecovery(session, in: ctx, source: FakeSource(workouts: [mine], samples: beats([10, 60], bpm: 150)))
+        await HealthKitWorkoutSummarySyncService.refreshLinked(session, in: ctx, source: FakeSource(workouts: [mine], samples: beats([10, 60], bpm: 150)))
         XCTAssertEqual(session.hkPostWorkoutHeartRateBPM, [101, 90])
         XCTAssertEqual(session.hkPostWorkoutHeartRateStepSeconds, 5)
     }
@@ -484,10 +543,10 @@ final class HealthKitLinkKeptTests: XCTestCase {
         let ctx = try makeContext()
         let mine = workout()
         let session = linked(ctx, to: mine.uuid)
-        await HealthKitWorkoutSummarySyncService.refreshRecovery(session, in: ctx, now: end.addingTimeInterval(60),
+        await HealthKitWorkoutSummarySyncService.refreshLinked(session, in: ctx, now: end.addingTimeInterval(60),
                                                                  source: FakeSource(workouts: [mine], samples: beats([10, 50], bpm: 150)))
         XCTAssertEqual(session.hkPostWorkoutHeartRateBPM, [])
-        await HealthKitWorkoutSummarySyncService.refreshRecovery(session, in: ctx, source: FakeSource(workouts: [], samples: beats([10, 50], bpm: 150)))
+        await HealthKitWorkoutSummarySyncService.refreshLinked(session, in: ctx, source: FakeSource(workouts: [], samples: beats([10, 50], bpm: 150)))
         XCTAssertEqual(session.hkPostWorkoutHeartRateBPM, [])
     }
 
