@@ -1552,3 +1552,26 @@ final class FlexibleSummaryTests: FlexibleOrderTestCase {
                        "Week 2 of 4 · 3 sessions left. Pick the next block when this one is nearly done.")
     }
 }
+
+/// Adherence against the previous block, for a Flexible block: nothing is due by a date. "Today" is Tue Dec 22.
+@MainActor
+final class FlexibleAdherenceTests: FlexibleOrderTestCase {
+    func test_adherenceAgainstThePreviousBlock_isDoneOutOfTheBlocksSessions() throws {
+        for (style, planned) in [(ScheduleStyle.flexible, 4), (.fixed, 3)] {
+            let b = try make(style)
+            let previous = block(b.ctx, start: at(11, 2))
+            previous.status = .archived
+            let s = session(b.ctx, previous, at(11, 2, 12), item(100), status: .completed)
+            done(s.items[0], reps: 8, load: 100); s.completedAt = s.date; s.programIndex = 1
+            _ = try added(b, day: 30)
+            b.meso.sessions.first { $0.programIndex == nil }?.date = at(12, 15, 12)
+            try b.ctx.save()
+            let engine = AnalyticsEngine(sessions: try b.ctx.fetch(FetchDescriptor<Session>()), customExercises: [], bodyWeight: nil)
+            let c = try XCTUnwrap(engine.mesoComparison(blocks: [previous, b.meso], customs: [], profile: nil, asOf: now,
+                                                        currentKey: b.meso.id?.uuidString ?? "\(b.meso.persistentModelID)"))
+            XCTAssertEqual(c.adherenceCurrent.completed, 1)
+            // Flexible: the block's four own sessions. Fixed days: the three dated by now, the added one among them.
+            XCTAssertEqual(c.adherenceCurrent.planned, planned, "\(style)")
+        }
+    }
+}

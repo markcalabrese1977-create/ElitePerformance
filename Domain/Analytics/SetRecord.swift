@@ -30,6 +30,9 @@ struct SessionRecord: Equatable {
     let isMaintenance: Bool
     /// The block is followed in program order (`ScheduleStyle.flexible`): no session of it is late.
     var isFlexibleBlock: Bool = false
+    /// `Session.isAddedByLifter`, and whether it was skipped.
+    var isAddedByLifter: Bool = false
+    var isSkipped: Bool = false
     let isInsertedDeload: Bool
     /// `Session.isDeloadWeek` (a deload-wave item, or the deload band of a non-wave block).
     let isDeloadWeek: Bool
@@ -199,7 +202,8 @@ enum SetRecordBuilder {
                 plannedDateIsExact: session.plannedDate != nil && session.plannedDateExact == true, completedAt: session.completedAt,
                 status: session.status, weekIndex: session.weekIndex, dayLabel: session.dayLabel,
                 mesoKey: mesoKey, mesoName: session.meso?.name,
-                isMaintenance: isMaintenance, isFlexibleBlock: session.meso?.style == .flexible, isInsertedDeload: isInserted, isDeloadWeek: isDeloadWeek,
+                isMaintenance: isMaintenance, isFlexibleBlock: session.meso?.style == .flexible,
+                isAddedByLifter: session.isAddedByLifter, isSkipped: session.skippedAt != nil, isInsertedDeload: isInserted, isDeloadWeek: isDeloadWeek,
                 readiness: session.readiness, readinessStars: session.readinessStars, hkDuration: session.hkDuration,
                 prescribedLifts: session.items.map {
                     PrescribedLift(
