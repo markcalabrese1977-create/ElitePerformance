@@ -21,7 +21,11 @@ struct ScheduledBlockSection: View {
             Section {
                 Text(waiting).font(.footnote).foregroundStyle(.orange)
                 if let d = draft, ScheduledBlockService.canEndCurrent(in: context) {
-                    Button("End current block and start \(d.name)", role: .destructive) { confirmEnd = true }
+                    Button("End current block and start \(d.name)", role: .destructive) {
+                        // Refused before the question, so nothing is confirmed or backed up for an end that would not happen.
+                        if ScheduledBlockService.hasStartedSession(in: context) { self.waiting = ScheduledBlockService.startedRefusal }
+                        else { confirmEnd = true }
+                    }
                         .confirmationDialog("End your current block?", isPresented: $confirmEnd, titleVisibility: .visible) {
                             Button("Back up, end it and start", role: .destructive) { endCurrent() }
                         } message: { Text(ScheduledBlockService.endCurrentMessage) }

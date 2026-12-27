@@ -94,7 +94,8 @@ enum ScheduledBlockService {
         guard let d = draft(in: context), calendar.startOfDay(for: d.startDate) <= calendar.startOfDay(for: now) else { return false }
         let active = ((try? context.fetch(FetchDescriptor<MesoBlock>())) ?? []).filter { $0.status == .active }
         let left = active.flatMap(ProgramOrder.unfinished)
-        return !left.isEmpty && !active.flatMap(\.sessions).contains(where: isStarted)
+        // Offered with a session started too: the tap then says to finish or skip it (`hasStartedSession`).
+        return !left.isEmpty
     }
 
     static let startedRefusal = "Finish or skip your session in progress first."
@@ -158,7 +159,7 @@ enum ScheduledBlockService {
         if let first = heldBack.sorted(by: { $0.date < $1.date }).first {
             let f = Date.FormatStyle(date: .abbreviated, time: .omitted)
             try? saveContext(context)     // the caller's pending edits are saved; nothing of activation's is changed
-            return Activation(outcome: .waiting, notice: "\(d.name) can't start yet: the \(first.dayLabel ?? "session") on \(first.date.formatted(f)) is started or has logged sets. Finish it and the new block starts.")
+            return Activation(outcome: .waiting, notice: endingCurrent ? startedRefusal : "\(d.name) can't start yet: the \(first.dayLabel ?? "session") on \(first.date.formatted(f)) is started or has logged sets. Finish it and the new block starts.")
         }
 
         let left = activeBlocks.flatMap(ProgramOrder.unfinished)

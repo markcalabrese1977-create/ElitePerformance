@@ -1389,9 +1389,13 @@ final class FlexibleScheduledBlockTests: FlexibleOrderTestCase {
         let w = try world(.flexible)
         w.b.first.items[0].actualReps = [8]; w.b.first.items[0].actualLoads = [100]
         try w.b.ctx.save()
-        XCTAssertFalse(ScheduledBlockService.canEndCurrent(in: w.b.ctx, now: at(12, 22, 9)))
-        XCTAssertEqual(activate(w.b, ending: true).outcome, .waiting)
+        XCTAssertTrue(ScheduledBlockService.canEndCurrent(in: w.b.ctx, now: at(12, 22, 9)), "offered, and refused on the tap")
+        XCTAssertTrue(ScheduledBlockService.hasStartedSession(in: w.b.ctx))
+        let r = activate(w.b, ending: true)
+        XCTAssertEqual(r.outcome, .waiting)
+        XCTAssertEqual(r.notice, "Finish or skip your session in progress first.")
         XCTAssertNil(w.b.second.skippedAt)
+        XCTAssertEqual(w.b.meso.status, .active)
     }
 
     func test_aFailedSave_putsTheNewBlocksDatesBack() throws {
