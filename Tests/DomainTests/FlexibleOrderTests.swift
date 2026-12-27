@@ -988,6 +988,36 @@ final class SkipHandForwardBackupTests: XCTestCase {
         }
     }
 
+    /// Every session of the block still to do, in both styles: skipped, then undone, the export is what it was.
+    private func skipThenUndoEverySession(_ env: String, file: StaticString = #filePath, line: UInt = #line) throws {
+        let export = at(2026, 12, 25, 20)
+        let c = try launch(env, at: export)
+        let ctx = ModelContext(c)
+        let meso = try XCTUnwrap(try ctx.fetch(FetchDescriptor<MesoBlock>()).first { $0.status == .active })
+        for style in ScheduleStyle.allCases {
+            meso.scheduleStyle = style.rawValue
+            try ctx.save()
+            let before = try BackupTestSupport.exportJSON(ctx) as NSDictionary
+            let open = meso.sessions.filter { $0.status == .planned && $0.skippedAt == nil && SessionEditSafety.isSafeToModify($0) }
+                .sorted(by: ProgramOrder.precedes)
+            var moved = 0, restored = 0, kept = 0, differ: [String] = []
+            for s in open {
+                try SessionItemEditService.skip(s, now: export, in: ctx)
+                let plan = try XCTUnwrap(SessionItemEditService.planUndoSkip(s, context: ctx, now: export))
+                if !plan.restores.isEmpty { moved += 1 }
+                restored += plan.restores.count; kept += plan.keeps.count
+                XCTAssertTrue(try SessionItemEditService.undoSkip(s, context: ctx, now: export))
+                if try BackupTestSupport.exportJSON(ctx) as NSDictionary != before { differ.append("\(s.dayLabel ?? "") \(s.date)") }
+            }
+            print("UNDO|\(env) \(style): \(open.count) sessions, \(moved) handed something on, \(restored) later sessions restored, \(kept) kept, \(differ.count) differ")
+            XCTAssertGreaterThan(moved, 0, "control: \(style)", file: file, line: line)
+            XCTAssertEqual(differ, [], "\(style)", file: file, line: line)
+        }
+    }
+
+    func test_mark_skipThenUndo_leavesTheExportAsItWas() throws { try skipThenUndoEverySession("EP_MARK_1225") }
+    func test_angela_skipThenUndo_leavesTheExportAsItWas() throws { try skipThenUndoEverySession("EP_ANGELA_1225") }
+
     func test_angela_skippingJan1_givesJan7TheCoachsLoads() throws {
         let c = try launch("EP_ANGELA_1225", at: at(2026, 12, 25, 20))
         let ctx = ModelContext(c)
