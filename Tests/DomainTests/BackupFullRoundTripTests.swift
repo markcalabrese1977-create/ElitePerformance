@@ -7721,3 +7721,67 @@ final class MesoRolloverPersistenceTests: XCTestCase {
         XCTAssertNil(state.scheduledNextMesoStartDate); XCTAssertNil(state.mesoPromptSnoozeUntil)
     }
 }
+
+// MARK: - The last working load: finished, counted working sets, no deload or maintenance
+
+final class LastWorkingLoadTests: XCTestCase {
+
+    private func context() throws -> ModelContext {
+        ModelContext(try ModelContainer(
+            for: Schema([Session.self, SessionItem.self, MesoBlock.self, UserProfile.self, User.self, CustomExercise.self]),
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none)))
+    }
+    private func day(_ n: Int) -> Date { Calendar.current.date(byAdding: .day, value: n, to: Calendar.current.startOfDay(for: Date()))! }
+
+    @discardableResult
+    private func done(_ ctx: ModelContext, at: Int, loads: [Double], reps: [Int]? = nil, suggested: Double = 0, wave: String? = nil) -> Session {
+        let i = SessionItem(order: 1, exerciseId: "bench_press", targetReps: 8, targetSets: 3, targetRIR: 2, suggestedLoad: suggested, waveRaw: wave)
+        i.actualLoads = loads; i.actualReps = reps ?? loads.map { $0 > 0 ? 8 : 0 }
+        let s = Session(date: day(at), status: .completed, weekIndex: 1, items: [i])
+        ctx.insert(s)
+        return s
+    }
+
+    private func lastLoad(_ ctx: ModelContext) -> Double {
+        let current = Session(date: day(0), status: .inProgress, weekIndex: 1, items: [])
+        ctx.insert(current)
+        return LoadProjectionService.lastKnownLoad(for: "bench_press", currentSession: current, context: ctx)
+    }
+
+    func test_aDeloadWeek_isNotTheLastWorkingLoad() throws {
+        let ctx = try context()
+        done(ctx, at: -10, loads: [200, 200, 200])
+        done(ctx, at: -3, loads: [120, 120, 120], wave: "deload")
+        XCTAssertEqual(lastLoad(ctx), 200)
+    }
+
+    func test_anInsertedDeloadSession_isNotTheLastWorkingLoad() throws {
+        let ctx = try context()
+        done(ctx, at: -10, loads: [200, 200, 200])
+        done(ctx, at: -3, loads: [130, 130, 130]).insertedDeload = true
+        XCTAssertEqual(lastLoad(ctx), 200)
+    }
+
+    func test_aMaintenanceBlock_isNotTheLastWorkingLoad() throws {
+        let ctx = try context()
+        done(ctx, at: -10, loads: [200, 200, 200])
+        let block = MesoBlock(name: "Break", startDate: day(-5), totalWeeks: 4)
+        block.isMaintenance = true
+        ctx.insert(block)
+        done(ctx, at: -3, loads: [140, 140, 140]).meso = block
+        XCTAssertEqual(lastLoad(ctx), 200)
+    }
+
+    func test_aWarmUpLoggedLast_isNotTheWorkingLoad() throws {
+        let ctx = try context()
+        done(ctx, at: -3, loads: [200, 200, 45])
+        XCTAssertEqual(lastLoad(ctx), 200)
+    }
+
+    func test_aPlanNobodyLifted_isNotAWorkingLoad() throws {
+        let ctx = try context()
+        done(ctx, at: -10, loads: [200, 200, 200])
+        done(ctx, at: -3, loads: [0, 0, 0], suggested: 250)     // finished with every set skipped, as earlier versions stored it
+        XCTAssertEqual(lastLoad(ctx), 200)
+    }
+}

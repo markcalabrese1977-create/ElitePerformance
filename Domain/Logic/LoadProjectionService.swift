@@ -442,47 +442,57 @@ enum LoadProjectionService {
         return Set(recent.map { $0.persistentModelID })
     }
 
-    // MARK: - Last-known-load scan
+    // MARK: - Last working load
 
-    /// Two-pass session scan returning the most recent known load for an exercise.
-    /// Pass 1 prefers same-wave sessions; Pass 2 falls back to any session.
-    /// Only COMPLETED sessions dated BEFORE `currentSession` are read, matched on the canonical exerciseId: a future or other
-    /// planned session's `suggestedLoad` is a plan, not something the lifter lifted, and is never used.
-    /// Returns 0 when no history exists — caller leaves suggestedLoad at 0.
+    /// The one "last working load" of a lift, for swap and "Add exercise": the last counted working set (a back-off row that is not a
+    /// warm-up, skipped, rest-pause or drop set) of the most recent session that was finished and counts as performance. A reduced
+    /// session, a deload week (the deload tag, or an inserted one) and a maintenance block never count: they are lighter on purpose.
+    /// A plan (`suggestedLoad`) is never read. A same-wave session is preferred; else the latest of any wave.
+    /// Only sessions dated before `currentSession` are read. 0 when there is none, so the Load field asks.
     ///
-    /// BW guard: bodyweight exercises always return 0, preventing a swap from
-    /// re-manufacturing the phantom loads eliminated by Fix B. Uses the
-    /// customExercises-aware isBodyweight overload so custom BW exercises are covered.
+    /// Not what the coach's decision reads: that is `project`'s own history.
     static func lastKnownLoad(
         for exerciseId: String,
         currentSession: Session,
         context: ModelContext,
         customExercises: [CustomExercise] = []
     ) -> Double {
+        lastWorkingLoad(for: exerciseId, currentSession: currentSession, context: context, customExercises: customExercises)?.load ?? 0
+    }
+
+    /// `lastKnownLoad` with the session it came from.
+    static func lastWorkingLoad(
+        for exerciseId: String,
+        currentSession: Session,
+        context: ModelContext,
+        customExercises: [CustomExercise] = []
+    ) -> (load: Double, session: Session)? {
         if ExerciseCatalog.isBodyweight(exerciseId: exerciseId, customExercises: customExercises) {
-            return 0
+            return nil
         }
         let canonical = ExerciseCatalog.canonicalExerciseId(for: exerciseId)
         let descriptor = FetchDescriptor<Session>(sortBy: [SortDescriptor(\Session.date, order: .reverse)])
-        guard let fetched = try? context.fetch(descriptor) else { return 0 }
+        guard let fetched = try? context.fetch(descriptor) else { return nil }
         let sessions = fetched.filter {
-            $0.status == .completed && $0.countsAsPerformance && $0.date < currentSession.date && $0.persistentModelID != currentSession.persistentModelID
+            $0.status == .completed && $0.countsAsPerformance && $0.insertedDeload != true && $0.meso?.isMaintenance != true
+                && $0.date < currentSession.date && $0.persistentModelID != currentSession.persistentModelID
         }
-        func load(in s: Session) -> Double? {
-            guard let match = s.items.first(where: { ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) == canonical }) else { return nil }
-            if let lastActual = match.backOffValues(match.actualLoads).filter({ $0 > 0 }).last { return lastActual }
-            return match.suggestedLoad > 0 ? match.suggestedLoad : nil   // a finished session's own plan, not a future one
-        }
-        let currentWave = currentSession.items.compactMap { $0.waveRaw }.first?.lowercased()
-        // Pass 1 — same wave type only
-        if let wave = currentWave, !wave.isEmpty {
-            for s in sessions where s.items.compactMap({ $0.waveRaw }).first?.lowercased() == wave {
-                if let l = load(in: s) { return l }
+        func wave(_ i: SessionItem) -> String { i.waveRaw?.trimmingCharacters(in: .whitespaces).lowercased() ?? "" }
+        func load(in s: Session, wave wanted: String?) -> Double? {
+            for item in s.items.sorted(by: { $0.order < $1.order })
+            where ExerciseCatalog.canonicalExerciseId(for: item.exerciseId) == canonical && wave(item) != "deload"
+                && (wanted == nil || wave(item) == wanted) {
+                if let row = WorkingSetFilter.workingRows(of: item, role: .backOff).last { return row.load }
             }
+            return nil
         }
-        // Pass 2 — fallback: any earlier completed session
-        for s in sessions { if let l = load(in: s) { return l } }
-        return 0
+        // Pass 1: the same wave as the session being trained.
+        if let current = currentSession.items.sorted(by: { $0.order < $1.order }).map(wave).first(where: { !$0.isEmpty }) {
+            for s in sessions { if let l = load(in: s, wave: current) { return (l, s) } }
+        }
+        // Pass 2: any wave.
+        for s in sessions { if let l = load(in: s, wave: nil) { return (l, s) } }
+        return nil
     }
 }
 
