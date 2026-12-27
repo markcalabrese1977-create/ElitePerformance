@@ -1715,6 +1715,10 @@ final class ScheduleStyleSwitchTests: FlexibleOrderTestCase {
         XCTAssertNil(b.meso.scheduleStyle.flatMap { $0 == "flexible" ? $0 : nil })
     }
 
+    func test_theScreensName_coversBothJobs() {
+        XCTAssertEqual(RestoreRestDaysText.title, "Schedule and rest days")
+    }
+
     func test_theScreen_saysWhatEachStyleDoes() {
         let lines = RestoreRestDaysText.styleNotes.split(separator: "\n")
         XCTAssertEqual(lines.count, 2)

@@ -1,9 +1,9 @@
 import SwiftUI
 import SwiftData
 
-/// Text for the "Restore rest days" screen. Pure, so the tests read the same strings the screen shows.
+/// Text for the "Schedule and rest days" screen. Pure, so the tests read the same strings the screen shows.
 enum RestoreRestDaysText {
-    static let title = "Restore rest days"
+    static let title = "Schedule and rest days"
     static let styleHeader = "Schedule"
     static func styleName(_ s: ScheduleStyle) -> String { s == .flexible ? "Flexible" : "Fixed days" }
     static let styleNotes = "Fixed days: each session has its own date, and one that passes is shown as missed.\nFlexible: sessions are done in program order whenever you train; a date is only the earliest it is expected."
