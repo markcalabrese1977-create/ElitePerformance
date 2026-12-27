@@ -12,7 +12,9 @@ enum PlanStepperEdits {
 
     /// Work-set stepper: this session's set count. The wave's set band (`setMin`/`setMax`) widens to
     /// include it and never narrows, so the "3–4 sets" label cannot exclude the real count.
-    static func setSets(_ item: SessionItem, to value: Int) {
+    static func setSets(_ item: SessionItem, to requested: Int) {
+        let value = item.keepingLoggedSets(requested)
+        guard value != item.targetSets else { return }   // already at the logged sets: nothing was chosen
         let fingerprint = item.writeFingerprint()
         defer { item.stampIfChanged(since: fingerprint) }
         item.planEdited = true

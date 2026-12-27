@@ -3240,7 +3240,9 @@ extension SessionScreenViewModel {
         // We currently support up to 4 sets in the logger UI
         let drafts = SetDraft.decode(item.setDrafts)
         // Keeps “3-to-grow, 1-to-know” UI baseline; top rows ride at the tail. A typed-in row is always shown again.
-        let setCount = max(4, targetSets + item.topCount, drafts.keys.max() ?? 0)
+        // A logged row is always shown, and so kept by the next save, whatever the set count says.
+        let lastLogged = item.actualReps.lastIndex { $0 > 0 }.map { $0 + 1 } ?? 0
+        let setCount = max(4, targetSets + item.topCount, drafts.keys.max() ?? 0, lastLogged)
         var uiSets: [UISessionSet] = []
         uiSets.reserveCapacity(setCount)
 

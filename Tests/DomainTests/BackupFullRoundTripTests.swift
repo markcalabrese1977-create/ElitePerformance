@@ -7858,3 +7858,64 @@ final class CarryForwardStartedTargetTests: XCTestCase {
         }
     }
 }
+
+// MARK: - A lower set count never drops a logged set
+
+final class LoggedSetFloorTests: XCTestCase {
+
+    private func context() throws -> ModelContext {
+        ModelContext(try ModelContainer(
+            for: Schema([Session.self, SessionItem.self, SetLog.self, MesoBlock.self, UserProfile.self, User.self, CustomExercise.self]),
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none)))
+    }
+
+    private func item(_ ctx: ModelContext, sets: Int, reps: [Int], tops: Int = 0) -> SessionItem {
+        let i = SessionItem(order: 1, exerciseId: "bench_press", targetReps: 8, targetSets: sets, targetRIR: 2, suggestedLoad: 100)
+        i.plannedRepsBySet = Array(repeating: 8, count: sets + tops)
+        i.plannedLoadsBySet = Array(repeating: 100, count: sets + tops)
+        i.plannedRIRsBySet = Array(repeating: 2, count: sets + tops)
+        i.actualReps = reps
+        i.actualLoads = reps.map { $0 > 0 ? 100 : 0 }
+        if tops > 0 { i.setRolesBySet = SessionItem.roles(backOffs: sets, tops: tops) }
+        ctx.insert(Session(date: Date(), status: .inProgress, weekIndex: 1, items: [i]))
+        return i
+    }
+
+    func test_theStepper_stopsAtTheSetsAlreadyLogged() throws {
+        let i = item(try context(), sets: 6, reps: [8, 8, 8, 8, 8, 0])
+        PlanStepperEdits.setSets(i, to: 3)
+        XCTAssertEqual(i.targetSets, 5)
+    }
+
+    func test_aLoggedSetAfterAGap_holdsTheCountAtItsRow() throws {
+        let i = item(try context(), sets: 5, reps: [8, 0, 0, 8, 0])
+        PlanStepperEdits.setSets(i, to: 1)
+        XCTAssertEqual(i.targetSets, 4)
+    }
+
+    func test_everyPlanRoute_keepsTheLoggedSets() throws {
+        let i = item(try context(), sets: 4, reps: [8, 8, 8, 0])
+        i.setPrescribedSets(2)
+        XCTAssertEqual(i.targetSets, 3)
+    }
+
+    func test_aLoggedTopSet_staysOnTheTopRow_whenTheCountChanges() throws {
+        let ctx = try context()
+        for count in [2, 4] {
+            let i = item(ctx, sets: 3, reps: [8, 0, 0, 5], tops: 1)
+            PlanStepperEdits.setSets(i, to: count)
+            XCTAssertEqual(i.targetSets, count)
+            XCTAssertEqual(i.topValues(i.actualReps, fallback: 0), [5], "count \(count)")
+            XCTAssertEqual(i.backOffValues(i.actualReps).filter { $0 > 0 }, [8], "count \(count)")
+        }
+    }
+
+    func test_aSaveFromTheSessionScreen_keepsLoggedRowsPastTheCount() throws {
+        let ctx = try context()
+        let i = item(ctx, sets: 3, reps: [8, 8, 8, 8, 8])
+        let session = try XCTUnwrap(ctx.fetch(FetchDescriptor<Session>()).first)
+        try ctx.save()
+        SessionScreenViewModel(session: session).persist(using: ctx)
+        XCTAssertEqual(i.actualReps.filter { $0 > 0 }.count, 5)
+    }
+}

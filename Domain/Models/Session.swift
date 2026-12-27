@@ -556,8 +556,15 @@ extension SessionItem {
     /// The prescribed back-off set count (see `prescribedSets`); `targetSets` for data without the key.
     var effectivePrescribedSets: Int { prescribedSets ?? targetSets }
 
-    /// A prescription edit: both the session's set count and the prescribed count move.
-    func setPrescribedSets(_ n: Int) {
+    /// The fewest sets that still hold every logged one: up to the last back-off row with reps. 0 when nothing is logged.
+    var loggedSetFloor: Int { backOffValues(actualReps).lastIndex { $0 > 0 }.map { $0 + 1 } ?? 0 }
+
+    /// `n`, except that a LOWER count stops at the logged sets (and never goes above the count the item has).
+    func keepingLoggedSets(_ n: Int) -> Int { n < targetSets ? max(n, min(loggedSetFloor, targetSets)) : n }
+
+    /// A prescription edit: both the session's set count and the prescribed count move. Never below the sets already logged.
+    func setPrescribedSets(_ requested: Int) {
+        let n = keepingLoggedSets(requested)
         clearSetDraftsIfLayoutChanges(toSets: n, roles: setRolesBySet)
         targetSets = n
         prescribedSets = n
@@ -623,8 +630,9 @@ extension SessionItem {
     /// role array are kept in step. `backOffLoad`, when given, fills every back-off load slot.
     /// With no top set it only sets targetSets-many loads, as carry-forward always did.
     func resizeBackOffs(to count: Int, backOffLoad: Double? = nil) {
-        let n = max(0, count)
+        let n = keepingLoggedSets(max(0, count))
         let old = targetSets
+        let oldTopRows = topRowIndices   // read before the roles move
         func fit<T>(_ values: [T], fallback: T) -> [T] {
             // The arrays carry empty padding slots past the planned sets (the Program editor keeps four). Growing repeats the last
             // PLANNED set, never a padding slot, so a new set copies the set before it.
@@ -646,7 +654,27 @@ extension SessionItem {
             plannedRepsBySet = backReps + topReps
             plannedRIRsBySet = backRIRs + topRIRs
             setRolesBySet = Self.roles(backOffs: n, tops: tops)
+            if n != old { moveLoggedRows(from: oldTopRows, toBackOffs: n) }
         }
+    }
+
+    /// What was logged moves with its row when the back-off count changes: back-offs keep their position, top sets stay on the top rows.
+    private func moveLoggedRows(from tops: [Int], toBackOffs n: Int) {
+        func moved<T>(_ a: [T], empty: T) -> [T] {
+            guard !a.isEmpty else { return a }
+            var back = a.enumerated().filter { !tops.contains($0.offset) }.map(\.element)
+            while back.count < n { back.append(empty) }
+            let top = tops.map { $0 < a.count ? a[$0] : empty }
+            return Array(back.prefix(n)) + top + Array(back.dropFirst(n))
+        }
+        actualReps = moved(actualReps, empty: 0)
+        actualLoads = moved(actualLoads, empty: 0)
+        actualRIRs = moved(actualRIRs, empty: RIREntry.unsetArray(count: 1)[0])
+        usedRestPauseFlags = moved(usedRestPauseFlags, empty: false)
+        restPausePatternsBySet = moved(restPausePatternsBySet, empty: "")
+        dropSetPatternsBySet = moved(dropSetPatternsBySet, empty: "")
+        setFeedbackBySet = moved(setFeedbackBySet, empty: "")
+        pumpRatingsBySet = moved(pumpRatingsBySet, empty: 0)
     }
 
     /// A set count that just grew from `oldCount` (an item with no top set): every new planned row copies the planned load, reps and RIR

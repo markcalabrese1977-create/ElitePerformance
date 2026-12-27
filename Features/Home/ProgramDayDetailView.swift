@@ -841,7 +841,7 @@ private struct ProgramExercisePlanRow: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
 
-                Stepper(value: Binding(get: { item.targetSets }, set: { PlanStepperEdits.setSets(item, to: $0) }), in: 1...6) {
+                Stepper(value: Binding(get: { item.targetSets }, set: { PlanStepperEdits.setSets(item, to: $0) }), in: max(1, min(item.loggedSetFloor, item.targetSets, 6))...6) {
                     Text("\(item.targetSets)")
                         .font(.body)
                         .monospacedDigit()
