@@ -17,6 +17,7 @@ struct ProgramPlanView: View {
     @State private var placingMissed: OverdueRequest?
     @State private var skippingMissed: Session?
     @State private var unskipping: SessionItemEditService.UndoSkipPlan?
+    @State private var showSkipped = false
 
     // Swipe delete (surgical)
     @State private var sessionPendingDelete: Session?
@@ -157,18 +158,21 @@ struct ProgramPlanView: View {
 
     private var skippedSessions: [Session] { ProgramListSessions.skipped(sessions) }
 
+    /// One row at the top, closed until tapped.
     private var skippedSection: some View {
-        Section("Skipped") {
-            ForEach(skippedSessions) { session in
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(session.dayLabel ?? "Session").font(.subheadline)
-                        Text("Week \(session.weekIndex) · \(session.date.formatted(date: .abbreviated, time: .omitted))")
-                            .font(.caption).foregroundStyle(.secondary)
+        Section {
+            DisclosureGroup(ProgramListSessions.skippedTitle(skippedSessions.count), isExpanded: $showSkipped) {
+                ForEach(skippedSessions) { session in
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(session.dayLabel ?? "Session").font(.subheadline)
+                            Text("Week \(session.weekIndex) · \(session.date.formatted(date: .abbreviated, time: .omitted))")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Undo skip") { unskipping = SessionItemEditService.planUndoSkip(session, context: modelContext) }
+                            .buttonStyle(.borderless)
                     }
-                    Spacer()
-                    Button("Undo skip") { unskipping = SessionItemEditService.planUndoSkip(session, context: modelContext) }
-                        .buttonStyle(.borderless)
                 }
             }
         }
@@ -176,6 +180,10 @@ struct ProgramPlanView: View {
 
     private var content: some View {
         List {
+            if !skippedSessions.isEmpty {
+                skippedSection
+            }
+
             ScheduledBlockSection()
 
             if activeBlockName != nil {
@@ -235,9 +243,6 @@ struct ProgramPlanView: View {
                 }
             }
 
-            if !skippedSessions.isEmpty {
-                skippedSection
-            }
         }
         .alert(unskipping.map(UndoSkipText.title) ?? "", isPresented: Binding(get: { unskipping != nil }, set: { if !$0 { unskipping = nil } }),
                presenting: unskipping) { plan in
@@ -779,6 +784,8 @@ enum ProgramListSessions {
         let date = session.date.formatted(date: .abbreviated, time: .omitted)
         return ProgramOrder.applies(to: session) && BlockReschedule.isUnstarted(session) ? "Earliest \(date)" : date
     }
+
+    static func skippedTitle(_ count: Int) -> String { "Skipped (\(count))" }
 
     /// The current block's skipped sessions, in program order.
     static func skipped(_ sessions: [Session]) -> [Session] {

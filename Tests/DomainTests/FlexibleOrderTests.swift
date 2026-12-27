@@ -2150,6 +2150,17 @@ final class UndoSkipPlanTests: SkipHandForwardTestCase {
         XCTAssertEqual(ProgramListSessions.skipped([b.next, b.second, b.first, b.done]).map(\.date), [b.first.date, b.next.date])
     }
 
+    /// One row, above everything else on the Program tab, closed until tapped, and not there with nothing skipped.
+    func test_theSkippedRow_isFirst_collapsed_andOnlyWithSkips() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let text = try String(contentsOf: root.appendingPathComponent("Features/Home/ProgramPlanView.swift"), encoding: .utf8)
+        let words = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        XCTAssertTrue(words.contains("List { if !skippedSessions.isEmpty { skippedSection } ScheduledBlockSection()"), "first, only with skips")
+        XCTAssertTrue(words.contains("DisclosureGroup(ProgramListSessions.skippedTitle(skippedSessions.count), isExpanded: $showSkipped)"))
+        XCTAssertTrue(words.contains("@State private var showSkipped = false"), "closed to begin with")
+        XCTAssertEqual(ProgramListSessions.skippedTitle(2), "Skipped (2)")
+    }
+
     func test_theQuestion_saysWhereItGoes_andWhatHappensToTheLoads() throws {
         func day(_ d: Date) -> String { d.formatted(date: .abbreviated, time: .omitted) }
         for style in ScheduleStyle.allCases {
