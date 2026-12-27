@@ -515,7 +515,6 @@ struct CoachingEngine {
         unit: LoadUnit = .lb,
         mesoPhase: MesoPhase = .early,
         consecutiveCleanCount: Int = 0,
-        e1rmFloorLoad: Double? = nil,
         peakE1RM: Double? = nil,
         lastKnownLoad: Double? = nil,
         carryForwardTarget: CarryForwardTarget = .unresolved,
@@ -529,7 +528,7 @@ struct CoachingEngine {
     ) -> CoachingRecommendation? {
         let rec = decorate(recommendRoles(
             for: item, policy: policy, minLoadIncrement: minLoadIncrement, unit: unit, mesoPhase: mesoPhase,
-            consecutiveCleanCount: consecutiveCleanCount, e1rmFloorLoad: e1rmFloorLoad,
+            consecutiveCleanCount: consecutiveCleanCount,
             peakE1RM: peakE1RM, lastKnownLoad: lastKnownLoad,
             carryForwardTarget: carryForwardTarget, isProgressionExempt: isProgressionExempt, loadCap: loadCap,
             priorExposureWasRIRHold: ratingsUninformative ? false : priorExposureWasRIRHold, ignoreEffort: ignoreEffort || ratingsUninformative,
@@ -550,7 +549,6 @@ struct CoachingEngine {
         unit: LoadUnit,
         mesoPhase: MesoPhase,
         consecutiveCleanCount: Int,
-        e1rmFloorLoad: Double?,
         peakE1RM: Double?,
         lastKnownLoad: Double?,
         carryForwardTarget: CarryForwardTarget,
@@ -562,7 +560,7 @@ struct CoachingEngine {
     ) -> CoachingRecommendation? {
         let back = recommendBackOffs(
             for: item, policy: policy, minLoadIncrement: minLoadIncrement, unit: unit, mesoPhase: mesoPhase,
-            consecutiveCleanCount: consecutiveCleanCount, e1rmFloorLoad: e1rmFloorLoad,
+            consecutiveCleanCount: consecutiveCleanCount,
             peakE1RM: peakE1RM, lastKnownLoad: lastKnownLoad,
             carryForwardTarget: carryForwardTarget, isProgressionExempt: isProgressionExempt, loadCap: loadCap,
             priorExposureWasRIRHold: priorExposureWasRIRHold, ignoreEffort: ignoreEffort, loadBase: loadBase
@@ -647,7 +645,6 @@ struct CoachingEngine {
         unit: LoadUnit = .lb,
         mesoPhase: MesoPhase = .early,
         consecutiveCleanCount: Int = 0,
-        e1rmFloorLoad: Double? = nil,
         peakE1RM: Double? = nil,
         lastKnownLoad: Double? = nil,
         carryForwardTarget: CarryForwardTarget = .unresolved,
@@ -792,9 +789,8 @@ struct CoachingEngine {
         // MARK: - Unified Load Policy (Cut 3)
         //
         // One stated policy replacing the former 13-rung cascade
-        // (A/B/C/D/E/4/F/3.5/3.6/5/5.5/G). CoachingEngine is the authority and now
-        // consumes project()'s data (e1rmFloorLoad, Cut 1). Trigger is double
-        // progression: ALL primary working sets hit repMax at target RIR. Balanced
+        // (A/B/C/D/E/4/F/3.5/3.6/5/5.5/G). CoachingEngine is the authority on loads.
+        // Trigger is double progression: ALL primary working sets hit repMax at target RIR. Balanced
         // default → one qualifying session earns the bump (coaching-style tuning is
         // Cut 6; consecutiveCleanCount is intentionally not consulted here).
         //
@@ -954,14 +950,8 @@ struct CoachingEngine {
 
         // Bump sizing — a qualifying bump ALWAYS raises by exactly one increment.
         //
-        // The e1rm floor (Cut 1) may RAISE a bump up to baseLoad + increment (it
-        // still fixes the Farmer-Carry no-move bug, where a floor ≤ baseLoad
-        // collapsed the "increase earned" bump to no increase) but it may never
-        // push PAST that ceiling. The floor is derived from historical e1RM, which
-        // can sit far above what was just lifted: leg_extension at 180 with a ~225
-        // history projected a 220 "next week", a 40 kg jump off a 180 session. An
-        // earned bump is a reward for today's performance, so today's load is what
-        // it steps off — conservative by default. 2×-capped as well.
+        // History never adds to it: an earned bump is a reward for today's performance, so today's load is
+        // what it steps off — conservative by default. 2×-capped as well.
         //
         // Increment resolution guarantees a NONZERO increment on a qualifying bump:
         // prefer the user's minLoadIncrement; else the cluster/loadStep increment;
@@ -976,9 +966,7 @@ struct CoachingEngine {
         }()
         func qualifyingBump() -> Double {
             let ceiling = Self.steppedUp(baseLoad, step: bumpIncrement, unit: unit)                                // one increment, no more
-            let roundedFloor = e1rmFloorLoad.map { E1RMCalculator.rounded($0, increment: bumpIncrement, unit: unit) }
-            let bumpTarget = max(ceiling, roundedFloor ?? ceiling)                // floor can only raise
-            return snapG(min(bumpTarget, ceiling, baseLoad * 2.0))                       // capped at the ceiling; RULE 6 2× cap preserved
+            return snapG(min(ceiling, baseLoad * 2.0))                            // RULE 6 2× cap
         }
         // RULE 4 — Under the bottom of the range: best set below repMin → hold; ≥2
         // badly-missed primary sets → reduce 5% [was path D + project fatigue cut].

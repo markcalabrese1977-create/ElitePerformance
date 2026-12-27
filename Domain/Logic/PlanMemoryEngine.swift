@@ -291,7 +291,6 @@ struct PlanMemoryEngine {
                 // CUT 2 (input-only): hand project()'s already-computed data to
                 // CoachingEngine. Not consumed by any decision yet — plumbing for
                 // the single-authority cut. `projection` is nil-safe here.
-                e1rmFloorLoad: projection?.e1rmFloorLoad,
                 peakE1RM: projection?.peakE1RM,
                 lastKnownLoad: projection?.lastLoad,
                 // A targetItem exists by construction here (guarded above), so the
@@ -317,7 +316,6 @@ struct PlanMemoryEngine {
                 unit: unit,
                 mesoPhase: session.mesoPhase,
                 consecutiveCleanCount: consecutiveCleanCount,
-                e1rmFloorLoad: projection?.e1rmFloorLoad,
                 peakE1RM: projection?.peakE1RM,
                 lastKnownLoad: projection?.lastLoad,
                 carryForwardTarget: .exists,
@@ -759,7 +757,6 @@ struct PlanMemoryEngine {
             unit: currentProfile()?.loadUnit ?? .lb,
             mesoPhase: session.mesoPhase,
             consecutiveCleanCount: consecutiveCleanCount,
-            e1rmFloorLoad: projection?.e1rmFloorLoad,
             peakE1RM: projection?.peakE1RM,
             lastKnownLoad: projection?.lastLoad,
             carryForwardTarget: .exists,
@@ -853,7 +850,6 @@ struct PlanMemoryEngine {
             unit: currentProfile()?.loadUnit ?? .lb,
             mesoPhase: session.mesoPhase,
             consecutiveCleanCount: consecutiveCleanCount,
-            e1rmFloorLoad: projection?.e1rmFloorLoad,
             peakE1RM: projection?.peakE1RM,
             lastKnownLoad: projection?.lastLoad,
             carryForwardTarget: .exists,  // targetItem is non-nil by construction

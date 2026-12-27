@@ -2314,7 +2314,7 @@ final class SessionScreenViewModel: ObservableObject {
             ratingsUninformative: recRatingsUninformative
         )
         // Project the SAME next session the write-back writes to, so the
-        // message's floor/peak/lastKnownLoad come from the TARGET wave —
+        // message's peak/lastKnownLoad come from the TARGET wave —
         // identical to PlanMemoryEngine's write. Falls back to the current
         // item when no future session is materialized (the write-back
         // no-ops then too, so there is nothing to disagree with).
@@ -2364,7 +2364,6 @@ final class SessionScreenViewModel: ObservableObject {
             unit: recUnit,
             mesoPhase: session.mesoPhase,
             consecutiveCleanCount: cleanCount,
-            e1rmFloorLoad: recProjection?.e1rmFloorLoad,
             peakE1RM: recProjection?.peakE1RM,
             lastKnownLoad: recProjection?.lastLoad,
             carryForwardTarget: recCarryForwardTarget,
