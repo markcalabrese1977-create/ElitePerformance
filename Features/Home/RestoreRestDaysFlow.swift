@@ -154,6 +154,8 @@ struct RestoreRestDaysFlow: View {
         }
         Section {
             Toggle(RestoreRestDaysText.switchTitle, isOn: $keepsHalvesApart)
+            // Beside the switch it is about. It goes once the switch is touched; only the lifter turns it on.
+            if let advice = suggestion?.switchAdvice { Text(advice).font(.callout) }
         } footer: {
             Text(RestoreRestDaysText.switchNote)
         }

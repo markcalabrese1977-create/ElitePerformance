@@ -12,6 +12,17 @@ enum RestPatternSuggestion {
         let gaps: [Int]
         /// Why, one sentence a line.
         let reasons: [String]
+        /// Why the lifter might turn on "No same body half on back-to-back days"; nil when there is no case for it, or it is on already.
+        /// Words only: nothing here changes the switch.
+        var switchAdvice: String? = nil
+    }
+
+    static let switchAdvice = "Your days alternate between upper and lower body. Turn on \"\(RestoreRestDaysText.switchTitle)\" to keep two upper or two lower days from landing back to back."
+
+    /// Every day is clearly upper or clearly lower, and no two next to each other within the week are the same. The last day and next week's
+    /// first are not looked at: the rest pattern decides what goes between them.
+    static func alternatesHalves(_ days: [Day]) -> Bool {
+        days.count > 1 && days.allSatisfy { $0.region != nil } && zip(days, days.dropFirst()).allSatisfy { $0.region != $1.region }
     }
 
     enum Region: String { case upper, lower }
@@ -70,7 +81,7 @@ enum RestPatternSuggestion {
             reasons.append(d.total > 0 ? "\(d.name) trains both halves of the body, so no rest day is suggested around it."
                                        : "\(d.name) has no exercises with a known muscle, so no rest day is suggested around it.")
         }
-        return Suggestion(gaps: gaps, reasons: reasons)
+        return Suggestion(gaps: gaps, reasons: reasons, switchAdvice: !keepingHalvesApart && alternatesHalves(days) ? switchAdvice : nil)
     }
 
     /// For `meso`, from the program sessions still to be done (all of a day's, when none of that day is left). Sessions the lifter added

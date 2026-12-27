@@ -140,6 +140,32 @@ final class BackToBackSwitchScreenTests: BlockRescheduleTestCase {
         XCTAssertNil(b.noBackToBackHalves)
     }
 
+    func test_theScreen_suggestShowsItsAdvice_andLeavesTheSwitchOff() async throws {
+        let ctx = try context(); let (b, s) = program(ctx)
+        for x in s { x.items[0].exerciseId = x.dayLabel == "Day 1" || x.dayLabel == "Day 3" ? "dumbbell_fly" : "bulgarian_split_squat" }
+        try ctx.save()
+        pin(at(12, 11, 9))
+        let window = try show(RestoreRestDaysFlow(meso: b, onFinish: {}).modelContext(ctx))
+        defer { window.isHidden = true; window.rootViewController = nil }
+        // The exact label: the footer under the button begins with the same word.
+        try await until("Suggest") { self.button(RestoreRestDaysText.suggestTitle, in: window) != nil }
+        XCTAssertTrue(button(RestoreRestDaysText.suggestTitle, in: window)!.accessibilityActivate())
+        try await until("the advice") { self.element(RestPatternSuggestion.switchAdvice, in: window) != nil }
+        XCTAssertNil(b.noBackToBackHalves)
+        XCTAssertNil(element("Back up and save the switch", in: window), "nothing turned it on")
+    }
+
+    private func button(_ text: String, in window: UIWindow) -> NSObject? {
+        var seen = Set<ObjectIdentifier>()
+        func find(_ o: NSObject) -> NSObject? {
+            guard seen.insert(ObjectIdentifier(o)).inserted else { return nil }
+            if o.isAccessibilityElement, o.accessibilityLabel == text { return o }
+            for c in (o.accessibilityElements as? [NSObject] ?? []) + ((o as? UIView)?.subviews ?? []) { if let hit = find(c) { return hit } }
+            return nil
+        }
+        return window.rootViewController.flatMap { find($0.view) }
+    }
+
     func test_theScreen_hasTheSwitch_andItsLine() async throws {
         let ctx = try context(); let (b, _) = program(ctx); try ctx.save()
         pin(at(12, 11, 9))

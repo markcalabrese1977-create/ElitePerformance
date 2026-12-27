@@ -517,6 +517,21 @@ final class FlexibleOrderAngelaBackupTests: XCTestCase {
         XCTAssertEqual(try lateLowerC(finishedOn: day(1, 2, year: 2027), .fixed), [35])
     }
 
+    // MARK: Suggest's advice about the switch
+
+    func test_switch_suggestRecommendsIt_forHerProgram_notForMarks_andNeverTurnsItOn() throws {
+        let sandbox = DefaultsSandbox()
+        defer { sandbox.restore(); SessionScreenViewModel.clock = { Date() }; PlaceholderRefresh.clock = { Date() } }
+        let now = day(12, 26, year: 2026)
+        for (backup, index, advice) in [("EP_ANGELA_1225", 25, RestPatternSuggestion.switchAdvice as String?), ("EP_MARK_1225", 3, nil)] {
+            let store = try restore(.flexible, launchedAt: now, backup: backup)
+            let meso = try XCTUnwrap(try session(index, store).meso)
+            let suggestion = try XCTUnwrap(RestPatternSuggestion.suggest(for: meso, context: store.ctx))
+            XCTAssertEqual(suggestion.switchAdvice, advice, backup)
+            XCTAssertNil(meso.noBackToBackHalves, backup); XCTAssertFalse(store.ctx.hasChanges, backup)
+        }
+    }
+
     // MARK: Her block with "No same body half on back-to-back days" on
 
     private func switchedOn(_ now: Date) throws -> Store {
