@@ -1992,3 +1992,115 @@ final class UndoSkipTests: SkipHandForwardTestCase {
         XCTAssertEqual(SessionItemEditService.skipRecord(of: b.first)?.items.map(\.after.suggestedLoad), [coach])
     }
 }
+
+@MainActor
+final class UndoSkipPlanTests: SkipHandForwardTestCase {
+
+    private func export(_ b: Block) throws -> NSDictionary { try BackupTestSupport.exportJSON(b.ctx) as NSDictionary }
+
+    @discardableResult
+    private func undo(_ s: Session, _ b: Block, day: Int = 8) throws -> Bool {
+        try SessionItemEditService.undoSkip(s, context: b.ctx, now: at(12, day, 10))
+    }
+
+    private func plan(_ s: Session, _ b: Block, day: Int = 8) -> SessionItemEditService.UndoSkipPlan? {
+        SessionItemEditService.planUndoSkip(s, context: b.ctx, now: at(12, day, 10))
+    }
+
+    func test_skipThenUndo_leavesTheExportAsItWas_inBothStyles() throws {
+        for style in ScheduleStyle.allCases {
+            let (b, _) = try written(style)
+            let before = try export(b)
+            try skip(b.first, b)
+            XCTAssertNotEqual(try export(b), before, "control")
+            let p = try XCTUnwrap(plan(b.first, b))
+            XCTAssertEqual(p.restores.map { $0 === b.second }, [true], "\(style)")
+            XCTAssertTrue(p.keeps.isEmpty && p.onRecord && p.occupant == nil, "\(style)")
+            XCTAssertTrue(try undo(b.first, b))
+            XCTAssertEqual(try export(b), before, "\(style)")
+            XCTAssertNil(SessionItemEditService.skipRecord(of: b.first))
+        }
+    }
+
+    func test_aLaterSessionEditedOrStartedSince_keepsItsLoads_inBothStyles() throws {
+        for style in ScheduleStyle.allCases {
+            for edit in ["load", "planEdited", "logged"] {
+                let (b, _) = try written(style)
+                try skip(b.first, b)
+                switch edit {
+                case "load": b.second.items[0].suggestedLoad += 5
+                case "planEdited": b.second.items[0].planEdited = true
+                default: done(b.second.items[0], reps: 8)
+                }
+                try b.ctx.save()
+                let held = b.second.items[0].suggestedLoad
+                let p = try XCTUnwrap(plan(b.first, b))
+                XCTAssertEqual(p.keeps.map { $0 === b.second }, [true], "\(style) \(edit)")
+                XCTAssertTrue(p.restores.isEmpty, "\(style) \(edit)")
+                XCTAssertTrue(try undo(b.first, b))
+                XCTAssertNil(b.first.skippedAt)
+                XCTAssertEqual(b.second.items[0].suggestedLoad, held, "\(style) \(edit)")
+            }
+        }
+    }
+
+    func test_itsDayTaken_itGoesToTheNextFreeDay_inBothStyles() throws {
+        for style in ScheduleStyle.allCases {
+            let (b, _) = try written(style)
+            let had = b.first.date
+            try skip(b.first, b)
+            b.second.date = had                                             // another session moved onto its day
+            try b.ctx.save()
+            let p = try XCTUnwrap(plan(b.first, b))
+            XCTAssertTrue(p.occupant === b.second, "\(style)")
+            XCTAssertEqual(p.date, cal.date(byAdding: .day, value: 1, to: had), "\(style)")
+            XCTAssertTrue(try undo(b.first, b))
+            XCTAssertEqual(b.first.date, p.date, "\(style)")
+        }
+    }
+
+    /// A day long past that another session holds: not the day after it, which is past too, but the first free one from today.
+    func test_aPastDayTaken_looksFromToday() throws {
+        let (b, _) = try written()
+        let had = b.first.date
+        try skip(b.first, b)
+        b.second.date = had
+        try b.ctx.save()
+        XCTAssertEqual(plan(b.first, b, day: 18)?.date, cal.date(byAdding: .day, value: 4, to: had), "Dec 18")
+    }
+
+    func test_aSkipMarkItClearedStaysCleared_andAPainMarkStays() throws {
+        let (b, _) = try written()
+        done(b.first.items[0], reps: nil)
+        b.first.items[0].setFeedbackBySet = [SetFeedback.pain.rawValue, "", ""]
+        try b.ctx.save()
+        try SessionItemEditService.skipUnlogged(b.first, now: at(12, 14, 9), in: b.ctx)
+        let marks = b.first.items[0].restPausePatternsBySet
+        XCTAssertEqual(marks, ["SKIP", "", ""], "control")
+        XCTAssertTrue(try undo(b.first, b, day: 14))
+        XCTAssertEqual(b.first.items[0].restPausePatternsBySet, marks)
+        XCTAssertEqual(b.first.status, .planned)
+    }
+
+    func test_aSkipWithNoRecord_isUndone_andLaterSessionsStay() throws {
+        let (b, coach) = try written()
+        b.first.skippedAt = at(12, 8, 9)
+        b.second.items[0].suggestedLoad = coach
+        try b.ctx.save()
+        let p = try XCTUnwrap(plan(b.first, b))
+        XCTAssertFalse(p.onRecord)
+        XCTAssertTrue(try undo(b.first, b))
+        XCTAssertNil(b.first.skippedAt)
+        XCTAssertEqual(b.second.items[0].suggestedLoad, coach)
+    }
+
+    func test_onlyASkippedUnfinishedSessionOfTheCurrentBlock() throws {
+        let (b, _) = try written()
+        XCTAssertNil(plan(b.first, b), "not skipped")
+        b.done.skippedAt = now
+        XCTAssertNil(plan(b.done, b), "finished")
+        try skip(b.first, b)
+        b.first.meso?.status = .archived
+        XCTAssertNil(plan(b.first, b), "block over")
+    }
+}

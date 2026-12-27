@@ -3039,3 +3039,87 @@ extension SessionItemEditService {
         }
     }
 }
+
+// MARK: - Undo skip
+
+extension SessionItemEditService {
+
+    struct UndoSkipPlan {
+        let session: Session
+        /// Where it goes: the date it has, unless another session holds that day.
+        let date: Date
+        /// The session holding the day it had; nil when it goes back there.
+        let occupant: Session?
+        /// Later sessions that go back to what they held before the skip.
+        let restores: [Session]
+        /// Later sessions the skip wrote that have been started or changed since: left as they are.
+        let keeps: [Session]
+        /// False when this skip left no record, so nothing can be said about what it moved on.
+        let onRecord: Bool
+        /// Fixed days only: the day lands where a waiting block has begun.
+        let blockedByNextStart: Date?
+        fileprivate let entries: [(item: SessionItem, before: SameWeekSnapshot)]
+    }
+
+    /// What Undo skip would do to `session`. nil when it is not a skipped, unfinished session of the current block.
+    static func planUndoSkip(_ session: Session, context: ModelContext, now: Date = Date(), calendar: Calendar = .current,
+                             recordDirectory: URL = skipRecordDirectory()) -> UndoSkipPlan? {
+        guard session.skippedAt != nil, session.status != .completed, let meso = session.meso, meso.status == .active else { return nil }
+        let today = calendar.startOfDay(for: now)
+        let held = Dictionary(BlockReschedule.standing(besides: [session], context: context)
+            .map { (calendar.startOfDay(for: $0.date), $0) }, uniquingKeysWith: { a, _ in a })
+
+        let had = calendar.startOfDay(for: session.date)
+        var day = had
+        if held[had] != nil {
+            day = max(calendar.date(byAdding: .day, value: 1, to: had) ?? had, today)
+            while held[day] != nil { day = calendar.date(byAdding: .day, value: 1, to: day) ?? day }
+        }
+        let shift = calendar.dateComponents([.day], from: had, to: day).day ?? 0
+        let date = calendar.date(byAdding: .day, value: shift, to: session.date) ?? day
+
+        let start = meso.style == .flexible ? nil : BlockReschedule.nextBlockStart(context: context, now: now, calendar: calendar)
+        let blocked = start.flatMap { shift > 0 && day >= $0 ? $0 : nil }
+
+        let record = skipRecord(of: session, in: recordDirectory)
+        let all = (try? context.fetch(FetchDescriptor<Session>())) ?? []
+        let sessionsByKey = Dictionary(all.map { (skipKey($0), $0) }, uniquingKeysWith: { a, _ in a })
+        var restores: [Session] = [], keeps: [Session] = [], entries: [(item: SessionItem, before: SameWeekSnapshot)] = []
+        for (key, written) in Dictionary(grouping: record?.items ?? [], by: \.sessionID) {
+            guard let target = sessionsByKey[key] else { continue }        // deleted since: nothing to put back
+            let items = Dictionary(target.items.map { (skipKey($0), $0) }, uniquingKeysWith: { a, _ in a })
+            // All of the session or none of it: every item must still hold exactly what the skip wrote.
+            let matched = written.compactMap { entry -> (item: SessionItem, before: SameWeekSnapshot)? in
+                guard let item = items[entry.itemID], !item.planEdited else { return nil }
+                var now = SameWeekSnapshot(item), wrote = entry.after
+                now.updatedAt = nil; wrote.updatedAt = nil
+                return now == wrote ? (item, entry.before) : nil
+            }
+            if BlockReschedule.isUnstarted(target), matched.count == written.count {
+                restores.append(target); entries += matched
+            } else {
+                keeps.append(target)
+            }
+        }
+        return UndoSkipPlan(session: session, date: date, occupant: held[had], restores: restores.sorted(by: ProgramOrder.precedes),
+                            keeps: keeps.sorted(by: ProgramOrder.precedes), onRecord: record != nil, blockedByNextStart: blocked, entries: entries)
+    }
+
+    /// Makes `session` unstarted again and reverses its hand-forward, as `planUndoSkip` says. Set skip marks the skip cleared stay cleared.
+    @discardableResult
+    static func undoSkip(_ session: Session, context: ModelContext, now: Date = Date(), calendar: Calendar = .current,
+                         recordDirectory: URL = skipRecordDirectory()) throws -> Bool {
+        guard let plan = planUndoSkip(session, context: context, now: now, calendar: calendar, recordDirectory: recordDirectory),
+              plan.blockedByNextStart == nil else { return false }
+        for entry in plan.entries { entry.before.restore(entry.item) }
+        session.skippedAt = nil
+        session.status = .planned
+        if !calendar.isDate(session.date, inSameDayAs: plan.date) {
+            session.date = plan.date
+            if session.plannedDate != nil { session.plannedDate = plan.date }
+        }
+        do { try context.save() } catch { context.rollback(); throw error }
+        try? FileManager.default.removeItem(at: skipRecordURL(session, in: recordDirectory))
+        return true
+    }
+}
