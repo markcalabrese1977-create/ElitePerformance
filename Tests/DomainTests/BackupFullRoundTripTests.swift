@@ -7721,3 +7721,220 @@ final class MesoRolloverPersistenceTests: XCTestCase {
         XCTAssertNil(state.scheduledNextMesoStartDate); XCTAssertNil(state.mesoPromptSnoozeUntil)
     }
 }
+
+// MARK: - The last working load: finished, counted working sets, no deload or maintenance
+
+final class LastWorkingLoadTests: XCTestCase {
+
+    private func context() throws -> ModelContext {
+        ModelContext(try ModelContainer(
+            for: Schema([Session.self, SessionItem.self, MesoBlock.self, UserProfile.self, User.self, CustomExercise.self]),
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none)))
+    }
+    private func day(_ n: Int) -> Date { Calendar.current.date(byAdding: .day, value: n, to: Calendar.current.startOfDay(for: Date()))! }
+
+    @discardableResult
+    private func done(_ ctx: ModelContext, at: Int, loads: [Double], reps: [Int]? = nil, suggested: Double = 0, wave: String? = nil) -> Session {
+        let i = SessionItem(order: 1, exerciseId: "bench_press", targetReps: 8, targetSets: 3, targetRIR: 2, suggestedLoad: suggested, waveRaw: wave)
+        i.actualLoads = loads; i.actualReps = reps ?? loads.map { $0 > 0 ? 8 : 0 }
+        let s = Session(date: day(at), status: .completed, weekIndex: 1, items: [i])
+        ctx.insert(s)
+        return s
+    }
+
+    private func lastLoad(_ ctx: ModelContext) -> Double {
+        let current = Session(date: day(0), status: .inProgress, weekIndex: 1, items: [])
+        ctx.insert(current)
+        return LoadProjectionService.lastKnownLoad(for: "bench_press", currentSession: current, context: ctx)
+    }
+
+    func test_aDeloadWeek_isNotTheLastWorkingLoad() throws {
+        let ctx = try context()
+        done(ctx, at: -10, loads: [200, 200, 200])
+        done(ctx, at: -3, loads: [120, 120, 120], wave: "deload")
+        XCTAssertEqual(lastLoad(ctx), 200)
+    }
+
+    func test_anInsertedDeloadSession_isNotTheLastWorkingLoad() throws {
+        let ctx = try context()
+        done(ctx, at: -10, loads: [200, 200, 200])
+        done(ctx, at: -3, loads: [130, 130, 130]).insertedDeload = true
+        XCTAssertEqual(lastLoad(ctx), 200)
+    }
+
+    func test_aMaintenanceBlock_isNotTheLastWorkingLoad() throws {
+        let ctx = try context()
+        done(ctx, at: -10, loads: [200, 200, 200])
+        let block = MesoBlock(name: "Break", startDate: day(-5), totalWeeks: 4)
+        block.isMaintenance = true
+        ctx.insert(block)
+        done(ctx, at: -3, loads: [140, 140, 140]).meso = block
+        XCTAssertEqual(lastLoad(ctx), 200)
+    }
+
+    func test_aWarmUpLoggedLast_isNotTheWorkingLoad() throws {
+        let ctx = try context()
+        done(ctx, at: -3, loads: [200, 200, 45])
+        XCTAssertEqual(lastLoad(ctx), 200)
+    }
+
+    func test_aPlanNobodyLifted_isNotAWorkingLoad() throws {
+        let ctx = try context()
+        done(ctx, at: -10, loads: [200, 200, 200])
+        done(ctx, at: -3, loads: [0, 0, 0], suggested: 250)     // finished with every set skipped, as earlier versions stored it
+        XCTAssertEqual(lastLoad(ctx), 200)
+    }
+}
+
+// MARK: - Carry-forward writes only to a session nobody has started
+
+final class CarryForwardStartedTargetTests: XCTestCase {
+
+    private func context() throws -> ModelContext {
+        ModelContext(try ModelContainer(
+            for: Schema([Session.self, SessionItem.self, SetLog.self, MesoBlock.self, UserProfile.self, User.self, CustomExercise.self]),
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none)))
+    }
+    private func day(_ n: Int) -> Date { Calendar.current.date(byAdding: .day, value: n, to: Calendar.current.startOfDay(for: Date()))! }
+
+    /// Week `week` of one day. The source is lifted at 100; a later week has no load yet, so carry-forward would write one.
+    private func week(_ ctx: ModelContext, _ block: MesoBlock, _ week: Int, _ status: SessionStatus, source: Bool = false) -> Session {
+        let i = SessionItem(order: 1, exerciseId: "bench_press", targetReps: 8, targetSets: 3, targetRIR: 2, suggestedLoad: source ? 100 : 0)
+        if source { i.plannedLoadsBySet = [100, 100, 100]; i.actualReps = [8, 8, 8]; i.actualLoads = [100, 100, 100] }
+        let s = Session(date: day(week * 7 - 21), status: status, weekIndex: week, dayLabel: "Upper A", items: [i])
+        s.programIndex = 0
+        s.meso = block
+        ctx.insert(s)
+        return s
+    }
+
+    private func block(_ ctx: ModelContext, flexible: Bool) -> MesoBlock {
+        let b = MesoBlock(name: "Mine", startDate: day(-21), status: .active, totalWeeks: 6)
+        if flexible { b.scheduleStyle = ScheduleStyle.flexible.rawValue }
+        ctx.insert(b)
+        return b
+    }
+
+    private func replay(_ ctx: ModelContext, _ source: Session) throws {
+        try ctx.save()
+        PlanMemoryEngine(context: ctx).carryForwardPlans(from: source, adoptBaseline: false, regulateVolume: false)
+    }
+
+    private func loads(_ s: Session) -> Double { s.items[0].suggestedLoad }
+
+    private func check(_ flexible: Bool, _ start: (SessionItem, Session) -> Void, file: StaticString = #filePath, line: UInt = #line) throws {
+        let ctx = try context()
+        let b = block(ctx, flexible: flexible)
+        let source = week(ctx, b, 1, .completed, source: true)
+        let next = week(ctx, b, 2, .planned)
+        let later = week(ctx, b, 3, .planned)
+        start(next.items[0], next)
+        try replay(ctx, source)
+        XCTAssertEqual(loads(next), 0, "nothing is written onto a started session", file: file, line: line)
+        XCTAssertEqual(loads(later), 0, "nor past it", file: file, line: line)
+    }
+
+    private func finished(_ i: SessionItem, _ s: Session) { s.status = .completed; i.actualReps = [8, 8, 8]; i.actualLoads = [90, 90, 90] }
+    private func oneSetLogged(_ i: SessionItem, _ s: Session) { s.status = .inProgress; i.actualReps = [8]; i.actualLoads = [90] }
+    private func oneSetSkipped(_ i: SessionItem, _ s: Session) {
+        i.restPausePatternsBySet = [SessionEditSafety.skipMarker]; i.setFeedbackBySet = [SetFeedback.fatigue.rawValue]
+    }
+
+    func test_fixed_aFinishedNextSession_isNotWritten() throws { try check(false, finished) }
+    func test_fixed_aNextSessionWithALoggedSet_isNotWritten() throws { try check(false, oneSetLogged) }
+    func test_fixed_aNextSessionWithASkippedSet_isNotWritten() throws { try check(false, oneSetSkipped) }
+    func test_flexible_aFinishedNextSession_isNotWritten() throws { try check(true, finished) }
+    func test_flexible_aNextSessionWithALoggedSet_isNotWritten() throws { try check(true, oneSetLogged) }
+    func test_flexible_aNextSessionWithASkippedSet_isNotWritten() throws { try check(true, oneSetSkipped) }
+
+    /// The next one was trained with another lift in this one's place: it is still started, and nothing goes past it.
+    func test_aFinishedNextSessionWithoutTheLift_stopsTheWrite() throws {
+        for flexible in [false, true] {
+            try check(flexible) { i, s in
+                s.status = .completed; i.exerciseId = "leg_press"; i.actualReps = [8]; i.actualLoads = [90]
+            }
+        }
+    }
+
+    func test_anUnstartedNextSessionWithoutTheLift_isPassedOver() throws {
+        let ctx = try context()
+        let b = block(ctx, flexible: false)
+        let source = week(ctx, b, 1, .completed, source: true)
+        week(ctx, b, 2, .planned).items[0].exerciseId = "leg_press"
+        let later = week(ctx, b, 3, .planned)
+        try replay(ctx, source)
+        XCTAssertGreaterThan(loads(later), 0)
+    }
+
+    func test_anUnstartedNextSession_isStillWritten() throws {
+        for flexible in [false, true] {
+            let ctx = try context()
+            let b = block(ctx, flexible: flexible)
+            let source = week(ctx, b, 1, .completed, source: true)
+            let next = week(ctx, b, 2, .planned)
+            try replay(ctx, source)
+            XCTAssertGreaterThan(loads(next), 0)
+        }
+    }
+}
+
+// MARK: - A lower set count never drops a logged set
+
+final class LoggedSetFloorTests: XCTestCase {
+
+    private func context() throws -> ModelContext {
+        ModelContext(try ModelContainer(
+            for: Schema([Session.self, SessionItem.self, SetLog.self, MesoBlock.self, UserProfile.self, User.self, CustomExercise.self]),
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none)))
+    }
+
+    private func item(_ ctx: ModelContext, sets: Int, reps: [Int], tops: Int = 0) -> SessionItem {
+        let i = SessionItem(order: 1, exerciseId: "bench_press", targetReps: 8, targetSets: sets, targetRIR: 2, suggestedLoad: 100)
+        i.plannedRepsBySet = Array(repeating: 8, count: sets + tops)
+        i.plannedLoadsBySet = Array(repeating: 100, count: sets + tops)
+        i.plannedRIRsBySet = Array(repeating: 2, count: sets + tops)
+        i.actualReps = reps
+        i.actualLoads = reps.map { $0 > 0 ? 100 : 0 }
+        if tops > 0 { i.setRolesBySet = SessionItem.roles(backOffs: sets, tops: tops) }
+        ctx.insert(Session(date: Date(), status: .inProgress, weekIndex: 1, items: [i]))
+        return i
+    }
+
+    func test_theStepper_stopsAtTheSetsAlreadyLogged() throws {
+        let i = item(try context(), sets: 6, reps: [8, 8, 8, 8, 8, 0])
+        PlanStepperEdits.setSets(i, to: 3)
+        XCTAssertEqual(i.targetSets, 5)
+    }
+
+    func test_aLoggedSetAfterAGap_holdsTheCountAtItsRow() throws {
+        let i = item(try context(), sets: 5, reps: [8, 0, 0, 8, 0])
+        PlanStepperEdits.setSets(i, to: 1)
+        XCTAssertEqual(i.targetSets, 4)
+    }
+
+    func test_everyPlanRoute_keepsTheLoggedSets() throws {
+        let i = item(try context(), sets: 4, reps: [8, 8, 8, 0])
+        i.setPrescribedSets(2)
+        XCTAssertEqual(i.targetSets, 3)
+    }
+
+    func test_aLoggedTopSet_staysOnTheTopRow_whenTheCountChanges() throws {
+        let ctx = try context()
+        for count in [2, 4] {
+            let i = item(ctx, sets: 3, reps: [8, 0, 0, 5], tops: 1)
+            PlanStepperEdits.setSets(i, to: count)
+            XCTAssertEqual(i.targetSets, count)
+            XCTAssertEqual(i.topValues(i.actualReps, fallback: 0), [5], "count \(count)")
+            XCTAssertEqual(i.backOffValues(i.actualReps).filter { $0 > 0 }, [8], "count \(count)")
+        }
+    }
+
+    func test_aSaveFromTheSessionScreen_keepsLoggedRowsPastTheCount() throws {
+        let ctx = try context()
+        let i = item(ctx, sets: 3, reps: [8, 8, 8, 8, 8])
+        let session = try XCTUnwrap(ctx.fetch(FetchDescriptor<Session>()).first)
+        try ctx.save()
+        SessionScreenViewModel(session: session).persist(using: ctx)
+        XCTAssertEqual(i.actualReps.filter { $0 > 0 }.count, 5)
+    }
+}

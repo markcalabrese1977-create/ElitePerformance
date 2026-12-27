@@ -117,6 +117,8 @@ struct CoachingEngine {
         /// The session is one the lifter added, and no later one of the same name is planned. Nothing will take the load, and the next
         /// block does not copy added sessions either, so the message must not say it carries anywhere.
         case endOfAddedSession
+        /// The next session in line has already been started or finished, so nothing is written: no landing and no number.
+        case nextStarted
         /// Caller did not resolve a target. Phrased exactly like `.exists` — the
         /// wave letter comes from the item, so a waved item still reads "Next Week
         /// A" and a wave-less one still reads "Next session". Only the end-of-chain
@@ -163,7 +165,7 @@ struct CoachingEngine {
         target: CarryForwardTarget
     ) -> String? {
         switch target {
-        case .endOfChain, .endOfAddedSession: return nil
+        case .endOfChain, .endOfAddedSession, .nextStarted: return nil
         case .exists, .existsEdited, .unresolved: break
         }
         guard let wave = item.waveRaw?.lowercased(), !wave.isEmpty else {
@@ -197,6 +199,8 @@ struct CoachingEngine {
             return .endOfChain(carriesForwardClause)
         case .endOfAddedSession:
             return .endOfChain(addedSessionClause)
+        case .nextStarted:
+            return .silent
         case .existsEdited:
             return .editedKept("Your edited plan for \(landingName(for: item)) stays as set.")
         case .exists, .unresolved:

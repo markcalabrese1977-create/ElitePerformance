@@ -2053,7 +2053,7 @@ final class SessionScreenViewModel: ObservableObject {
                     // identical to PlanMemoryEngine's write. Falls back to the current
                     // item when no future session is materialized (the write-back
                     // no-ops then too, so there is nothing to disagree with).
-                    let recResolvedTarget = PlanMemoryEngine.nextTargetItem(
+                    let recResolvedTarget = PlanMemoryEngine.writableTarget(
                         for: matchingItem,
                         after: session,
                         in: allSessionsForRec
@@ -2066,7 +2066,12 @@ final class SessionScreenViewModel: ObservableObject {
                     // the message says its plan stays as set instead of promising a number. An
                     // EMPTY target is seeded regardless of planEdited, so it still reads .exists.
                     let recCarryForwardTarget: CoachingEngine.CarryForwardTarget = {
-                        guard let target = recResolvedTarget else { return session.isAddedByLifter ? .endOfAddedSession : .endOfChain }
+                        guard let target = recResolvedTarget else {
+                            if PlanMemoryEngine.nextTargetItem(for: matchingItem, after: session, in: allSessionsForRec, includingStarted: true) != nil {
+                                return .nextStarted
+                            }
+                            return session.isAddedByLifter ? .endOfAddedSession : .endOfChain
+                        }
                         let hasPlan = target.suggestedLoad != 0 || target.plannedLoadsBySet.contains { $0 != 0 }
                         return target.planEdited && hasPlan ? .existsEdited : .exists
                     }()
@@ -2864,10 +2869,10 @@ final class SessionScreenViewModel: ObservableObject {
             var ending: String?
             if !session.countsAsPerformance {
                 ending = CoachingEngine.shortItemReducedEnding
-            } else if let target = PlanMemoryEngine.nextTargetItem(for: item, after: session, in: all) {
-                let targetSession = all.first { s in s.items.contains { $0 === target } }
-                guard targetSession?.status == .planned else { continue }
+            } else if let target = PlanMemoryEngine.writableTarget(for: item, after: session, in: all) {
                 ending = CoachingEngine.shortItemEnding(source: item, target: target, unit: loadUnit)
+            } else if PlanMemoryEngine.nextTargetItem(for: item, after: session, in: all, includingStarted: true) != nil {
+                continue   // once the next one is started the note stays as it was: nothing more is written there
             }
             guard let note = exercises[i].shortItemNote(ending: ending) else { continue }
             exercises[i].coachMessage = note
@@ -3234,7 +3239,9 @@ extension SessionScreenViewModel {
         // We currently support up to 4 sets in the logger UI
         let drafts = SetDraft.decode(item.setDrafts)
         // Keeps “3-to-grow, 1-to-know” UI baseline; top rows ride at the tail. A typed-in row is always shown again.
-        let setCount = max(4, targetSets + item.topCount, drafts.keys.max() ?? 0)
+        // A logged row is always shown, and so kept by the next save, whatever the set count says.
+        let lastLogged = item.actualReps.lastIndex { $0 > 0 }.map { $0 + 1 } ?? 0
+        let setCount = max(4, targetSets + item.topCount, drafts.keys.max() ?? 0, lastLogged)
         var uiSets: [UISessionSet] = []
         uiSets.reserveCapacity(setCount)
 
