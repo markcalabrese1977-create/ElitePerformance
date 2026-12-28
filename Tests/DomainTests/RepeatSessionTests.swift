@@ -54,7 +54,7 @@ final class RepeatSessionTests: SkipSessionTestCase {
         XCTAssertEqual(n.plannedRepsBySet, [8, 7, 6]); XCTAssertEqual(n.plannedRIRsBySet, [2, 2, 2])
         XCTAssertEqual(n.plannedLoadsBySet, [110, 110, 110], "last used on Upper B; the skipped Upper C's plan was never lifted")
         XCTAssertEqual(n.suggestedLoad, 110)
-        XCTAssertNil(n.coachNote); XCTAssertNil(n.sessionNote); XCTAssertNil(n.waveRaw)
+        XCTAssertNil(n.coachNote); XCTAssertEqual(n.sessionNote, "y", "the lift's note comes along"); XCTAssertNil(n.waveRaw)
     }
 
     func test_aTakenDayIsRefused_andASkippedSessionDoesNotHoldItsDay() throws {
@@ -128,7 +128,7 @@ final class RepeatSessionTests: SkipSessionTestCase {
         i.actualReps = [8, 8, 8, 4]; i.actualLoads = [100, 100, 100, 125]; try ctx.save()
         let option = try XCTUnwrap(AddedSessionRepeat.options(in: try ctx.fetch(FetchDescriptor<Session>())).first)
         let n = try AddedSessionRepeat.create(option, on: at(12, 20), week: 1, meso: b, in: ctx).items[0]
-        XCTAssertEqual(n.plannedLoadsBySet, [100, 100, 100, 125]); XCTAssertEqual(n.plannedRepsBySet, [8, 8, 8, 3])
+        XCTAssertEqual(n.plannedLoadsBySet, [102.5, 102.5, 102.5, 125], "the back-offs earned a step; the top set held"); XCTAssertEqual(n.plannedRepsBySet, [8, 8, 8, 3])
         XCTAssertEqual(n.setRolesBySet, i.setRolesBySet); XCTAssertEqual([n.topRepMin, n.topRepMax, n.topRIR], [3, 5, 1])
     }
 }
@@ -152,6 +152,8 @@ final class RepeatSessionRealBackupTests: SkipSessionTestCase {
     /// Dec 19's loads, by lift, as logged (0 = no load).
     func used(_ s: Session) -> [Double] { s.items.sorted { $0.order < $1.order }.map { $0.actualLoads.prefix($0.targetSets).last ?? 0 } }
     func planned(_ s: Session) -> [Double] { s.items.sorted { $0.order < $1.order }.map(\.suggestedLoad) }
+    /// Dec 19's loads with the two steps its coach notes earned: the kettle walk 25 -> 30, the hip band 17.5 -> 20.
+    let earnedAfterDec19: [Double] = [0, 0, 0, 0, 0, 30, 0, 20]
 
     func test_repeatOffersAthletic_andTheNewSessionMatchesDec19() throws {
         let ctx = try load(); pin(at(12, 26, 9))
@@ -164,8 +166,8 @@ final class RepeatSessionRealBackupTests: SkipSessionTestCase {
         XCTAssertThrowsError(try AddedSessionRepeat.create(options[0], on: at(12, 26, 9), week: 5, meso: block, in: ctx))
         _ = try SessionItemEditService.applySlide(SessionItemEditService.planRestToday(meso: block, context: ctx, now: at(12, 26, 9)), in: ctx)
         let s = try AddedSessionRepeat.create(options[0], on: at(12, 26, 9), week: 5, meso: block, in: ctx)
-        XCTAssertEqual(s.items.count, 8); XCTAssertEqual(shape(s), shape(dec19)); XCTAssertEqual(planned(s), used(dec19))
-        XCTAssertEqual(planned(s).filter { $0 > 0 }, [25, 17.5])
+        XCTAssertEqual(s.items.count, 8); XCTAssertEqual(shape(s), shape(dec19)); XCTAssertEqual(planned(s), earnedAfterDec19)
+        XCTAssertEqual(planned(s).filter { $0 > 0 }, [30, 20])
     }
 
     func test_itWorksInANewBlockMadeByStartNextMeso_andALaunchKeepsIt() throws {
@@ -178,11 +180,11 @@ final class RepeatSessionRealBackupTests: SkipSessionTestCase {
         XCTAssertEqual(options.map(\.name), ["Athletic"])
         let day = cal.date(from: DateComponents(year: 2027, month: 1, day: 2))!          // Saturday of its first week
         let s = try AddedSessionRepeat.create(options[0], on: day, week: 1, meso: block, in: ctx)
-        XCTAssertEqual(shape(s), shape(dec19)); XCTAssertEqual(planned(s), used(dec19)); XCTAssertTrue(s.meso === block)
+        XCTAssertEqual(shape(s), shape(dec19)); XCTAssertEqual(planned(s), earnedAfterDec19); XCTAssertTrue(s.meso === block)
         XCTAssertTrue(LastSameLetterPerformance.lastSession(for: s, allSessions: try all(ctx))?.session === dec19, "vs last time finds the one in the old block")
         StartupBackfills.run(using: keep.last!)
         let again = try XCTUnwrap(try all(ModelContext(keep.last!)).last { $0.dayLabel == "Athletic" })
-        XCTAssertEqual(again.id, s.id); XCTAssertEqual(planned(again), used(dec19), "the launch pass leaves the loads alone")
+        XCTAssertEqual(again.id, s.id); XCTAssertEqual(planned(again), earnedAfterDec19, "the launch pass leaves the loads alone")
     }
 }
 
