@@ -55,6 +55,20 @@ enum PlanStepperEdits {
         if let hi = item.setMax { item.setMax = max(hi, sets) }
     }
 
+    /// The Program tab's answer to a new base: the planned back-off rows take it. No row past the set count is written — what is
+    /// stored there is not this screen's (the rule a save follows).
+    static func followBaseReps(_ item: SessionItem) {
+        for idx in 0..<max(0, min(item.targetSets, item.plannedRepsBySet.count)) where !item.isTopRow(idx) {
+            item.plannedRepsBySet[idx] = item.targetReps
+        }
+    }
+
+    static func followBaseRIR(_ item: SessionItem) {
+        for idx in 0..<max(0, min(item.targetSets, item.plannedRIRsBySet.count)) where !item.isTopRow(idx) {
+            item.plannedRIRsBySet[idx] = item.targetRIR
+        }
+    }
+
     /// Per-set load field: marks the plan as hand-set.
     static func setPlannedLoad(_ item: SessionItem, at index: Int, to value: Double) {
         let fingerprint = item.writeFingerprint()

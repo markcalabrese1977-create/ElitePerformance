@@ -720,3 +720,45 @@ final class SetStepperAboveSixTests: SkipSessionTestCase {
         }
     }
 }
+
+// MARK: - A Program tab edit leaves the rows past the set count alone
+
+@MainActor
+final class ProgramTabKeepsRowsPastTheCountTests: SkipSessionTestCase {
+    /// Three planned sets and a stored fourth row with its own numbers.
+    private func stored() throws -> (SessionItem, ModelContext, Session) {
+        let i = item()
+        i.plannedRepsBySet = [8, 8, 8, 11]; i.plannedLoadsBySet = [100, 100, 100, 90]; i.plannedRIRsBySet = [2, 2, 2, 3]
+        let ctx = try context(), s = session(ctx, block(ctx), at(12, 18, 5), i)
+        try ctx.save()
+        return (i, ctx, s)
+    }
+
+    /// An edit as the Program tab runs it: the view's watchers answer a base that moved.
+    private func onProgramTab(_ i: SessionItem, _ edit: () throws -> Void) rethrows {
+        let reps = i.targetReps, rir = i.targetRIR
+        try edit()
+        if i.targetReps != reps { PlanStepperEdits.followBaseReps(i) }
+        if i.targetRIR != rir { PlanStepperEdits.followBaseRIR(i) }
+    }
+
+    func test_repsOnEveryBackOffRow_moveTheBase_andKeepTheFourth() throws {
+        let (i, _, _) = try stored()
+        for k in 0..<3 { onProgramTab(i) { PlanStepperEdits.setPlannedReps(i, at: k, to: 9) } }
+        XCTAssertEqual(i.targetReps, 9)
+        XCTAssertEqual(i.plannedRepsBySet, [9, 9, 9, 11])
+    }
+
+    func test_rirOnEveryBackOffRow_movesTheBase_andKeepsTheFourth() throws {
+        let (i, _, _) = try stored()
+        for k in 0..<3 { onProgramTab(i) { PlanStepperEdits.setPlannedRIR(i, at: k, to: 1) } }
+        XCTAssertEqual(i.targetRIR, 1)
+        XCTAssertEqual(i.plannedRIRsBySet, [1, 1, 1, 3])
+    }
+
+    func test_theRIRStepper_writesTheSetsAndKeepsTheFourth() throws {
+        let (i, _, _) = try stored()
+        onProgramTab(i) { PlanStepperEdits.setRIR(i, to: 0) }
+        XCTAssertEqual(i.plannedRIRsBySet, [0, 0, 0, 3])
+    }
+}
