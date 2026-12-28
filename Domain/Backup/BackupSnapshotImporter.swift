@@ -203,6 +203,8 @@ enum BackupSnapshotImporter {
             // directly. Old backups predate this key → nil falls back to "normal"
             // (the model's own default for readinessRaw).
             session.readinessRaw = sessionDTO.readinessRaw ?? "normal"
+            session.hkGraphComplete = sessionDTO.hkGraphComplete
+            session.hkRecoveryComplete = sessionDTO.hkRecoveryComplete
             // Old backups predate this key → nil (not an inserted deload).
             session.insertedDeload = sessionDTO.insertedDeload
             // Old backups predate this key → nil (unknown planned day). Overrides the init default (= date).

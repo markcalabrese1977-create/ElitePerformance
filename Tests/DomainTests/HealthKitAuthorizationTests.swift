@@ -571,3 +571,143 @@ private enum HealthKitSource {
         return UniversalityGuardTests.strippingComments(try String(contentsOf: dir.appendingPathComponent(path), encoding: .utf8))
     }
 }
+
+// MARK: - Heart-rate series hold measured readings only
+
+@MainActor
+final class HealthKitMeasuredSeriesTests: XCTestCase {
+
+    private var container: ModelContainer!
+    private let end = Date(timeIntervalSince1970: 1_790_000_000)
+    private var mine: HKWorkout!
+
+    override func setUp() async throws {
+        mine = HKWorkout(activityType: .traditionalStrengthTraining, start: end.addingTimeInterval(-45 * 60), end: end)
+    }
+
+    private func makeContext() throws -> ModelContext {
+        let schema = Schema([Session.self, SessionItem.self, SetLog.self, MesoBlock.self, UserProfile.self, User.self, CustomExercise.self])
+        container = try ModelContainer(for: schema, configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none))
+        return ModelContext(container)
+    }
+
+    private func beat(_ offset: Double, _ bpm: Double) -> HKQuantitySample {
+        HKQuantitySample(type: HKQuantityType(.heartRate), quantity: HKQuantity(unit: HKUnit.count().unitDivided(by: .minute()), doubleValue: bpm),
+                         start: end.addingTimeInterval(offset), end: end.addingTimeInterval(offset))
+    }
+
+    /// The workout's readings: stopping a minute short of the end, or reaching it.
+    private var cutOff: [HKQuantitySample] { [-2400.0, -1800, -1200, -600, -60].map { beat($0, 140) } }
+    private var toTheEnd: [HKQuantitySample] { cutOff + [beat(-10, 120)] }
+    /// Five readings in the first 14 seconds after the workout; then the rest of the two minutes.
+    private var fiveReadings: [HKQuantitySample] { [(1.0, 150.0), (4, 148), (7, 146), (10, 144), (13, 142)].map { beat($0.0, $0.1) } }
+    private var allTwoMinutes: [HKQuantitySample] { fiveReadings + [(30.0, 130.0), (60, 120), (90, 110), (116, 100)].map { beat($0.0, $0.1) } }
+
+    private func source(_ samples: [HKQuantitySample]) -> FakeSource { FakeSource(workouts: [mine], samples: samples) }
+
+    private func session(_ ctx: ModelContext, completedAfter: Double) -> Session {
+        let s = Session(date: end, status: .completed, weekIndex: 1, dayLabel: "Push", items: [])
+        s.startedAt = end.addingTimeInterval(-45 * 60); s.completedAt = end.addingTimeInterval(completedAfter)
+        ctx.insert(s)
+        return s
+    }
+
+    /// What the last build stored 14 seconds after a workout: five readings, then the last one repeated.
+    private func storedBefore(_ ctx: ModelContext) -> Session {
+        let s = session(ctx, completedAfter: 14)
+        s.hkWorkoutUUID = mine.uuid.uuidString; s.hkWorkoutStart = mine.startDate; s.hkWorkoutEnd = mine.endDate
+        s.hkPostWorkoutHeartRateBPM = [150, 148, 146, 144] + Array(repeating: 142, count: 20); s.hkPostWorkoutHeartRateStepSeconds = 5
+        s.hkHeartRateSeriesBPM = [99]; s.hkHeartRateSeriesStepSeconds = 7
+        s.hkAvgHeartRate = 90; s.hkMaxHeartRate = 91; s.hkTotalCalories = 22; s.hkZone2Seconds = 33
+        return s
+    }
+
+    private func stored(_ s: Session) -> [String] {
+        ["\(s.hkPostWorkoutHeartRateBPM)", "\(s.hkHeartRateSeriesBPM)", "\(s.hkAvgHeartRate)", "\(s.hkMaxHeartRate)", "\(s.hkTotalCalories)", "\(s.hkZone2Seconds)"]
+    }
+
+    private func refresh(_ ctx: ModelContext, at seconds: Double, _ source: FakeSource) async {
+        await HealthKitWorkoutSummarySyncService.refreshRecentLinked(in: ctx, now: end.addingTimeInterval(seconds), source: source)
+    }
+
+    func test_completing14SecondsAfterTheWorkout_storesTheReadingsThereAre_andReadsAgainUntilTheyReachTheEnd() async throws {
+        let ctx = try makeContext()
+        let s = session(ctx, completedAfter: 14)
+        await HealthKitWorkoutSummarySyncService.syncForCompletedSession(s, in: ctx, source: source(toTheEnd + fiveReadings))
+        XCTAssertEqual(s.hkPostWorkoutHeartRateBPM.count, 3, "0, 5 and 10 seconds: the last reading is at 13")
+        XCTAssertEqual(s.hkRecoveryComplete, false)
+
+        await refresh(ctx, at: 600, source(toTheEnd + allTwoMinutes))
+        XCTAssertEqual(s.hkPostWorkoutHeartRateBPM.count, 24)
+        XCTAssertEqual(s.hkPostWorkoutHeartRateBPM.last, 100)
+        XCTAssertEqual(s.hkRecoveryComplete, true)
+
+        let later = source(toTheEnd + [beat(5, 77), beat(116, 66)])
+        await refresh(ctx, at: 7200, later)
+        XCTAssertEqual(s.hkPostWorkoutHeartRateBPM.last, 100, "a complete series is final")
+        XCTAssertEqual(later.calls, [], "Health is not asked again")
+    }
+
+    func test_readingsThatStopShort_areReadAgain_whateverTheTimeOfCompletion() async throws {
+        let ctx = try makeContext()
+        let s = session(ctx, completedAfter: 900)
+        await HealthKitWorkoutSummarySyncService.syncForCompletedSession(s, in: ctx, source: source(toTheEnd + fiveReadings + [beat(114, 100)]))
+        XCTAssertEqual(s.hkRecoveryComplete, false, "114 seconds is more than a step short of 120")
+        await refresh(ctx, at: 1800, source(toTheEnd + fiveReadings + [beat(115, 101)]))
+        XCTAssertEqual(s.hkRecoveryComplete, true, "115 is within a step")
+        XCTAssertEqual(s.hkPostWorkoutHeartRateBPM.count, 24)
+    }
+
+    func test_aMeasuredSeriesNeverGetsShorter() async throws {
+        let ctx = try makeContext()
+        let s = session(ctx, completedAfter: 900)
+        await HealthKitWorkoutSummarySyncService.syncForCompletedSession(s, in: ctx, source: source(toTheEnd + fiveReadings + [beat(60, 120)]))
+        let before = s.hkPostWorkoutHeartRateBPM
+        await refresh(ctx, at: 1800, source(toTheEnd + fiveReadings))
+        XCTAssertEqual(s.hkPostWorkoutHeartRateBPM, before)
+    }
+
+    func test_aSeriesStoredBeforeThisBuild_isReadAgainInsideTwoDays_andLeftAloneAfter() async throws {
+        let ctx = try makeContext()
+        let s = storedBefore(ctx)
+        let before = stored(s)
+        await HealthKitWorkoutSummarySyncService.refreshLinked(s, in: ctx, now: end.addingTimeInterval(49 * 3600),
+                                                              source: source(toTheEnd + allTwoMinutes))
+        XCTAssertEqual(stored(s), before, "older than two days")
+        await refresh(ctx, at: 3600, source(toTheEnd + fiveReadings))
+        XCTAssertEqual(s.hkPostWorkoutHeartRateBPM.count, 3, "the repeats are gone")
+        XCTAssertEqual(s.hkRecoveryComplete, false)
+    }
+
+    func test_aGraphThatStopsShort_isNotPadded_andIsReadAgainWithZonesAverageMaxAndCalories() async throws {
+        let ctx = try makeContext()
+        let s = session(ctx, completedAfter: 14)
+        await HealthKitWorkoutSummarySyncService.syncForCompletedSession(s, in: ctx, source: source(cutOff + allTwoMinutes))
+        XCTAssertEqual(s.hkHeartRateSeriesBPM.count, 133, "20-second steps up to the reading a minute before the end")
+        XCTAssertEqual(s.hkGraphComplete, false)
+        s.hkAvgHeartRate = 90; s.hkMaxHeartRate = 91; s.hkTotalCalories = 22
+        let zones = s.hkZone1Seconds + s.hkZone2Seconds + s.hkZone3Seconds + s.hkZone4Seconds + s.hkZone5Seconds
+
+        await refresh(ctx, at: 600, source(toTheEnd + allTwoMinutes))
+        XCTAssertEqual(s.hkHeartRateSeriesBPM.count, 135)
+        XCTAssertEqual(s.hkGraphComplete, true)
+        XCTAssertGreaterThan(s.hkZone1Seconds + s.hkZone2Seconds + s.hkZone3Seconds + s.hkZone4Seconds + s.hkZone5Seconds, zones)
+        XCTAssertEqual([s.hkAvgHeartRate, s.hkMaxHeartRate, s.hkTotalCalories], [130, 150, 120])
+
+        let after = stored(s), later = source(toTheEnd + [beat(5, 77), beat(116, 66)])
+        await refresh(ctx, at: 7200, later)
+        XCTAssertEqual(stored(s), after)
+        XCTAssertEqual(later.calls, [])
+    }
+
+    func test_anEmptyAverageAndMax_areFilled_andACompleteGraphIsKept() async throws {
+        let ctx = try makeContext()
+        let s = storedBefore(ctx)
+        s.hkGraphComplete = true; s.hkRecoveryComplete = true
+        s.hkAvgHeartRate = 0; s.hkMaxHeartRate = 0
+        await refresh(ctx, at: 3600, source(toTheEnd + allTwoMinutes))
+        XCTAssertEqual([s.hkAvgHeartRate, s.hkMaxHeartRate], [130, 150])
+        XCTAssertEqual(s.hkHeartRateSeriesBPM, [99], "the rest is as stored")
+        XCTAssertEqual(s.hkTotalCalories, 22)
+    }
+}

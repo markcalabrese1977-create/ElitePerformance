@@ -216,36 +216,48 @@ enum HealthKitWorkoutSummarySyncService {
 
     static let recoveryLength: TimeInterval = 120
 
-    /// Heart rate over the two minutes after a workout ended; nil with fewer than two readings.
-    private static func recoverySeries(after end: Date, source: HealthKitDataSource) async throws -> (series: [Double], step: Double)? {
+    /// A heart-rate series holds measured readings only. It is complete when the last real reading falls within one step of the
+    /// window's end; until then it is read again (see `refreshLinked`).
+    typealias HeartRateSeries = (series: [Double], step: Double, complete: Bool)
+
+    /// Heart rate over the two minutes after a workout ended; nil with fewer than two points.
+    private static func recoverySeries(after end: Date, source: HealthKitDataSource) async throws -> HeartRateSeries? {
         let until = end.addingTimeInterval(recoveryLength)
         let samples = try await source.heartRateSamples(from: end, to: until)
         guard samples.count >= 2 else { return nil }
-        let (series, step) = downsampleHRSeries(samples: samples, start: end, end: until, maxPoints: 24)
-        return (series, step)
+        let read = downsampleHRSeries(samples: samples, start: end, end: until, maxPoints: 24)
+        return read.series.count >= 2 ? read : nil
     }
 
-    /// What Health did not have yet when an already linked session was synced, read from the linked workout. Only empty values are
-    /// written and the link is never changed. Recovery heart rate at any age; the graph, zones and zero calories only for a session
-    /// completed within `recentAge`.
+    /// What Health did not have yet when an already linked session was synced, read from the linked workout. The link is never
+    /// changed. For a session completed within `recentAge`, a graph or recovery series that is not complete is read again, and a
+    /// complete one is final; a series stored before completeness was recorded counts as not complete. Empty zones, average, max
+    /// and calories are filled in the same window. An empty recovery series is filled at any age.
     @MainActor
     static func refreshLinked(_ session: Session, in context: ModelContext, now: Date = Date(),
                               source: HealthKitDataSource = LiveDataSource()) async {
         guard let id = session.hkWorkoutUUID.flatMap(UUID.init(uuidString:)) else { return }
         let recent = session.completedAt.map { $0 >= now.addingTimeInterval(-recentAge) } ?? false
-        let needsSeries = recent && (session.hkHeartRateSeriesBPM.isEmpty || hasNoZones(session))
-        let needsRecovery = session.hkPostWorkoutHeartRateBPM.isEmpty
+        let graphIncomplete = recent && session.hkGraphComplete != true
+        let needsSeries = graphIncomplete
+            || (recent && (hasNoZones(session) || session.hkAvgHeartRate == 0 || session.hkMaxHeartRate == 0))
+        let needsRecovery = session.hkPostWorkoutHeartRateBPM.isEmpty || (recent && session.hkRecoveryComplete != true)
         guard needsSeries || needsRecovery else { return }
         do {
             guard let workout = try await source.workout(id: id) else { return }
             var changed = false
-            if needsSeries { changed = try await fillSeries(session, from: workout, in: context, source: source) }
-            // Before the two minutes are over the series would be kept short for good.
-            if needsRecovery, now >= workout.endDate.addingTimeInterval(recoveryLength),
+            if needsSeries {
+                changed = try await fillSeries(session, from: workout, replacing: graphIncomplete, in: context, source: source)
+            }
+            // An empty series waits for the two minutes to be over; a partial one is read whenever asked.
+            if needsRecovery,
+               !session.hkPostWorkoutHeartRateBPM.isEmpty || now >= workout.endDate.addingTimeInterval(recoveryLength),
                let post = try await recoverySeries(after: workout.endDate, source: source),
-               session.hkPostWorkoutHeartRateBPM.isEmpty {
+               // Never shorter than a series already measured; one stored before may be padded, so any read replaces it.
+               session.hkRecoveryComplete == nil || post.series.count >= session.hkPostWorkoutHeartRateBPM.count {
                 session.hkPostWorkoutHeartRateBPM = post.series
                 session.hkPostWorkoutHeartRateStepSeconds = post.step
+                session.hkRecoveryComplete = post.complete
                 changed = true
             }
             guard changed else { return }
@@ -260,40 +272,52 @@ enum HealthKitWorkoutSummarySyncService {
         [s.hkZone1Seconds, s.hkZone2Seconds, s.hkZone3Seconds, s.hkZone4Seconds, s.hkZone5Seconds].allSatisfy { $0 == 0 }
     }
 
-    /// The empty graph, empty zones and zero calories of a linked session. Every read happens before the first write.
+    /// The graph, zones, average, max and calories of a linked session: the empty ones, or with `replacing` (the graph was not
+    /// complete) all that Health can now give. Nothing is replaced by an empty value. Every read happens before the first write.
     /// Returns whether anything was written.
     @MainActor
-    private static func fillSeries(_ session: Session, from workout: HKWorkout, in context: ModelContext,
+    private static func fillSeries(_ session: Session, from workout: HKWorkout, replacing: Bool, in context: ModelContext,
                                    source: HealthKitDataSource) async throws -> Bool {
         let start = workout.startDate, end = workout.endDate
         let active = workout.totalEnergyBurned?.doubleValue(for: .kilocalorie()) ?? 0
         var total = 0.0
-        if session.hkTotalCalories == 0 {
+        if replacing || session.hkTotalCalories == 0 {
             total = active + BasalEnergy.kilocalories(try await source.basalSamples(from: start, to: end), from: start, to: end)
         }
+        var stats: (avg: Double, max: Double) = (0, 0)
+        if replacing || session.hkAvgHeartRate == 0 || session.hkMaxHeartRate == 0 {
+            stats = try await source.heartRateStats(from: start, to: end)
+        }
         let samples = try await source.heartRateSamples(from: start, to: end)
-        var series: (series: [Double], step: Double)?
+        var series: HeartRateSeries?
         var zones: (z1: Double, z2: Double, z3: Double, z4: Double, z5: Double)?
         if samples.count >= 2 {
-            let graph = downsampleHRSeries(samples: samples, start: start, end: end, maxPoints: 140)
-            series = (graph.0, graph.1)
-            if hasNoZones(session) {
-                var maxHR = session.hkMaxHeartRate
-                if maxHR <= 0 { maxHR = try await source.heartRateStats(from: start, to: end).max }
+            series = downsampleHRSeries(samples: samples, start: start, end: end, maxPoints: 140)
+            if replacing || hasNoZones(session) {
+                let maxHR = stats.max > 0 ? stats.max : session.hkMaxHeartRate
                 let birth = (try? context.fetch(FetchDescriptor<UserProfile>()))?.first?.birthDateOverride
                 zones = try await zoneDurations(samples, workoutStart: start, maxHR: maxHR, profileBirthDate: birth, source: source)
             }
         }
 
         var changed = false
-        if session.hkActiveCalories == 0, active > 0 { session.hkActiveCalories = active; changed = true }
-        if session.hkTotalCalories == 0, total > 0 { session.hkTotalCalories = total; changed = true }
-        if session.hkHeartRateSeriesBPM.isEmpty, let series {
-            session.hkHeartRateSeriesBPM = series.series
-            session.hkHeartRateSeriesStepSeconds = series.step
+        func write(_ field: ReferenceWritableKeyPath<Session, Double>, _ value: Double) {
+            guard value > 0, replacing || session[keyPath: field] == 0 else { return }
+            session[keyPath: field] = value
             changed = true
         }
-        if let zones, hasNoZones(session), [zones.z1, zones.z2, zones.z3, zones.z4, zones.z5].contains(where: { $0 > 0 }) {
+        write(\.hkActiveCalories, active)
+        write(\.hkTotalCalories, total)
+        write(\.hkAvgHeartRate, stats.avg)
+        write(\.hkMaxHeartRate, stats.max)
+        if let series, session.hkHeartRateSeriesBPM.isEmpty
+            || (replacing && (session.hkGraphComplete == nil || series.series.count >= session.hkHeartRateSeriesBPM.count)) {
+            session.hkHeartRateSeriesBPM = series.series
+            session.hkHeartRateSeriesStepSeconds = series.step
+            session.hkGraphComplete = series.complete
+            changed = true
+        }
+        if let zones, replacing || hasNoZones(session), [zones.z1, zones.z2, zones.z3, zones.z4, zones.z5].contains(where: { $0 > 0 }) {
             session.hkZone1Seconds = zones.z1
             session.hkZone2Seconds = zones.z2
             session.hkZone3Seconds = zones.z3
@@ -450,6 +474,8 @@ enum HealthKitWorkoutSummarySyncService {
                 session.hkHeartRateSeriesStepSeconds = 0
                 session.hkPostWorkoutHeartRateBPM = []
                 session.hkPostWorkoutHeartRateStepSeconds = 0
+                session.hkGraphComplete = nil
+                session.hkRecoveryComplete = nil
 
                 session.hkZone1Seconds = 0
                 session.hkZone2Seconds = 0
@@ -459,9 +485,10 @@ enum HealthKitWorkoutSummarySyncService {
                 return
             }
 
-            let (series, step) = downsampleHRSeries(samples: samples, start: workoutStart, end: workoutEnd, maxPoints: 140)
-            session.hkHeartRateSeriesBPM = series
-            session.hkHeartRateSeriesStepSeconds = step
+            let graph = downsampleHRSeries(samples: samples, start: workoutStart, end: workoutEnd, maxPoints: 140)
+            session.hkHeartRateSeriesBPM = graph.series
+            session.hkHeartRateSeriesStepSeconds = graph.step
+            session.hkGraphComplete = graph.complete
 
             let zones = try await zoneDurations(samples, workoutStart: workoutStart,
                                                 maxHR: maxHR > 0 ? maxHR : session.hkMaxHeartRate,
@@ -476,9 +503,11 @@ enum HealthKitWorkoutSummarySyncService {
             if let post = try await recoverySeries(after: workoutEnd, source: source) {
                 session.hkPostWorkoutHeartRateBPM = post.series
                 session.hkPostWorkoutHeartRateStepSeconds = post.step
+                session.hkRecoveryComplete = post.complete
             } else {
                 session.hkPostWorkoutHeartRateBPM = []
                 session.hkPostWorkoutHeartRateStepSeconds = 0
+                session.hkRecoveryComplete = nil
             }
 
         } catch {
@@ -546,15 +575,15 @@ enum HealthKitWorkoutSummarySyncService {
         }
     }
 
-    /// Downsample heart rate to <= maxPoints evenly spaced points.
-    /// Returns (bpmSeries, stepSeconds).
+    /// Downsample heart rate to <= maxPoints evenly spaced points, none past the last reading: it is never repeated out to the end
+    /// of the window.
     private static func downsampleHRSeries(
         samples: [HKQuantitySample],
         start: Date,
         end: Date,
         maxPoints: Int
-    ) -> ([Double], Double) {
-        guard !samples.isEmpty else { return ([], 0) }
+    ) -> HeartRateSeries {
+        guard let lastReading = samples.last?.startDate else { return ([], 0, false) }
 
         let total = max(1, end.timeIntervalSince(start))
         let rawStep = total / Double(maxPoints)
@@ -566,7 +595,7 @@ enum HealthKitWorkoutSummarySyncService {
         var targetTime = start
         var i = 0
 
-        while targetTime <= end {
+        while targetTime <= min(end, lastReading) {
             while i < samples.count && samples[i].startDate < targetTime {
                 i += 1
             }
@@ -589,7 +618,7 @@ enum HealthKitWorkoutSummarySyncService {
             if series.count >= maxPoints { break }
         }
 
-        return (series, step)
+        return (series, step, lastReading >= end.addingTimeInterval(-step))
     }
 
     // MARK: - Zone calculation

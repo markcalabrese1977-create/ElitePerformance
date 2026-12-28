@@ -196,6 +196,7 @@ enum PopulatedStoreBuilder {
         // BA2: a non-default value (Session.init sets plannedDate = date, so move it a day).
         s.plannedDate = date.addingTimeInterval(-86_400)
         s.plannedDateExact = true
+        s.hkGraphComplete = true; s.hkRecoveryComplete = true   // non-default: whether each heart-rate series reached its end
         s.skippedAt = date.addingTimeInterval(86_400)   // non-default: the overdue Skip action
         s.readinessReasonsRaw = [ReadinessReason.stressed.rawValue, ReadinessReason.poorSleep.rawValue]   // non-default: the readiness prompt
         s.shortOnTime = true; s.isReduced = true

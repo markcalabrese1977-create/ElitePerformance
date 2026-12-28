@@ -214,6 +214,9 @@ struct SessionBackupDTO: Codable {
 
     let hkPostWorkoutHeartRateBPM: [Double]
     let hkPostWorkoutHeartRateStepSeconds: Double
+    /// Optional so older backups decode with nil.
+    var hkGraphComplete: Bool? = nil
+    var hkRecoveryComplete: Bool? = nil
 
     let items: [SessionItemBackupDTO]
 }
