@@ -2416,6 +2416,9 @@ final class SessionScreenViewModel: ObservableObject {
         return logged == 0 ? nil : SwapConfirmText.message(logged: logged, name: exercises[index].name)
     }
 
+    /// Items a swap has just sized, until the save that writes their load.
+    private var sizedByASwap: [PersistentIdentifier: Date] = [:]
+
     func swapExercise(at index: Int, with catalogExercise: CatalogExercise, context: ModelContext) {
         guard exercises.indices.contains(index) else { return }
         
@@ -2454,27 +2457,21 @@ final class SessionScreenViewModel: ObservableObject {
         exercise.prescriptionNotes = nil
         exercise.intensifierNotes = nil
 
-        // Re-seed load from history so Guard 2 (suggestedLoad <= 0) doesn't block
-        // coaching after a swap. BW guard lives inside lastKnownLoad — swapping in a
-        // bodyweight exercise cannot re-manufacture the phantom Fix B eliminated.
-        // persist() propagates these values to item.suggestedLoad and item.plannedLoadsBySet.
-        let recentLoad = UserProfile.clampedLoad(
-            LoadProjectionService.lastKnownLoad(
-                for: catalogExercise.id,
-                currentSession: session,
-                context: context
-            ),
-            exerciseId: catalogExercise.id,
-            profile: try? context.fetch(FetchDescriptor<UserProfile>()).first
-        )
-        if recentLoad > 0 {
+        var sizedAt: Date?
+        // The new lift's loads (`ReLift`): the slot's reps, RIR, roles and bands stay. A row with nothing to size it stays empty.
+        // persist() writes them to the item's planned arrays and suggestedLoad.
+        if let item = Self.sessionItem(for: exercise, in: session) {
+            let loads = ReLift.loads(to: catalogExercise.id, for: item, in: session, context: context, now: Self.clock())
+            if loads.backOff != nil { sizedAt = Self.clock() }
             for i in exercise.sets.indices {
-                exercise.sets[i].plannedLoad = recentLoad
-                exercise.sets[i].plannedLoadText = formatLoad(recentLoad)
+                let load = loads.load(isTop: exercise.sets[i].isTop)
+                guard load > 0 else { continue }
+                exercise.sets[i].plannedLoad = load
+                exercise.sets[i].plannedLoadText = formatLoad(load)
                 // A planned working set shows the load in its Load field, as a normal open does (UISessionSet.init); without this
                 // the field stays empty while Log would save the planned load. Extra rows keep their "0".
                 if exercise.sets[i].requiresLoadEntry {
-                    exercise.sets[i].actualLoadText = LoadFormatter(unit: loadUnit).oneDecimal(recentLoad)
+                    exercise.sets[i].actualLoadText = LoadFormatter(unit: loadUnit).oneDecimal(load)
                 }
             }
         }
@@ -2489,6 +2486,9 @@ final class SessionScreenViewModel: ObservableObject {
             item.prescriptionNotes = nil
             item.intensifierNotes = nil
             item.setDrafts = nil
+            item.planEdited = false      // the edits were to the old lift's plan
+            item.loadSizedAt = nil       // the old lift's; persist() records the new one once the load is written
+            sizedByASwap[item.persistentModelID] = sizedAt
         }
     }
 
@@ -2744,6 +2744,8 @@ final class SessionScreenViewModel: ObservableObject {
                     }
 
             let fingerprint = item.writeFingerprint()
+            // Declared first so it runs after the stamp, which would clear it: the swap's own write is what the date records.
+            defer { if let at = sizedByASwap[item.persistentModelID] { item.loadSizedAt = at; sizedByASwap[item.persistentModelID] = nil } }
             defer { item.stampIfChanged(since: fingerprint) }
 
             // Sync basic exercise info (including swaps)

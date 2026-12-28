@@ -53,8 +53,10 @@ enum SessionItemEditService {
         let waveRaw: String?
         /// "4 x 8-12 @ RIR 2-3" — straight from the item's own prescription.
         let prescription: String
-        /// Load the replacement starts at, from completed history. Nil: nothing to seed from (the item starts at 0).
+        /// Back-off load the replacement starts at (`ReLift`). Nil: nothing to size from (the item starts at 0).
         let seedLoad: Double?
+        /// Top-row load (`ReLift`). Nil: no top set, or nothing to size it from.
+        let topLoad: Double?
     }
 
     struct ReplacePlan {
@@ -68,6 +70,8 @@ enum SessionItemEditService {
         let refusals: [Refusal]
         /// First target's seed per wave letter (lowercased; "" for items with no wave), for the preview.
         let seedLoadByWave: [String: Double?]
+        /// The replacement carries no load: the preview says so instead of asking for one.
+        let isBodyweight: Bool
 
         var isApplicable: Bool { !targets.isEmpty }
     }
@@ -115,6 +119,8 @@ enum SessionItemEditService {
         let to = ExerciseCatalog.canonicalExerciseId(for: toExerciseId)
         let startOfToday = Calendar.current.startOfDay(for: now)
 
+        let bodyweight = ExerciseCatalog.isBodyweight(exerciseId: to,
+                                                      customExercises: (try? context.fetch(FetchDescriptor<CustomExercise>())) ?? [])
         func plan(_ targets: [Target], _ refusals: [Refusal]) -> ReplacePlan {
             var seeds: [String: Double?] = [:]
             for t in targets {
@@ -122,7 +128,7 @@ enum SessionItemEditService {
                 if seeds[key] == nil { seeds[key] = .some(t.seedLoad) }
             }
             return ReplacePlan(meso: meso, dayLabel: dayLabel, fromExerciseId: from, toExerciseId: to,
-                               scope: scope, now: now, targets: targets, refusals: refusals, seedLoadByWave: seeds)
+                               scope: scope, now: now, targets: targets, refusals: refusals, seedLoadByWave: seeds, isBodyweight: bodyweight)
         }
 
         // Sessions of this day type that carry the outgoing exercise.
@@ -136,12 +142,8 @@ enum SessionItemEditService {
             return plan([], candidates.map { Refusal(session: $0.session, reason: .sameExercise) } + refusals)
         }
 
-        let allSessions = (try? context.fetch(FetchDescriptor<Session>())) ?? []
-        let custom = (try? context.fetch(FetchDescriptor<CustomExercise>())) ?? []
-        let profile = try? context.fetch(FetchDescriptor<UserProfile>()).first
-        let unit = profile?.loadUnit ?? .lb
-
         var targets: [Target] = []
+        let memo = ReLift.Memo()
         for (session, item) in candidates {
             if let reason = safetyRefusal(meso: meso, session: session) {
                 refusals.append(Refusal(session: session, reason: reason)); continue
@@ -149,14 +151,10 @@ enum SessionItemEditService {
             if session.items.contains(where: { ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) == to }) {
                 refusals.append(Refusal(session: session, reason: .alreadyContainsReplacement)); continue
             }
-            // The seed never exceeds the lifter's max for the replacement (no max / fixed-load / bodyweight: unchanged).
-            let seed = HistorySeedLoad.load(
-                for: to, goalReps: item.targetReps, targetRIR: item.targetRIR, in: allSessions,
-                loadIncrement: UserProfile.loadStep(for: to, profile: profile, unit: unit), unit: unit, bodyWeight: profile?.bodyWeight, customExercises: custom, referenceDate: now
-            ).map { UserProfile.clampedLoad($0, exerciseId: to, profile: profile, customExercises: custom) }
+            let loads = ReLift.loads(to: to, for: item, in: session, context: context, now: now, memo: memo)
             targets.append(Target(
                 session: session, item: item, date: session.date, weekIndex: session.weekIndex,
-                waveRaw: item.waveRaw, prescription: prescriptionSummary(item), seedLoad: seed
+                waveRaw: item.waveRaw, prescription: prescriptionSummary(item), seedLoad: loads.backOff, topLoad: loads.top
             ))
         }
         return plan(targets, refusals)
@@ -268,11 +266,11 @@ enum SessionItemEditService {
             item.setDrafts = nil      // typed for the old lift
 
             let sets = max(0, item.targetSets)
-            // A top set (its role, range and RIR) survives a replace; its load restarts at 0 for the new lift.
+            // A top set (its role, range and RIR) survives a replace; its load is the new lift's own.
             let rows = sets + item.topCount
             let seed = target.seedLoad ?? 0
             item.suggestedLoad = seed
-            item.plannedLoadsBySet = Array(repeating: seed, count: sets) + Array(repeating: 0.0, count: item.topCount)
+            item.plannedLoadsBySet = Array(repeating: seed, count: sets) + Array(repeating: target.topLoad ?? 0, count: item.topCount)
 
             item.actualLoads = Array(repeating: 0.0, count: rows)
             item.actualReps = Array(repeating: 0, count: rows)
@@ -290,6 +288,7 @@ enum SessionItemEditService {
             item.loadOverrideReasonRaw = nil
             item.nextSuggestedLoad = nil
             item.planEdited = false
+            item.loadSizedAt = seed > 0 ? live.now : nil
             item.coachNote = nil
             item.prescriptionNotes = nil
             item.intensifierNotes = nil
@@ -398,6 +397,7 @@ enum SessionItemEditService {
         let setFeedback: [String], pumpRatings: [Int]
         let logs: [SetLog]
         let isPR: Bool, isCompleted: Bool, planEdited: Bool
+        let loadSizedAt: Date?
         let loadOverrideReasonRaw: String?, nextSuggestedLoad: Double?
         let drafts: Data?
         let coachNote: String?, prescriptionNotes: String?, intensifierNotes: String?
@@ -425,7 +425,7 @@ enum SessionItemEditService {
             dropSetPatterns = i.dropSetPatternsBySet; setFeedback = i.setFeedbackBySet; pumpRatings = i.pumpRatingsBySet
             logs = i.logs
             drafts = i.setDrafts
-            isPR = i.isPR; isCompleted = i.isCompleted; planEdited = i.planEdited
+            isPR = i.isPR; isCompleted = i.isCompleted; planEdited = i.planEdited; loadSizedAt = i.loadSizedAt
             loadOverrideReasonRaw = i.loadOverrideReasonRaw; nextSuggestedLoad = i.nextSuggestedLoad
             coachNote = i.coachNote; prescriptionNotes = i.prescriptionNotes; intensifierNotes = i.intensifierNotes
         }
@@ -438,7 +438,7 @@ enum SessionItemEditService {
             item.dropSetPatternsBySet = dropSetPatterns; item.setFeedbackBySet = setFeedback; item.pumpRatingsBySet = pumpRatings
             item.logs = logs
             item.setDrafts = drafts
-            item.isPR = isPR; item.isCompleted = isCompleted; item.planEdited = planEdited
+            item.isPR = isPR; item.isCompleted = isCompleted; item.planEdited = planEdited; item.loadSizedAt = loadSizedAt
             item.loadOverrideReasonRaw = loadOverrideReasonRaw; item.nextSuggestedLoad = nextSuggestedLoad
             item.coachNote = coachNote; item.prescriptionNotes = prescriptionNotes; item.intensifierNotes = intensifierNotes
             item.targetSets = targetSets; item.targetReps = targetReps; item.targetRIR = targetRIR
@@ -2559,6 +2559,7 @@ extension SessionItemEditService {
         var topRepMin: Int?, topRepMax: Int?, topRIR: Int?
         var coachNote: String?
         var loadEverWritten: Bool?
+        var loadSizedAt: Date?
         var updatedAt: Date?
 
         init(_ i: SessionItem) {
@@ -2570,7 +2571,7 @@ extension SessionItemEditService {
             intensifierRaw = i.intensifierRaw; intensifierNotes = i.intensifierNotes; prescriptionNotes = i.prescriptionNotes
             plannedRepsBySet = i.plannedRepsBySet; plannedLoadsBySet = i.plannedLoadsBySet; plannedRIRsBySet = i.plannedRIRsBySet
             setRolesBySet = i.setRolesBySet; topRepMin = i.topRepMin; topRepMax = i.topRepMax; topRIR = i.topRIR
-            coachNote = i.coachNote; loadEverWritten = i.loadEverWritten; updatedAt = i.updatedAt
+            coachNote = i.coachNote; loadEverWritten = i.loadEverWritten; loadSizedAt = i.loadSizedAt; updatedAt = i.updatedAt
         }
 
         func restore(_ i: SessionItem) {
@@ -2583,7 +2584,7 @@ extension SessionItemEditService {
             i.intensifierRaw = intensifierRaw; i.intensifierNotes = intensifierNotes; i.prescriptionNotes = prescriptionNotes
             i.plannedRepsBySet = plannedRepsBySet; i.plannedLoadsBySet = plannedLoadsBySet; i.plannedRIRsBySet = plannedRIRsBySet
             i.setRolesBySet = setRolesBySet; i.topRepMin = topRepMin; i.topRepMax = topRepMax; i.topRIR = topRIR
-            i.coachNote = coachNote; i.loadEverWritten = loadEverWritten; i.updatedAt = updatedAt
+            i.coachNote = coachNote; i.loadEverWritten = loadEverWritten; i.loadSizedAt = loadSizedAt; i.updatedAt = updatedAt
         }
     }
 

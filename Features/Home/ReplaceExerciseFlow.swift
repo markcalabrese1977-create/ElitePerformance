@@ -20,6 +20,7 @@ struct ReplaceExerciseModel {
     static let todayInSessionNote = "Finish the session, then replace the rest from the Program tab."
     static let unchangedFooter = "Unchanged: completed sessions, other days, every other exercise."
     static let enterOnTheDay = "No load history — enter on the day"
+    static let bodyweightText = "Bodyweight"
 
     let session: Session
     let item: SessionItem
@@ -114,7 +115,8 @@ struct ReplaceExerciseModel {
     }
 
     static func rows(_ plan: SessionItemEditService.ReplacePlan, unit: LoadUnit = .lb) -> [Row] {
-        plan.targets.map { Row(date: $0.date, wave: letter($0.waveRaw), prescription: $0.prescription, load: loadText($0.seedLoad, unit: unit)) }
+        plan.targets.map { Row(date: $0.date, wave: letter($0.waveRaw), prescription: $0.prescription,
+                                 load: plan.isBodyweight ? bodyweightText : loadText($0.seedLoad, unit: unit)) }
     }
 
     static func reasonText(_ reason: SessionItemEditService.RefusalReason) -> String {

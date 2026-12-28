@@ -296,6 +296,7 @@ enum BackupSnapshotImporter {
                 // nil for a backup from before the key existed (the init default would invent a value).
                 item.prescribedSets = itemDTO.prescribedSets
                 item.loadEverWritten = itemDTO.loadEverWritten
+                item.loadSizedAt = itemDTO.loadSizedAt
                 item.sessionNote = itemDTO.sessionNote
 
                 modelContext.insert(item)

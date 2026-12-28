@@ -233,6 +233,7 @@ enum BackupSnapshotExporter {
                                 topRIR: item.topRIR,
                                 prescribedSets: item.prescribedSets,
                                 loadEverWritten: item.loadEverWritten,
+                                loadSizedAt: item.loadSizedAt,
                                 sessionNote: item.sessionNote
                             )
                         }
