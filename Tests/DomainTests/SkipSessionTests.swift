@@ -982,3 +982,25 @@ final class AddExerciseStoresARepBandTests: SkipSessionTestCase {
         }
     }
 }
+
+// MARK: - A rep range derived from the planned rows ignores rows holding 0
+
+@MainActor
+final class DerivedRepRangeIgnoresZeroRowsTests: SkipSessionTestCase {
+    private func decision(planned: [Int], reps: Int) -> String {
+        let i = item()
+        i.repMin = nil; i.repMax = nil
+        i.plannedRepsBySet = planned
+        done(i, reps: reps)
+        let r = CoachingEngine.recommend(for: i, policy: .shipped, minLoadIncrement: 5, unit: .lb, priorExposureWasRIRHold: false, ratingsUninformative: false)
+        return "\(String(describing: r?.nextSuggestedLoad)) \(r?.message ?? "-")"
+    }
+
+    func test_aZeroRowIsNotTheBottomOfTheRange() {
+        XCTAssertEqual(decision(planned: [8, 8, 8, 0], reps: 5), decision(planned: [8, 8, 8], reps: 5))
+    }
+
+    func test_rowsThatAllHoldZero_useTheTargetReps() {
+        XCTAssertEqual(decision(planned: [0, 0, 0], reps: 5), decision(planned: [8, 8, 8], reps: 5))
+    }
+}

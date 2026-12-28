@@ -744,8 +744,10 @@ struct CoachingEngine {
         // cluster increment, and the unified bump now guarantees baseLoad + increment
         // with the e1rm floor raising it. Removed to avoid a dead computation.
 
-        let plannedTopReps = item.repMax ?? item.plannedRepsBySet.max() ?? item.targetReps
-        let plannedBottomReps = item.repMin ?? item.plannedRepsBySet.min() ?? item.targetReps
+        // A row holding 0 carries no plan (a skipped or blank row): it is no part of a range derived from the planned rows.
+        let plannedRowReps = item.plannedRepsBySet.filter { $0 > 0 }
+        let plannedTopReps = item.repMax ?? plannedRowReps.max() ?? item.targetReps
+        let plannedBottomReps = item.repMin ?? plannedRowReps.min() ?? item.targetReps
         let targetRIR = item.targetRIR
 
         let firstReps = primaryReps.first ?? 0
