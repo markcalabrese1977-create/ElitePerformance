@@ -828,15 +828,15 @@ final class FinishedSessionKeepsEmptyPlansTests: SkipSessionTestCase {
 
     func test_aFinishedSession_keepsThemEmpty() throws {
         let i = try saved(.completed)
-        XCTAssertEqual(i.plannedRepsBySet.filter { $0 != 0 }, []); XCTAssertEqual(i.plannedLoadsBySet.filter { $0 != 0 }, [])
+        XCTAssertEqual(i.plannedRepsBySet, [0, 0, 0]); XCTAssertEqual(i.plannedLoadsBySet, [0, 0, 0])
         XCTAssertEqual(i.plannedRIRsBySet.filter { $0 != 0 }, [])
         XCTAssertEqual(i.suggestedLoad, 100)
     }
 
     func test_anOpenSession_stillWritesThePlanItShows() throws {
         let i = try saved(.planned)
-        XCTAssertEqual(Array(i.plannedRepsBySet.prefix(3)), [8, 8, 8]); XCTAssertEqual(Array(i.plannedLoadsBySet.prefix(3)), [100, 100, 100])
-        XCTAssertEqual(Array(i.plannedRIRsBySet.prefix(3)), [2, 2, 2])
+        XCTAssertEqual(i.plannedRepsBySet, [8, 8, 8]); XCTAssertEqual(i.plannedLoadsBySet, [100, 100, 100])
+        XCTAssertEqual(i.plannedRIRsBySet, [2, 2, 2])
     }
 
     func test_aSwapOnAFinishedSession_stillSizesThePlan() throws {
@@ -850,5 +850,61 @@ final class FinishedSessionKeepsEmptyPlansTests: SkipSessionTestCase {
         vm.swapExercise(at: 0, with: try XCTUnwrap(ExerciseCatalog.all.first { $0.id == "hammer_curl" }), context: ctx)
         vm.persist(using: ctx)
         XCTAssertGreaterThan(i.plannedLoadsBySet.first ?? 0, 0)
+    }
+}
+
+// MARK: - A save never adds a blank element
+
+@MainActor
+final class SaveAddsNoBlankElementTests: SkipSessionTestCase {
+    /// Every per-row array of an item, as stored.
+    private func rows(_ i: SessionItem) -> [String] {
+        ["\(i.plannedRepsBySet)", "\(i.plannedLoadsBySet)", "\(i.plannedRIRsBySet)", "\(i.actualReps)", "\(i.actualLoads)",
+         "\(i.actualRIRs)", "\(i.usedRestPauseFlags)", "\(i.restPausePatternsBySet)", "\(i.dropSetPatternsBySet)",
+         "\(i.setFeedbackBySet)", "\(i.pumpRatingsBySet)", "\(String(describing: i.setRolesBySet))"]
+    }
+
+    private func decision(_ i: SessionItem, _ s: Session) -> String {
+        let r = CoachingEngine.recommend(for: i, policy: .shipped, minLoadIncrement: 5, unit: .lb,
+                                         priorExposureWasRIRHold: false, ratingsUninformative: false)
+        return "\(String(describing: r?.nextSuggestedLoad)) \(r?.message ?? "-")"
+    }
+
+    func test_aNoteOnAThreeSetLiftWithNoRepBand_leavesItsArraysAndTheDecision() throws {
+        let i = item()
+        i.repMin = nil; i.repMax = nil
+        done(i, reps: 6)
+        i.usedRestPauseFlags = [false, false, false]; i.restPausePatternsBySet = ["", "", ""]; i.dropSetPatternsBySet = ["", "", ""]
+        i.setFeedbackBySet = ["", "", ""]; i.pumpRatingsBySet = [0, 0, 0]
+        let ctx = try context(), s = session(ctx, block(ctx), at(12, 18, 5), i, status: .completed)
+        try ctx.save(); pin(at(12, 18, 18))
+        let before = rows(i), decided = decision(i, s)
+        let vm = SessionScreenViewModel(session: s)
+        vm.setSessionNote(exerciseID: vm.exercises[0].id, text: "note", context: ctx)
+        XCTAssertEqual(i.sessionNote, "note")
+        XCTAssertEqual(rows(i), before)
+        XCTAssertEqual(decision(i, s), decided)
+    }
+
+    func test_loggingTheFirstSet_addsNoBlankElement() throws {
+        let i = item()
+        let ctx = try context(), s = session(ctx, block(ctx), at(12, 18, 5), i)
+        try ctx.save(); pin(at(12, 18, 18))
+        let vm = SessionScreenViewModel(session: s)
+        vm.handleSetLogged(exerciseID: vm.exercises[0].id, setIndex: 1, context: ctx)
+        XCTAssertEqual(i.actualReps, [8]); XCTAssertEqual(i.actualLoads, [100])
+        XCTAssertEqual(i.actualRIRs, []); XCTAssertEqual(i.usedRestPauseFlags, []); XCTAssertEqual(i.restPausePatternsBySet, [])
+        XCTAssertEqual(i.dropSetPatternsBySet, []); XCTAssertEqual(i.setFeedbackBySet, []); XCTAssertEqual(i.pumpRatingsBySet, [])
+        XCTAssertEqual(i.plannedRepsBySet, [8, 8, 8])
+    }
+
+    func test_addSet_opensNoBlankRowWhereThereIsNothingToMove() throws {
+        let i = item()
+        i.plannedRepsBySet = [8, 8, 8, 0]; i.plannedLoadsBySet = [100, 100, 100, 0]; i.plannedRIRsBySet = [2, 2, 2, 0]
+        i.insertBlankRow(at: 3)
+        XCTAssertEqual(i.plannedRepsBySet, [8, 8, 8, 0])
+        i.plannedRepsBySet = [8, 8, 8, 11]
+        i.insertBlankRow(at: 3)
+        XCTAssertEqual(i.plannedRepsBySet, [8, 8, 8, 0, 11])
     }
 }

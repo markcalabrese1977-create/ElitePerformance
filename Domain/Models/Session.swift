@@ -736,9 +736,25 @@ extension SessionItem {
         }
     }
 
-    /// Opens an empty row at `index`, moving the stored rows from there down one. An array that ends before it is left as it is.
+    /// One row of a stored array; `blank` for a row the array does not reach.
+    static func row<T>(_ a: [T], _ index: Int, _ blank: T) -> T { a.indices.contains(index) ? a[index] : blank }
+
+    /// Writes one row without ever adding a blank element: past the end the array grows only for a value, with blanks in the
+    /// rows before it. A nil `blank` means the value is kept whatever it is (a logged set's load can be 0).
+    static func put<T: Equatable>(_ value: T, at index: Int, in a: inout [T], blank: T?, filler: T? = nil) {
+        guard index >= 0 else { return }
+        if index < a.count { a[index] = value; return }
+        guard value != blank, let gap = blank ?? filler else { return }
+        a.append(contentsOf: repeatElement(gap, count: index - a.count))
+        a.append(value)
+    }
+
+    /// Opens an empty row at `index`, moving the stored rows from there down one. An array that holds nothing from there on is
+    /// left as it is: there is nothing to move, and a blank element is never added.
     func insertBlankRow(at index: Int) {
-        func open<T>(_ a: inout [T], _ empty: T) { if index >= 0, index < a.count { a.insert(empty, at: index) } }
+        func open<T: Equatable>(_ a: inout [T], _ empty: T) {
+            if index >= 0, index < a.count, a[index...].contains(where: { $0 != empty }) { a.insert(empty, at: index) }
+        }
         open(&plannedRepsBySet, 0); open(&plannedLoadsBySet, 0); open(&plannedRIRsBySet, 0)
         open(&actualReps, 0); open(&actualLoads, 0); open(&actualRIRs, RIREntry.unset)
         open(&usedRestPauseFlags, false); open(&restPausePatternsBySet, ""); open(&dropSetPatternsBySet, "")
