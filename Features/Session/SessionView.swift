@@ -2266,6 +2266,7 @@ final class SessionScreenViewModel: ObservableObject {
         )
 
         exercise.targetSets += 1
+        exercise.setCountChanged = true
         exercise.sets.append(newSet)
         exercise.sets.sort { $0.index < $1.index }
 
@@ -2280,6 +2281,7 @@ final class SessionScreenViewModel: ObservableObject {
 
         exercises[exerciseIdx] = exercise
         persist(using: context)
+        exercises[exerciseIdx].setCountChanged = false
         // The count changed: a line that counts the sets is rebuilt from the saved item.
         if let item = Self.sessionItem(for: exercise, in: session) {
             Self.recountNote(of: item, in: session, context: context)
@@ -2756,25 +2758,27 @@ final class SessionScreenViewModel: ObservableObject {
             // Sync basic exercise info (including swaps)
             item.exerciseId = uiExercise.exerciseId
             item.exerciseNameSnapshot = uiExercise.name
-            item.targetSets = uiExercise.targetSets
+            // Written only when this screen changed it (Add Set): a save never restates the set count it opened with.
+            if uiExercise.setCountChanged { item.targetSets = uiExercise.targetSets }
 
             let setCount = uiExercise.sets.count
 
-            // Resize arrays to match UI
-            item.plannedRepsBySet        = Array(repeating: 0, count: setCount)
-            item.plannedLoadsBySet       = Array(repeating: 0, count: setCount)
-            item.plannedRIRsBySet        = Array(repeating: 0, count: setCount)
-            item.actualReps              = Array(repeating: 0, count: setCount)
-            item.actualLoads             = Array(repeating: 0, count: setCount)
-            item.actualRIRs              = RIREntry.unsetArray(count: setCount)
-            item.usedRestPauseFlags      = Array(repeating: false, count: setCount)
-            item.restPausePatternsBySet  = Array(repeating: "", count: setCount)
-            item.dropSetPatternsBySet    = Array(repeating: "", count: setCount)
-            item.setFeedbackBySet        = Array(repeating: "", count: setCount)
-            item.pumpRatingsBySet        = Array(repeating: 0, count: setCount)
+            // The screen's rows are rebuilt. A stored row past them is kept as it is: a save never shortens an array.
+            func rebuilt<T>(_ stored: [T], _ empty: T) -> [T] { Array(repeating: empty, count: setCount) + stored.dropFirst(setCount) }
+            item.plannedRepsBySet        = rebuilt(item.plannedRepsBySet, 0)
+            item.plannedLoadsBySet       = rebuilt(item.plannedLoadsBySet, 0)
+            item.plannedRIRsBySet        = rebuilt(item.plannedRIRsBySet, 0)
+            item.actualReps              = rebuilt(item.actualReps, 0)
+            item.actualLoads             = rebuilt(item.actualLoads, 0)
+            item.actualRIRs              = rebuilt(item.actualRIRs, RIREntry.unset)
+            item.usedRestPauseFlags      = rebuilt(item.usedRestPauseFlags, false)
+            item.restPausePatternsBySet  = rebuilt(item.restPausePatternsBySet, "")
+            item.dropSetPatternsBySet    = rebuilt(item.dropSetPatternsBySet, "")
+            item.setFeedbackBySet        = rebuilt(item.setFeedbackBySet, "")
+            item.pumpRatingsBySet        = rebuilt(item.pumpRatingsBySet, 0)
 
             if uiExercise.sets.contains(where: \.isTop) {
-                var roles = Array(repeating: "", count: setCount)
+                var roles = rebuilt(item.setRolesBySet ?? [], "")
                 for uiSet in uiExercise.sets where uiSet.isTop && uiSet.index - 1 < setCount {
                     roles[uiSet.index - 1] = SessionItem.topRole
                 }
@@ -3249,8 +3253,8 @@ extension SessionScreenViewModel {
             return catalogExercise?.name ?? ExerciseCatalog.displayName(for: item.exerciseId)
         }()
 
-        // Clamp to 3–4 working sets for now
-        let targetSets = max(1, min(item.targetSets, 6))
+        // Every stored set is shown. The six-set limit is on adding one (`addSet`), not on showing or saving what the item has.
+        let targetSets = max(1, item.targetSets)
         let baseReps = item.targetReps
         let baseLoad = item.suggestedLoad
         let baseRIR = item.targetRIR
@@ -3258,8 +3262,9 @@ extension SessionScreenViewModel {
         // We currently support up to 4 sets in the logger UI
         let drafts = SetDraft.decode(item.setDrafts)
         // Keeps “3-to-grow, 1-to-know” UI baseline; top rows ride at the tail. A typed-in row is always shown again.
-        // A logged row is always shown, and so kept by the next save, whatever the set count says.
-        let lastLogged = item.actualReps.lastIndex { $0 > 0 }.map { $0 + 1 } ?? 0
+        // A logged or skipped row is always shown, whatever the set count says.
+        let lastLogged = max(item.actualReps.lastIndex { $0 > 0 }.map { $0 + 1 } ?? 0,
+                             item.restPausePatternsBySet.lastIndex(of: "SKIP").map { $0 + 1 } ?? 0)
         let setCount = max(4, targetSets + item.topCount, drafts.keys.max() ?? 0, lastLogged)
         var uiSets: [UISessionSet] = []
         uiSets.reserveCapacity(setCount)
@@ -3551,6 +3556,8 @@ struct UISessionExercise: Identifiable {
     var prescriptionNotes: String?
 
     var targetSets: Int
+    /// Set by `addSet` for the one save that records the new count.
+    var setCountChanged = false
     var sets: [UISessionSet]
     var coachMessage: String
     /// The optional note for this exercise in this session (`SessionItem.sessionNote`).
@@ -3678,7 +3685,7 @@ struct UISessionExercise: Identifiable {
         self.intensifierRaw = intensifierRaw
         self.intensifierNotes = intensifierNotes
         self.prescriptionNotes = prescriptionNotes
-        self.targetSets = max(1, min(targetSets, 6))
+        self.targetSets = max(1, targetSets)
         self.sets = sets.sorted { $0.index < $1.index }
         self.coachMessage = coachMessage
         self.sessionNote = sessionNote

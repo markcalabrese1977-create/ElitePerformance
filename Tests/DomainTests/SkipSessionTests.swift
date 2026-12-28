@@ -495,3 +495,70 @@ final class BaseFollowsTheRowsTests: SkipSessionTestCase {
         XCTAssertEqual(i.plannedLoadsBySet.filter { $0 > 0 }, [])
     }
 }
+
+// MARK: - A save keeps every stored set
+
+@MainActor
+final class SaveKeepsStoredSetsTests: SkipSessionTestCase {
+    private func stored(_ item: SessionItem) throws -> (ModelContext, Session, SessionScreenViewModel) {
+        let ctx = try context(), s = session(ctx, block(ctx), at(12, 18, 5), item)
+        try ctx.save(); pin(at(12, 18, 18))
+        return (ctx, s, SessionScreenViewModel(session: s))
+    }
+    private func eight() -> SessionItem {
+        let i = item()
+        i.targetSets = 8
+        i.plannedRepsBySet = Array(repeating: 8, count: 8); i.plannedRIRsBySet = Array(repeating: 2, count: 8)
+        i.plannedLoadsBySet = (0..<8).map { 100 + Double($0) }
+        return i
+    }
+
+    func test_everyStoredSetIsShown() throws {
+        let (_, _, vm) = try stored(eight())
+        XCTAssertEqual(vm.exercises[0].targetSets, 8)
+        XCTAssertEqual(vm.exercises[0].sets.map(\.plannedLoad), (0..<8).map { 100 + Double($0) })
+    }
+
+    func test_aSkippedRowPastTheCount_isShown() throws {
+        let i = item()
+        i.restPausePatternsBySet = ["", "", "", "", "SKIP"]
+        let (_, _, vm) = try stored(i)
+        XCTAssertEqual(vm.exercises[0].sets.count, 5)
+    }
+
+    func test_aSave_keepsEverySet_andAddSetStillStopsAtSix() throws {
+        let i = eight()
+        let (ctx, _, vm) = try stored(i)
+        vm.addSet(toExerciseID: vm.exercises[0].id, context: ctx)
+        vm.persist(using: ctx)
+        XCTAssertEqual(i.targetSets, 8)
+        XCTAssertEqual(i.plannedLoadsBySet, (0..<8).map { 100 + Double($0) })
+    }
+
+    func test_aSave_neverShortensAnArray() throws {
+        let i = item()
+        i.plannedRepsBySet = [8, 8, 8, 0, 9, 7]; i.plannedLoadsBySet = [100, 100, 100, 0, 90, 80]; i.plannedRIRsBySet = [2, 2, 2, 0, 3, 3]
+        let (ctx, _, vm) = try stored(i)
+        vm.persist(using: ctx)
+        XCTAssertEqual(i.plannedRepsBySet.count, 6); XCTAssertEqual(Array(i.plannedRepsBySet.suffix(2)), [9, 7])
+        XCTAssertEqual(Array(i.plannedLoadsBySet.suffix(2)), [90, 80]); XCTAssertEqual(Array(i.plannedRIRsBySet.suffix(2)), [3, 3])
+    }
+
+    func test_aSave_leavesASetCountItDidNotChange() throws {
+        let i = item()
+        let (ctx, _, vm) = try stored(i)
+        i.targetSets = 5                       // changed elsewhere while the screen is open
+        vm.persist(using: ctx)
+        XCTAssertEqual(i.targetSets, 5)
+    }
+
+    func test_addSet_writesTheNewCount() throws {
+        let i = item()
+        let (ctx, _, vm) = try stored(i)
+        vm.addSet(toExerciseID: vm.exercises[0].id, context: ctx)
+        XCTAssertEqual(i.targetSets, 4)
+        i.targetSets = 2
+        vm.persist(using: ctx)
+        XCTAssertEqual(i.targetSets, 2, "written once, by the save Add Set made")
+    }
+}
