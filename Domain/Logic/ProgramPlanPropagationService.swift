@@ -110,6 +110,7 @@ struct ProgramPlanPropagationService {
         let futurePlannedSameDay = targets(from: programSession, in: context, now: now)
         print("ℹ️ Propagation: \(futurePlannedSameDay.count) sessions, \(result.editedItemsSkipped) edited items skipped")
 
+        let customExercises = (try? context.fetch(FetchDescriptor<CustomExercise>())) ?? []
         let sourceItems = programSession.items.sorted { $0.order < $1.order }
             let sourceIds = Set(sourceItems.map { $0.exerciseId })
 
@@ -126,25 +127,8 @@ struct ProgramPlanPropagationService {
                     if let dst = future.items.first(where: { $0.exerciseId == src.exerciseId }), !dst.planEdited {
                         let fingerprint = dst.writeFingerprint()
                         defer { dst.stampIfChanged(since: fingerprint) }
-                        dst.order           = src.order
-                        dst.targetReps      = src.targetReps
-                        dst.setPrescribedSets(src.effectivePrescribedSets)
-                        dst.targetRIR       = src.targetRIR
-                        dst.suggestedLoad   = src.suggestedLoad
-                        dst.plannedRepsBySet  = src.plannedRepsBySet
-                        dst.plannedLoadsBySet = src.plannedLoadsBySet
-                        dst.plannedRIRsBySet  = src.plannedRIRsBySet
-                        dst.waveRaw           = src.waveRaw
-                        dst.priorityRaw       = src.priorityRaw
-                        dst.setMin            = src.setMin
-                        dst.setMax            = src.setMax
-                        dst.repMin            = src.repMin
-                        dst.repMax            = src.repMax
-                        dst.targetRIRMin      = src.targetRIRMin
-                        dst.targetRIRMax      = src.targetRIRMax
-                        dst.intensifierRaw    = src.intensifierRaw
-                        dst.intensifierNotes  = src.intensifierNotes
-                        dst.prescriptionNotes = src.prescriptionNotes
+                        dst.order = src.order
+                        dst.takePlan(from: src, bodyweight: ExerciseCatalog.isBodyweight(exerciseId: src.exerciseId, customExercises: customExercises))
                     }
                 }
 
@@ -186,6 +170,7 @@ struct ProgramPlanPropagationService {
                         actualLoads: Array(repeating: 0.0, count: setCount),
                         actualRIRs: RIREntry.unsetArray(count: setCount)
                     )
+                    newItem.takePlan(from: src, bodyweight: ExerciseCatalog.isBodyweight(exerciseId: src.exerciseId, customExercises: customExercises))
                     context.insert(newItem)
                     future.items.append(newItem)
                 }
@@ -229,6 +214,7 @@ extension ProgramPlanPropagationService {
     @discardableResult
     static func applyToBlock(from source: Session, in context: ModelContext) -> Preview {
         let result = blockPreview(from: source, in: context)
+        let customExercises = (try? context.fetch(FetchDescriptor<CustomExercise>())) ?? []
         let sourceItems = source.items.sorted { $0.order < $1.order }
         for other in blockTargets(from: source, in: context) {
             let targetItems = other.items.sorted { $0.order < $1.order }
@@ -247,17 +233,7 @@ extension ProgramPlanPropagationService {
                 let src = pair.src, dst = pair.dst
                 let fingerprint = dst.writeFingerprint()
                 defer { dst.stampIfChanged(since: fingerprint) }
-                dst.targetReps = src.targetReps
-                dst.setPrescribedSets(src.effectivePrescribedSets)
-                dst.targetRIR = src.targetRIR
-                dst.suggestedLoad = src.suggestedLoad
-                dst.waveRaw = src.waveRaw; dst.priorityRaw = src.priorityRaw
-                dst.setMin = src.setMin; dst.setMax = src.setMax; dst.repMin = src.repMin; dst.repMax = src.repMax
-                dst.targetRIRMin = src.targetRIRMin; dst.targetRIRMax = src.targetRIRMax
-                dst.intensifierRaw = src.intensifierRaw; dst.intensifierNotes = src.intensifierNotes
-                dst.prescriptionNotes = src.prescriptionNotes
-                dst.plannedRepsBySet = src.plannedRepsBySet
-                dst.plannedLoadsBySet = src.plannedLoadsBySet
+                dst.takePlan(from: src, bodyweight: ExerciseCatalog.isBodyweight(exerciseId: src.exerciseId, customExercises: customExercises))
             }
             // Order: the paired lifts take the places the paired lifts held, in the source's order; every other item keeps its place.
             let pairedIDs = Set(pairs.map { $0.dst.persistentModelID })

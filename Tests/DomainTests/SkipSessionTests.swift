@@ -1031,3 +1031,34 @@ final class AddExerciseOneBuilderTests: SkipSessionTestCase {
         }
     }
 }
+
+// MARK: - Apply to block and apply forward copy rows, RIRs, roles and top spec together
+
+@MainActor
+final class ApplyCopiesTheWholePlanTests: SkipSessionTestCase {
+    private func check(_ apply: (Session, ModelContext) -> Void, file: StaticString = #filePath, line: UInt = #line) throws {
+        let ctx = try context(), b = block(ctx)
+        let source = session(ctx, b, at(12, 11, 5), item(), status: .completed); source.programIndex = 1
+        // Apply to block reads the real clock, so the target is ahead of today whenever this runs.
+        let later = session(ctx, b, Date(timeIntervalSinceNow: 14 * 86_400), week: 2, item()); later.programIndex = 2
+        let s = source.items[0]
+        s.setRolesBySet = SessionItem.roles(backOffs: 3, tops: 1); s.topRepMin = 3; s.topRepMax = 5; s.topRIR = 1
+        s.plannedRepsBySet = [8, 7, 6, 3]; s.plannedRIRsBySet = [3, 2, 1, 1]; s.plannedLoadsBySet = [100, 100, 100, 120]
+        try ctx.save(); pin(at(12, 18, 18))
+        apply(source, ctx)
+        let t = later.items[0]
+        XCTAssertEqual(t.plannedRepsBySet, [8, 7, 6, 3], file: file, line: line)
+        XCTAssertEqual(t.plannedRIRsBySet, [3, 2, 1, 1], file: file, line: line)
+        XCTAssertEqual(t.plannedLoadsBySet, [100, 100, 100, 120], file: file, line: line)
+        XCTAssertEqual(t.setRolesBySet, s.setRolesBySet, file: file, line: line)
+        XCTAssertEqual([t.topRepMin, t.topRepMax, t.topRIR], [3, 5, 1], file: file, line: line)
+    }
+
+    func test_applyToBlock() throws {
+        try check { ProgramPlanPropagationService.applyToBlock(from: $0, in: $1) }
+    }
+
+    func test_applyForward() throws {
+        try check { ProgramPlanPropagationService.applyPlanEditsForward(from: $0, in: $1, now: self.at(12, 18, 18)) }
+    }
+}
