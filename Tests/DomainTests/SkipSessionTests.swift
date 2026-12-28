@@ -808,3 +808,47 @@ final class ProgramTabKeepsRowsPastTheCountTests: SkipSessionTestCase {
         XCTAssertEqual(i.plannedRIRsBySet, [0, 0, 0, 3])
     }
 }
+
+// MARK: - A save on a finished session does not fill empty planned rows
+
+@MainActor
+final class FinishedSessionKeepsEmptyPlansTests: SkipSessionTestCase {
+    /// Three logged sets whose planned loads, reps and RIRs were never written, under a base that has a load.
+    private func saved(_ status: SessionStatus) throws -> SessionItem {
+        let i = item()
+        i.plannedRepsBySet = [0, 0, 0]; i.plannedLoadsBySet = [0, 0, 0]; i.plannedRIRsBySet = []
+        done(i, reps: 8)
+        let ctx = try context(), s = session(ctx, block(ctx), at(12, 18, 5), i, status: status)
+        try ctx.save(); pin(at(12, 18, 18))
+        let vm = SessionScreenViewModel(session: s)
+        vm.setSessionNote(exerciseID: vm.exercises[0].id, text: "note", context: ctx)
+        XCTAssertEqual(i.sessionNote, "note")
+        return i
+    }
+
+    func test_aFinishedSession_keepsThemEmpty() throws {
+        let i = try saved(.completed)
+        XCTAssertEqual(i.plannedRepsBySet.filter { $0 != 0 }, []); XCTAssertEqual(i.plannedLoadsBySet.filter { $0 != 0 }, [])
+        XCTAssertEqual(i.plannedRIRsBySet.filter { $0 != 0 }, [])
+        XCTAssertEqual(i.suggestedLoad, 100)
+    }
+
+    func test_anOpenSession_stillWritesThePlanItShows() throws {
+        let i = try saved(.planned)
+        XCTAssertEqual(Array(i.plannedRepsBySet.prefix(3)), [8, 8, 8]); XCTAssertEqual(Array(i.plannedLoadsBySet.prefix(3)), [100, 100, 100])
+        XCTAssertEqual(Array(i.plannedRIRsBySet.prefix(3)), [2, 2, 2])
+    }
+
+    func test_aSwapOnAFinishedSession_stillSizesThePlan() throws {
+        let i = item()
+        let ctx = try context(), b = block(ctx)
+        let earlier = item(60, id: "hammer_curl"); done(earlier, reps: 8, load: 60)
+        session(ctx, b, at(12, 11, 5), earlier, status: .completed)
+        let s = session(ctx, b, at(12, 18, 5), i, status: .completed)
+        try ctx.save(); pin(at(12, 18, 18))
+        let vm = SessionScreenViewModel(session: s)
+        vm.swapExercise(at: 0, with: try XCTUnwrap(ExerciseCatalog.all.first { $0.id == "hammer_curl" }), context: ctx)
+        vm.persist(using: ctx)
+        XCTAssertGreaterThan(i.plannedLoadsBySet.first ?? 0, 0)
+    }
+}

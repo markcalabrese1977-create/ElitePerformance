@@ -2789,6 +2789,10 @@ final class SessionScreenViewModel: ObservableObject {
                 item.setRolesBySet = roles
             }
 
+            // A finished session is a record: a planned row it left empty stays empty, never filled with the base the screen shows in
+            // its place. A swap is the exception: it sizes the new lift's plan.
+            let fillsEmptyPlans = session.status != .completed || sizedByASwap[item.persistentModelID] != nil
+
             for liveSet in uiExercise.sets {
                 let uiSet = liveSet.persistedView          // an open edit is not persisted until Save
                 let idx = uiSet.index - 1
@@ -2797,9 +2801,9 @@ final class SessionScreenViewModel: ObservableObject {
                 // Planned: only the rows the plan has (the planned sets and the top rows). The logger's extra row past targetSets is shown with
                 // the base reps / RIR, but that is not a prescription: it stays at the array padding (0) in the store.
                 if idx < item.targetSets || uiSet.isTop {
-                    item.plannedRepsBySet[idx]  = uiSet.plannedReps
-                    item.plannedLoadsBySet[idx] = uiSet.plannedLoad
-                    item.plannedRIRsBySet[idx]  = uiSet.plannedRIR ?? item.targetRIR
+                    if fillsEmptyPlans || item.plannedRepsBySet[idx] != 0 { item.plannedRepsBySet[idx] = uiSet.plannedReps }
+                    if fillsEmptyPlans || item.plannedLoadsBySet[idx] != 0 { item.plannedLoadsBySet[idx] = uiSet.plannedLoad }
+                    if fillsEmptyPlans || item.plannedRIRsBySet[idx] != 0 { item.plannedRIRsBySet[idx] = uiSet.plannedRIR ?? item.targetRIR }
                 }
 
                 // Actuals and switches are written for a LOGGED set alone. A set that is only typed into is a draft (`storeDrafts`),
