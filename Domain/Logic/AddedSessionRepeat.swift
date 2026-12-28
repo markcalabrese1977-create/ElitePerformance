@@ -75,28 +75,33 @@ enum AddedSessionRepeat {
         return session
     }
 
-    /// Writes onto each copied lift what carry-forward would write from the source's item: the coach's load (the used load for a
-    /// fixed-load lift). A lift it writes nothing for (pain, too few sets logged, bodyweight, a deload copy) keeps its load.
+    /// Writes onto each copied lift the load the coach moved the source's item to, as carry-forward would write it. Every other lift
+    /// keeps the load last used: a fixed-load lift, one the coach holds (at a cap too), and one it names no load for (pain, too few
+    /// sets logged, bodyweight, a deload copy).
     private static func takeCoachResults(from source: Session, onto session: Session, in context: ModelContext) {
         let engine = PlanMemoryEngine(context: context)
         let inputs = engine.loadPolicyInputs()
         let all = (try? context.fetch(FetchDescriptor<Session>(sortBy: [SortDescriptor(\Session.date, order: .forward)]))) ?? []
         let pairs = zip(source.items.sorted { $0.order < $1.order }, session.items.sorted { $0.order < $1.order })
         for (from, item) in pairs {
+            // A fixed-load lift never takes a step.
+            guard !UserProfile.isProgressionExempt(exerciseId: from.exerciseId, profile: inputs.profile) else { continue }
             let step = UserProfile.loadStep(for: from.exerciseId, profile: inputs.profile, unit: inputs.unit)
-            let exempt = UserProfile.isProgressionExempt(exerciseId: from.exerciseId, profile: inputs.profile)
-            func value(_ d: PlanMemoryEngine.PropagationDecision) -> Double? {
-                if case .write(let load) = d, load > 0 { return load }
-                return nil
+            /// The coach's load when it differs from the load it judged (the last of `rows`, on the lifter's grid): a hold does not.
+            func moved(_ d: PlanMemoryEngine.PropagationDecision, from rows: [Int]) -> Double? {
+                guard case .write(let load) = d, load > 0, let used = rows.map({ from.actualLoads[$0] }).last else { return nil }
+                let grid = CoachingEngine.loadIncrement(for: from, base: used, minLoadIncrement: step, unit: inputs.unit)
+                let judged = LoadBaseGrid.snap(used, base: UserProfile.loadBase(for: from.exerciseId, profile: inputs.profile), step: grid, unit: inputs.unit)
+                return abs(load - judged) > 0.001 ? load : nil
             }
-            let load = value(engine.propagationDecision(
+            let load = moved(engine.propagationDecision(
                 sourceItem: from, targetItem: item, session: source, allSessions: all, activeMesoIDs: inputs.activeMesoIDs, loadIncrement: step,
                 bodyWeight: inputs.bodyWeight, customExercises: inputs.customExercises, progressionEnabled: inputs.progressionEnabled,
-                isProgressionExempt: exempt))
-            let top = item.hasTopSet ? value(engine.topPropagationDecision(
+                isProgressionExempt: false), from: CoachingEngine.countedSets(for: from, minLoadIncrement: step, unit: inputs.unit).rows)
+            let top = item.hasTopSet ? moved(engine.topPropagationDecision(
                 sourceItem: from, targetItem: item, session: source, allSessions: all, activeMesoIDs: inputs.activeMesoIDs, loadIncrement: step,
                 bodyWeight: inputs.bodyWeight, customExercises: inputs.customExercises, progressionEnabled: inputs.progressionEnabled,
-                isProgressionExempt: exempt)) : nil
+                isProgressionExempt: false), from: CoachingEngine.topWorkingIndices(for: from)) : nil
             guard load != nil || top != nil else { continue }
             PlanMemoryEngine.applyPropagatedLoad(load, top: top, to: item)
             PlanMemoryEngine.alignToBase(on: item, profile: inputs.profile, step: step, unit: inputs.unit)

@@ -243,3 +243,33 @@ final class RepeatTakesThePlanOfTheSourceTests: SkipSessionTestCase {
         XCTAssertEqual(try repeated(ctx, b).suggestedLoad, 100)
     }
 }
+
+// MARK: - Repeat never steps a lift that is fixed-load or held
+
+@MainActor
+final class RepeatKeepsTheLoadUsedTests: SkipSessionTestCase {
+    /// "Athletic" logged 3 x `reps` at 100, then the same lift done later on a program day at 110. Repeat makes the next Athletic.
+    private func repeated(reps: Int, fixedLoad: Bool) throws -> SessionItem {
+        let ctx = try context(), b = block(ctx)
+        session(ctx, b, at(12, 11), item()).programIndex = 1
+        if fixedLoad { let p = UserProfile(); p.exemptExerciseIds = ["bench_press"]; ctx.insert(p) }
+        for (date, label, load) in [(at(12, 14, 9), "Athletic", 100.0), (at(12, 16, 9), "Upper B", 110.0)] {
+            let i = item(load); done(i, reps: reps, load: load)
+            let s = session(ctx, b, date, label: label, i, status: .completed); s.completedAt = date
+            if label == "Upper B" { s.programIndex = 2 }
+        }
+        try ctx.save(); pin(at(12, 20, 9))
+        let option = try XCTUnwrap(AddedSessionRepeat.options(in: try ctx.fetch(FetchDescriptor<Session>())).first)
+        return try AddedSessionRepeat.create(option, on: at(12, 20), week: 2, meso: b, in: ctx).items[0]
+    }
+
+    func test_aFixedLoadLiftCopiesTheLoadUsed() throws {
+        let n = try repeated(reps: 8, fixedLoad: true)
+        XCTAssertEqual(n.suggestedLoad, 110); XCTAssertEqual(n.plannedLoadsBySet, [110, 110, 110])
+    }
+
+    func test_aHeldLiftCopiesTheLoadUsed() throws {
+        let n = try repeated(reps: 7, fixedLoad: false)
+        XCTAssertEqual(n.suggestedLoad, 110); XCTAssertEqual(n.plannedLoadsBySet, [110, 110, 110])
+    }
+}
