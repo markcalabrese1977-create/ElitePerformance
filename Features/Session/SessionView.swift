@@ -2807,16 +2807,17 @@ final class SessionScreenViewModel: ObservableObject {
                                                          over: SessionItem.row(item.dropSetPatternsBySet, idx, ""), unit: loadUnit),
                                     at: idx, in: &item.dropSetPatternsBySet, blank: "")
                 } else if uiSet.status.isAnySkip {
-                    if SessionItem.row(item.actualReps, idx, 0) > 0 {    // a logged set, skipped now: the work goes with it
+                    item.reachRow(idx)                                   // a skipped set has its row in every array
+                    if item.actualReps[idx] > 0 {                        // a logged set, skipped now: the work goes with it
                         item.actualReps[idx] = 0
-                        SessionItem.put(0, at: idx, in: &item.actualLoads, blank: 0)
-                        if idx < item.actualRIRs.count { RIREntry.setRecorded(item, at: idx, to: RIREntry.unset) }
-                        SessionItem.put(0, at: idx, in: &item.pumpRatingsBySet, blank: 0)
+                        item.actualLoads[idx] = 0
+                        RIREntry.setRecorded(item, at: idx, to: RIREntry.unset)
+                        item.pumpRatingsBySet[idx] = 0
                     }
-                    SessionItem.put(false, at: idx, in: &item.usedRestPauseFlags, blank: false)
-                    SessionItem.put("", at: idx, in: &item.dropSetPatternsBySet, blank: "")
-                    SessionItem.put("SKIP", at: idx, in: &item.restPausePatternsBySet, blank: "")
-                    SessionItem.put(uiSet.status.feedbackValue.rawValue, at: idx, in: &item.setFeedbackBySet, blank: "")
+                    item.usedRestPauseFlags[idx] = false
+                    item.dropSetPatternsBySet[idx] = ""
+                    item.restPausePatternsBySet[idx] = "SKIP"
+                    item.setFeedbackBySet[idx] = uiSet.status.feedbackValue.rawValue
                 } else {
                     // An open set's switches live in its draft; what else the row stores is left alone.
                     SessionItem.put(false, at: idx, in: &item.usedRestPauseFlags, blank: false)

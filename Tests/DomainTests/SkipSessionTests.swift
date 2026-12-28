@@ -918,6 +918,20 @@ final class SaveAddsNoBlankElementTests: SkipSessionTestCase {
         XCTAssertEqual(i.plannedRepsBySet, [8, 8, 8])
     }
 
+    func test_aSkippedRow_isInEveryArray() throws {
+        let i = item()
+        let ctx = try context(), s = session(ctx, block(ctx), at(12, 18, 5), i)
+        try ctx.save(); pin(at(12, 18, 18))
+        let vm = SessionScreenViewModel(session: s)
+        vm.skipSet(exerciseID: vm.exercises[0].id, setIndex: 4, reason: .none, context: ctx)
+        XCTAssertEqual(i.plannedRepsBySet, [8, 8, 8, 0]); XCTAssertEqual(i.plannedLoadsBySet, [100, 100, 100, 0])
+        XCTAssertEqual(i.plannedRIRsBySet, [2, 2, 2, 0])
+        XCTAssertEqual(i.actualReps, [0, 0, 0, 0]); XCTAssertEqual(i.actualLoads, [0, 0, 0, 0])
+        XCTAssertEqual(i.actualRIRs, RIREntry.unsetArray(count: 4)); XCTAssertEqual(i.usedRestPauseFlags, [false, false, false, false])
+        XCTAssertEqual(i.restPausePatternsBySet, ["", "", "", "SKIP"]); XCTAssertEqual(i.dropSetPatternsBySet, ["", "", "", ""])
+        XCTAssertEqual(i.setFeedbackBySet.count, 4); XCTAssertEqual(i.pumpRatingsBySet, [0, 0, 0, 0])
+    }
+
     func test_addSet_opensNoBlankRowWhereThereIsNothingToMove() throws {
         let i = item()
         i.plannedRepsBySet = [8, 8, 8, 0]; i.plannedLoadsBySet = [100, 100, 100, 0]; i.plannedRIRsBySet = [2, 2, 2, 0]

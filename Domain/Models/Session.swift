@@ -749,6 +749,19 @@ extension SessionItem {
         a.append(value)
     }
 
+    /// Every per-row array reaches row `index`, blank where nothing was entered: a skipped set has its row in all of them.
+    /// A longer array is left as it is.
+    func reachRow(_ index: Int) {
+        func grow<T>(_ a: inout [T], _ blank: T) {
+            if a.count <= index { a.append(contentsOf: repeatElement(blank, count: index + 1 - a.count)) }
+        }
+        grow(&plannedRepsBySet, 0); grow(&plannedLoadsBySet, 0); grow(&plannedRIRsBySet, 0)
+        grow(&actualReps, 0); grow(&actualLoads, 0); grow(&actualRIRs, RIREntry.unset)
+        grow(&usedRestPauseFlags, false); grow(&restPausePatternsBySet, ""); grow(&dropSetPatternsBySet, "")
+        grow(&setFeedbackBySet, ""); grow(&pumpRatingsBySet, 0)
+        if var roles = setRolesBySet { grow(&roles, ""); setRolesBySet = roles }
+    }
+
     /// Opens an empty row at `index`, moving the stored rows from there down one. An array that holds nothing from there on is
     /// left as it is: there is nothing to move, and a blank element is never added.
     func insertBlankRow(at index: Int) {
