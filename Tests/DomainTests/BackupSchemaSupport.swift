@@ -231,6 +231,7 @@ enum PopulatedStoreBuilder {
         )
         item.planEdited = true
         item.loadEverWritten = true
+        item.loadSizedAt = day(4)
         item.sessionNote = "felt the left shoulder here"
         item.setRolesBySet = ["", "", "top"]
         item.topRepMin = 3

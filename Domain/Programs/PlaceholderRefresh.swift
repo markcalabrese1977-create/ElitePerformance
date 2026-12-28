@@ -291,7 +291,19 @@ enum PlaceholderRefresh {
                 changes.append(Change(session: target, item: item, oldLoad: current, newLoad: value, reason: decision.reason, note: decision.note))
             }
         }
+        // A load a swap or Replace sized stands until the lift has been performed since: there is nothing newer to size it from.
+        changes.removeAll { !$0.noteOnly && standsAsSized($0.item, in: completed) }
         return changes
+    }
+
+    private static func standsAsSized(_ item: SessionItem, in completed: [Session]) -> Bool {
+        guard let sized = item.loadSizedAt else { return false }
+        let canonical = ExerciseCatalog.canonicalExerciseId(for: item.exerciseId)
+        return !completed.contains { s in
+            (s.completedAt ?? s.date) > sized && s.items.contains {
+                ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) == canonical && !CoachingEngine.workingSetIndices(for: $0).isEmpty
+            }
+        }
     }
 
     // MARK: - Apply / run

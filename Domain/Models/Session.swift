@@ -386,6 +386,11 @@ final class SessionItem {
     /// Optional, so it is additive (lightweight migration) and absent in old backups.
     var loadEverWritten: Bool?
 
+    /// When a swap or Replace sized this item's load for its new lift. While set, `PlaceholderRefresh` leaves the load alone unless the
+    /// lift has a counted performance dated after it. Cleared by any later write of a planned load and by a hand edit (`stampIfChanged`).
+    /// Optional: additive, lightweight migration, and absent in old backups.
+    var loadSizedAt: Date?
+
     /// An optional free-text note for THIS exercise in THIS session (1.4). Not carried forward: no copy path (carry-forward, next meso,
     /// plan propagation, re-add) reads it. Shown in the session's history and the exercise history sheet. Optional: additive, lightweight
     /// migration, and absent in old backups.
@@ -600,12 +605,18 @@ extension SessionItem {
     }
 
     /// Stamps `updatedAt` (and `loadEverWritten`, when a planned load moved) if anything changed since `before`. True when it stamped.
+    /// A moved load or a new hand edit also ends the swap's claim on the load (`loadSizedAt`).
     @discardableResult
     func stampIfChanged(since before: WriteFingerprint, now: Date = Date()) -> Bool {
         let after = writeFingerprint()
         guard after != before else { return false }
         updatedAt = now
         if after.load != before.load || after.suggested != before.suggested { loadEverWritten = true }
+        // Zeros are padding (a save sizes the arrays to the screen's rows), so only the loads themselves are compared.
+        if after.suggested != before.suggested || after.load.filter({ $0 != 0 }) != before.load.filter({ $0 != 0 })
+            || (after.planEdited && !before.planEdited) {
+            loadSizedAt = nil
+        }
         return true
     }
 

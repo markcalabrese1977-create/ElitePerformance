@@ -8064,3 +8064,63 @@ final class LoadLookupOrderTests: XCTestCase {
         }
     }
 }
+
+// MARK: - SessionItem.loadSizedAt in backups
+
+@MainActor
+final class LoadSizedAtBackupTests: XCTestCase {
+    private var keep: [ModelContainer] = []
+    private let sizedAt = Date(timeIntervalSince1970: 1_790_000_000)
+
+    private func container() throws -> ModelContainer {
+        let c = try BackupTestSupport.makeContainer()
+        keep.append(c)
+        return c
+    }
+
+    private func export(_ c: ModelContainer) throws -> Data {
+        let url = try BackupSnapshotExporter.exportFullBackupJSON(modelContext: ModelContext(c)).url
+        var root = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        root["createdAt"] = nil; root["exportedAt"] = nil       // the moment of the export
+        return try JSONSerialization.data(withJSONObject: root, options: [.sortedKeys])
+    }
+
+    private func restored(_ data: Data) throws -> ModelContainer {
+        var root = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        root["createdAt"] = ISO8601DateFormatter().string(from: sizedAt); root["exportedAt"] = root["createdAt"]
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).json")
+        try JSONSerialization.data(withJSONObject: root).write(to: url)
+        let c = try container()
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: url, modelContainer: c)
+        return c
+    }
+
+    private func store(sized: Date?) throws -> ModelContainer {
+        let c = try container()
+        let ctx = ModelContext(c)
+        let item = SessionItem(order: 1, exerciseId: "bench_press", targetReps: 8, targetSets: 3, targetRIR: 2, suggestedLoad: 100)
+        item.loadSizedAt = sized
+        ctx.insert(Session(date: sizedAt, status: .planned, weekIndex: 1, items: [item]))
+        try ctx.save()
+        return c
+    }
+
+    private func items(_ c: ModelContainer) throws -> [SessionItem] { try ModelContext(c).fetch(FetchDescriptor<SessionItem>()) }
+
+    func test_exportRestoreExport_isIdentical_andKeepsTheDate() throws {
+        let first = try export(try store(sized: sizedAt))
+        XCTAssertTrue(String(decoding: first, as: UTF8.self).contains("\"loadSizedAt\""))
+        let c = try restored(first)
+        XCTAssertEqual(try items(c).map(\.loadSizedAt), [sizedAt])
+        XCTAssertEqual(try export(c), first)
+    }
+
+    func test_unsetIsAbsentFromTheBackup_andABackupWithoutTheKeyRestores() throws {
+        let first = try export(try store(sized: nil))
+        XCTAssertFalse(String(decoding: first, as: UTF8.self).contains("loadSizedAt"))
+        let c = try restored(first)
+        XCTAssertEqual(try items(c).count, 1)
+        XCTAssertNil(try items(c).first?.loadSizedAt)
+        XCTAssertEqual(try export(c), first)
+    }
+}

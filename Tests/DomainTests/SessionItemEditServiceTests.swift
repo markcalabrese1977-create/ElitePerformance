@@ -267,6 +267,25 @@ final class SessionItemEditServiceTests: XCTestCase {
         XCTAssertEqual(Set(rows.map(\.load)), ["Bodyweight"])
     }
 
+    func test_replace_recordsWhenItSizedTheLoad() throws {
+        let (ctx, block) = try makeBlock()
+        let p = try pick(block)
+        let other = try XCTUnwrap(sessions(block).first { $0.dayLabel != p.day })
+        other.items.append(SessionItem(order: 99, exerciseId: p.y, targetReps: 8, targetSets: 3, targetRIR: 2, suggestedLoad: 0,
+                                       actualReps: [8, 8, 8], actualLoads: [100, 100, 100]))
+        other.status = .completed
+        try ctx.save()
+        let now = other.date.addingTimeInterval(86400)
+        let result = plan(block, ctx, p, now: now)
+        try Service.apply(result, in: ctx)
+        XCTAssertFalse(result.targets.isEmpty)
+        for t in result.targets { XCTAssertEqual(t.item.loadSizedAt, now) }
+        for t in result.targets {       // opening the session screen and saving, which pads the arrays, keeps the date
+            SessionScreenViewModel(session: t.session).persist(using: ctx)
+            XCTAssertEqual(t.item.loadSizedAt, now)
+        }
+    }
+
     // MARK: - Refusals
 
     func test_refusals_unsafe_alreadyContainsReplacement_inactiveMeso_sameExercise() throws {

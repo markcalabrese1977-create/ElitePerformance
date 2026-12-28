@@ -288,6 +288,9 @@ struct SessionItemBackupDTO: Codable {
     // Added (1.4): a planned load has been written since block setup. Optional so OLD backups decode with nil.
     var loadEverWritten: Bool? = nil
 
+    // Added (1.4): when a swap or Replace sized the load. Absent when unset, and in old backups.
+    var loadSizedAt: Date? = nil
+
     // Added (1.4): the per-exercise session note. Optional so OLD backups decode with nil.
     var sessionNote: String? = nil
 }

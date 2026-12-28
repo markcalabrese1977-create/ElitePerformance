@@ -265,7 +265,7 @@ enum DUPMesoLengthConversion {
             let actualReps: [Int], actualLoads: [Double], actualRIRs: [Int]
             let usedRestPauseFlags: [Bool], restPausePatternsBySet: [String], dropSetPatternsBySet: [String]
             let setFeedbackBySet: [String], pumpRatingsBySet: [Int]
-            let coachNote: String?, nextSuggestedLoad: Double?, updatedAt: Date?
+            let coachNote: String?, nextSuggestedLoad: Double?, updatedAt: Date?, loadSizedAt: Date?
 
             init(_ i: SessionItem) {
                 item = i
@@ -282,7 +282,7 @@ enum DUPMesoLengthConversion {
                 usedRestPauseFlags = i.usedRestPauseFlags; restPausePatternsBySet = i.restPausePatternsBySet
                 dropSetPatternsBySet = i.dropSetPatternsBySet; setFeedbackBySet = i.setFeedbackBySet
                 pumpRatingsBySet = i.pumpRatingsBySet
-                coachNote = i.coachNote; nextSuggestedLoad = i.nextSuggestedLoad; updatedAt = i.updatedAt
+                coachNote = i.coachNote; nextSuggestedLoad = i.nextSuggestedLoad; updatedAt = i.updatedAt; loadSizedAt = i.loadSizedAt
             }
 
             func restore() {
@@ -300,7 +300,7 @@ enum DUPMesoLengthConversion {
                 i.usedRestPauseFlags = usedRestPauseFlags; i.restPausePatternsBySet = restPausePatternsBySet
                 i.dropSetPatternsBySet = dropSetPatternsBySet; i.setFeedbackBySet = setFeedbackBySet
                 i.pumpRatingsBySet = pumpRatingsBySet
-                i.coachNote = coachNote; i.nextSuggestedLoad = nextSuggestedLoad; i.updatedAt = updatedAt
+                i.coachNote = coachNote; i.nextSuggestedLoad = nextSuggestedLoad; i.updatedAt = updatedAt; i.loadSizedAt = loadSizedAt
             }
         }
 
@@ -751,6 +751,7 @@ enum DUPMesoLengthConversion {
         dst.setRolesBySet = tops > 0 ? SessionItem.roles(backOffs: n, tops: tops) : nil
         dst.topRepMin = src.topRepMin; dst.topRepMax = src.topRepMax; dst.topRIR = src.topRIR
         dst.planEdited = false
+        dst.loadSizedAt = nil
         dst.actualReps = []
         dst.actualLoads = []
         dst.actualRIRs = []

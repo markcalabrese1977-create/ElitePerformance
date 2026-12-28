@@ -288,6 +288,7 @@ enum SessionItemEditService {
             item.loadOverrideReasonRaw = nil
             item.nextSuggestedLoad = nil
             item.planEdited = false
+            item.loadSizedAt = seed > 0 ? live.now : nil
             item.coachNote = nil
             item.prescriptionNotes = nil
             item.intensifierNotes = nil
@@ -396,6 +397,7 @@ enum SessionItemEditService {
         let setFeedback: [String], pumpRatings: [Int]
         let logs: [SetLog]
         let isPR: Bool, isCompleted: Bool, planEdited: Bool
+        let loadSizedAt: Date?
         let loadOverrideReasonRaw: String?, nextSuggestedLoad: Double?
         let drafts: Data?
         let coachNote: String?, prescriptionNotes: String?, intensifierNotes: String?
@@ -423,7 +425,7 @@ enum SessionItemEditService {
             dropSetPatterns = i.dropSetPatternsBySet; setFeedback = i.setFeedbackBySet; pumpRatings = i.pumpRatingsBySet
             logs = i.logs
             drafts = i.setDrafts
-            isPR = i.isPR; isCompleted = i.isCompleted; planEdited = i.planEdited
+            isPR = i.isPR; isCompleted = i.isCompleted; planEdited = i.planEdited; loadSizedAt = i.loadSizedAt
             loadOverrideReasonRaw = i.loadOverrideReasonRaw; nextSuggestedLoad = i.nextSuggestedLoad
             coachNote = i.coachNote; prescriptionNotes = i.prescriptionNotes; intensifierNotes = i.intensifierNotes
         }
@@ -436,7 +438,7 @@ enum SessionItemEditService {
             item.dropSetPatternsBySet = dropSetPatterns; item.setFeedbackBySet = setFeedback; item.pumpRatingsBySet = pumpRatings
             item.logs = logs
             item.setDrafts = drafts
-            item.isPR = isPR; item.isCompleted = isCompleted; item.planEdited = planEdited
+            item.isPR = isPR; item.isCompleted = isCompleted; item.planEdited = planEdited; item.loadSizedAt = loadSizedAt
             item.loadOverrideReasonRaw = loadOverrideReasonRaw; item.nextSuggestedLoad = nextSuggestedLoad
             item.coachNote = coachNote; item.prescriptionNotes = prescriptionNotes; item.intensifierNotes = intensifierNotes
             item.targetSets = targetSets; item.targetReps = targetReps; item.targetRIR = targetRIR
@@ -2557,6 +2559,7 @@ extension SessionItemEditService {
         var topRepMin: Int?, topRepMax: Int?, topRIR: Int?
         var coachNote: String?
         var loadEverWritten: Bool?
+        var loadSizedAt: Date?
         var updatedAt: Date?
 
         init(_ i: SessionItem) {
@@ -2568,7 +2571,7 @@ extension SessionItemEditService {
             intensifierRaw = i.intensifierRaw; intensifierNotes = i.intensifierNotes; prescriptionNotes = i.prescriptionNotes
             plannedRepsBySet = i.plannedRepsBySet; plannedLoadsBySet = i.plannedLoadsBySet; plannedRIRsBySet = i.plannedRIRsBySet
             setRolesBySet = i.setRolesBySet; topRepMin = i.topRepMin; topRepMax = i.topRepMax; topRIR = i.topRIR
-            coachNote = i.coachNote; loadEverWritten = i.loadEverWritten; updatedAt = i.updatedAt
+            coachNote = i.coachNote; loadEverWritten = i.loadEverWritten; loadSizedAt = i.loadSizedAt; updatedAt = i.updatedAt
         }
 
         func restore(_ i: SessionItem) {
@@ -2581,7 +2584,7 @@ extension SessionItemEditService {
             i.intensifierRaw = intensifierRaw; i.intensifierNotes = intensifierNotes; i.prescriptionNotes = prescriptionNotes
             i.plannedRepsBySet = plannedRepsBySet; i.plannedLoadsBySet = plannedLoadsBySet; i.plannedRIRsBySet = plannedRIRsBySet
             i.setRolesBySet = setRolesBySet; i.topRepMin = topRepMin; i.topRepMax = topRepMax; i.topRIR = topRIR
-            i.coachNote = coachNote; i.loadEverWritten = loadEverWritten; i.updatedAt = updatedAt
+            i.coachNote = coachNote; i.loadEverWritten = loadEverWritten; i.loadSizedAt = loadSizedAt; i.updatedAt = updatedAt
         }
     }
 

@@ -4776,6 +4776,93 @@ final class SwapLoadFieldTests: XCTestCase {
         XCTAssertEqual(item.suggestedLoad, anchor)
     }
 
+    // MARK: - A sized load stands through the launch refresh
+
+    private struct SizedCase {
+        let name: String, lift: String, reps: Int, rir: Int, band: ClosedRange<Int>, wave: String?
+        let load: Double, histReps: [Int], histRIRs: [Int]
+    }
+
+    /// The five swaps the launch refresh overwrote on the lifters' data, in shape: the lift was last trained on another day of the block.
+    private var sizedCases: [SizedCase] {
+        [SizedCase(name: "row 6@2", lift: "seated_cable_row", reps: 6, rir: 2, band: 6...8, wave: "a", load: 87, histReps: [12, 12, 12], histRIRs: [2, 2, 1]),
+         SizedCase(name: "bench 8@2", lift: "close_grip_bench_press", reps: 8, rir: 2, band: 8...12, wave: "b", load: 286, histReps: [7, 6, 5], histRIRs: [1, 2, 2]),
+         SizedCase(name: "row 10@2", lift: "seated_cable_row", reps: 10, rir: 2, band: 10...12, wave: "b", load: 87, histReps: [12, 12, 12], histRIRs: [2, 2, 1]),
+         SizedCase(name: "split squat 12@0", lift: "bulgarian_split_squat", reps: 12, rir: 0, band: 12...15, wave: nil, load: 22.5, histReps: [10, 10, 10], histRIRs: [2, 2, 1]),
+         SizedCase(name: "pull 10@0", lift: "pulldown_normal_grip", reps: 10, rir: 0, band: 10...12, wave: nil, load: 25, histReps: [12, 12, 12], histRIRs: [1, 1, 1])]
+    }
+
+    private struct Sized {
+        let ctx: ModelContext, meso: MesoBlock, session: Session, item: SessionItem, load: Double
+    }
+
+    private func sized(_ c: SizedCase) throws -> Sized {
+        let (ctx, session, item) = try makeSession(historyLift: nil)
+        let meso = MesoBlock(createdAt: Calendar.current.date(byAdding: .day, value: -60, to: Date())!, name: "Block", startDate: Date(), status: .active)
+        ctx.insert(meso)
+        item.targetReps = c.reps; item.targetRIR = c.rir; item.repMin = c.band.lowerBound; item.repMax = c.band.upperBound; item.waveRaw = c.wave
+        session.meso = meso; meso.sessions.append(session)
+        try past(c.lift, daysAgo: 2, loads: [c.load, c.load, c.load], reps: c.histReps, rirs: c.histRIRs, wave: c.wave, in: ctx)
+        let history = try XCTUnwrap(try ctx.fetch(FetchDescriptor<Session>()).first { $0.status == .completed })
+        history.meso = meso; meso.sessions.append(history)
+        try ctx.save()
+        _ = try swapped(session, to: c.lift, ctx)
+        return Sized(ctx: ctx, meso: meso, session: session, item: item, load: item.suggestedLoad)
+    }
+
+    func test_launchRefresh_leavesTheSwapsLoad_inTheFiveCases() throws {
+        for c in sizedCases {
+            let s = try sized(c)
+            XCTAssertGreaterThan(s.load, 0, c.name)
+            XCTAssertNotNil(s.item.loadSizedAt, c.name)
+            SessionScreenViewModel(session: s.session).persist(using: s.ctx)     // opened and saved again after a restart
+            XCTAssertNotNil(s.item.loadSizedAt, "\(c.name): a save with nothing changed keeps it")
+            _ = PlaceholderRefresh.run(in: s.ctx, writesNoteWhenLoadIsUnchanged: false)
+            XCTAssertEqual(s.item.suggestedLoad, s.load, c.name)
+        }
+    }
+
+    func test_launchRefresh_updatesASwappedLoad_onceTheLiftWasPerformedSince() throws {
+        let c = sizedCases[1]
+        let s = try sized(c)
+        let item = SessionItem(order: 1, exerciseId: c.lift, targetReps: 8, targetSets: 3, targetRIR: 2, suggestedLoad: 150, waveRaw: c.wave)
+        item.plannedLoadsBySet = [150, 150, 150]; item.actualLoads = [150, 150, 150]; item.actualReps = [8, 8, 8]; item.actualRIRs = [2, 2, 2]
+        let later = Session(date: Date(), status: .completed, weekIndex: 1, dayLabel: "Lower B", items: [item])
+        later.completedAt = Date().addingTimeInterval(60)
+        s.ctx.insert(later); later.meso = s.meso; s.meso.sessions.append(later)
+        try s.ctx.save()
+        _ = PlaceholderRefresh.run(in: s.ctx, writesNoteWhenLoadIsUnchanged: false)
+        XCTAssertNotEqual(s.item.suggestedLoad, s.load)
+        XCTAssertNil(s.item.loadSizedAt, "the refresh's own write ends the swap's claim")
+    }
+
+    func test_carryForward_writesOverASwappedLoad_andClearsTheDate() throws {
+        let s = try sized(sizedCases[1])
+        let source = SessionItem(order: 1, exerciseId: "close_grip_bench_press", targetReps: 8, targetSets: 3, targetRIR: 2, suggestedLoad: 150, waveRaw: "b")
+        source.plannedLoadsBySet = [150, 150, 150]; source.actualLoads = [150, 150, 150]; source.actualReps = [8, 8, 8]; source.actualRIRs = [2, 2, 2]
+        source.isCompleted = true
+        let done = Session(date: Date(), status: .completed, weekIndex: 1, dayLabel: "Upper A", items: [source])
+        done.completedAt = Date()
+        s.ctx.insert(done); done.meso = s.meso; s.meso.sessions.append(done)
+        try s.ctx.save()
+        PlanMemoryEngine(context: s.ctx).carryForwardPlans(from: done)
+        XCTAssertNotEqual(s.item.suggestedLoad, s.load, "carry-forward writes as before")
+        XCTAssertNil(s.item.loadSizedAt)
+    }
+
+    func test_handEdit_clearsTheSwapsDate() throws {
+        let s = try sized(sizedCases[0])
+        PlanStepperEdits.setPlannedReps(s.item, at: 0, to: 7)
+        XCTAssertNil(s.item.loadSizedAt, "any hand edit, not only of a load")
+    }
+
+    func test_swap_toABodyweightLift_recordsNoDate() throws {
+        let (ctx, session, item) = try makeSession(historyLift: nil)
+        item.loadSizedAt = Date()
+        _ = try swapped(session, to: "push_up", ctx)
+        XCTAssertNil(item.loadSizedAt)
+    }
+
     private func addTopSet(to item: SessionItem) {
         item.setRolesBySet = ["", "", "", "top"]; item.topRepMin = 3; item.topRepMax = 5; item.topRIR = 1
         item.plannedLoadsBySet = [100, 100, 100, 120]; item.plannedRepsBySet = [8, 8, 8, 3]; item.plannedRIRsBySet = [2, 2, 2, 1]

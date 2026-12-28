@@ -2416,6 +2416,9 @@ final class SessionScreenViewModel: ObservableObject {
         return logged == 0 ? nil : SwapConfirmText.message(logged: logged, name: exercises[index].name)
     }
 
+    /// Items a swap has just sized, until the save that writes their load.
+    private var sizedByASwap: [PersistentIdentifier: Date] = [:]
+
     func swapExercise(at index: Int, with catalogExercise: CatalogExercise, context: ModelContext) {
         guard exercises.indices.contains(index) else { return }
         
@@ -2454,10 +2457,12 @@ final class SessionScreenViewModel: ObservableObject {
         exercise.prescriptionNotes = nil
         exercise.intensifierNotes = nil
 
+        var sizedAt: Date?
         // The new lift's loads (`ReLift`): the slot's reps, RIR, roles and bands stay. A row with nothing to size it stays empty.
         // persist() writes them to the item's planned arrays and suggestedLoad.
         if let item = Self.sessionItem(for: exercise, in: session) {
             let loads = ReLift.loads(to: catalogExercise.id, for: item, in: session, context: context, now: Self.clock())
+            if loads.backOff != nil { sizedAt = Self.clock() }
             for i in exercise.sets.indices {
                 let load = loads.load(isTop: exercise.sets[i].isTop)
                 guard load > 0 else { continue }
@@ -2482,6 +2487,8 @@ final class SessionScreenViewModel: ObservableObject {
             item.intensifierNotes = nil
             item.setDrafts = nil
             item.planEdited = false      // the edits were to the old lift's plan
+            item.loadSizedAt = nil       // the old lift's; persist() records the new one once the load is written
+            sizedByASwap[item.persistentModelID] = sizedAt
         }
     }
 
@@ -2737,6 +2744,8 @@ final class SessionScreenViewModel: ObservableObject {
                     }
 
             let fingerprint = item.writeFingerprint()
+            // Declared first so it runs after the stamp, which would clear it: the swap's own write is what the date records.
+            defer { if let at = sizedByASwap.removeValue(forKey: item.persistentModelID) { item.loadSizedAt = at } }
             defer { item.stampIfChanged(since: fingerprint) }
 
             // Sync basic exercise info (including swaps)
