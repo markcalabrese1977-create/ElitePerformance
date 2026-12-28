@@ -94,6 +94,15 @@ enum AddedSessionRepeat {
                 let judged = LoadBaseGrid.snap(used, base: UserProfile.loadBase(for: from.exerciseId, profile: inputs.profile), step: grid, unit: inputs.unit)
                 return abs(load - judged) > 0.001 ? load : nil
             }
+            // Nor does a lift the coach names as at its max: it would otherwise be handed the part of a step up to the max.
+            if let cap = CoachingEngine.LoadCap.resolve(for: from, in: source, allSessions: all, profile: inputs.profile,
+                                                        customExercises: inputs.customExercises),
+               let read = CoachingEngine.recommend(
+                for: from, minLoadIncrement: step, unit: inputs.unit, carryForwardTarget: .exists,
+                priorExposureWasRIRHold: CoachingEngine.priorExposureWasRIRHold(for: from, in: source, allSessions: all, policy: .shipped),
+                ratingsUninformative: CoachingEngine.lifterRatingsUninformative(asOf: source, allSessions: all, policy: .shipped),
+                loadCap: cap, loadBase: UserProfile.loadBase(for: from.exerciseId, profile: inputs.profile)),
+               read.message.contains(cap.message(streakHint: false, unit: inputs.unit)) { continue }
             let load = moved(engine.propagationDecision(
                 sourceItem: from, targetItem: item, session: source, allSessions: all, activeMesoIDs: inputs.activeMesoIDs, loadIncrement: step,
                 bodyWeight: inputs.bodyWeight, customExercises: inputs.customExercises, progressionEnabled: inputs.progressionEnabled,

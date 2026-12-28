@@ -251,11 +251,15 @@ final class RepeatTakesThePlanOfTheSourceTests: SkipSessionTestCase {
 @MainActor
 final class RepeatKeepsTheLoadUsedTests: SkipSessionTestCase {
     /// "Athletic" logged 3 x `reps` at 100, then the same lift done later on a program day at 110. Repeat makes the next Athletic.
-    private func repeated(reps: Int, fixedLoad: Bool) throws -> SessionItem {
+    private func repeated(reps: Int, fixedLoad: Bool, maxLoad: Double? = nil, laterDay: Bool = true) throws -> SessionItem {
         let ctx = try context(), b = block(ctx)
         session(ctx, b, at(12, 11), item()).programIndex = 1
-        if fixedLoad { let p = UserProfile(); p.exemptExerciseIds = ["bench_press"]; ctx.insert(p) }
-        for (date, label, load) in [(at(12, 14, 9), "Athletic", 100.0), (at(12, 16, 9), "Upper B", 110.0)] {
+        if fixedLoad || maxLoad != nil {
+            let p = UserProfile(); ctx.insert(p)
+            if fixedLoad { p.exemptExerciseIds = ["bench_press"] }
+            if let maxLoad { p.maxLoadByExercise = ["bench_press": maxLoad] }
+        }
+        for (date, label, load) in [(at(12, 14, 9), "Athletic", 100.0), (at(12, 16, 9), "Upper B", 110.0)] where laterDay || label == "Athletic" {
             let i = item(load); done(i, reps: reps, load: load)
             let s = session(ctx, b, date, label: label, i, status: .completed); s.completedAt = date
             if label == "Upper B" { s.programIndex = 2 }
@@ -268,6 +272,11 @@ final class RepeatKeepsTheLoadUsedTests: SkipSessionTestCase {
     func test_aFixedLoadLiftCopiesTheLoadUsed() throws {
         let n = try repeated(reps: 8, fixedLoad: true)
         XCTAssertEqual(n.suggestedLoad, 110); XCTAssertEqual(n.plannedLoadsBySet, [110, 110, 110])
+    }
+
+    func test_aCappedLiftCopiesTheLoadUsed_notThePartOfAStepUpToItsMax() throws {
+        let n = try repeated(reps: 8, fixedLoad: false, maxLoad: 101, laterDay: false)
+        XCTAssertEqual(n.suggestedLoad, 100); XCTAssertEqual(n.plannedLoadsBySet, [100, 100, 100])
     }
 
     func test_aHeldLiftCopiesTheLoadUsed() throws {
