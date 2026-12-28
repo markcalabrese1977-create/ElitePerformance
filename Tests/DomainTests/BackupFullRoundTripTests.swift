@@ -8124,3 +8124,58 @@ final class LoadSizedAtBackupTests: XCTestCase {
         XCTAssertEqual(try export(c), first)
     }
 }
+
+// MARK: - The heart-rate completeness fields
+
+extension BackupFullRoundTripTests {
+    private static let completenessKeys = ["hkGraphComplete", "hkRecoveryComplete"]
+
+    /// The populated store with its sessions covering every state of the two fields.
+    private func storeWithEveryState() throws -> ModelContext {
+        let ctx = ModelContext(try BackupTestSupport.makeContainer())
+        try PopulatedStoreBuilder.build(in: ctx)
+        let sessions = try ctx.fetch(FetchDescriptor<Session>(sortBy: [SortDescriptor(\.date)]))
+        XCTAssertGreaterThanOrEqual(sessions.count, 2)
+        for s in sessions { s.hkGraphComplete = nil; s.hkRecoveryComplete = nil }
+        sessions[0].hkGraphComplete = true; sessions[0].hkRecoveryComplete = false
+        try ctx.save()
+        return ctx
+    }
+
+    private func states(_ ctx: ModelContext) throws -> [String] {
+        try ctx.fetch(FetchDescriptor<Session>(sortBy: [SortDescriptor(\.date)]))
+            .map { "\(String(describing: $0.hkGraphComplete)) \(String(describing: $0.hkRecoveryComplete))" }
+    }
+
+    func test_theCompletenessFields_surviveExportRestoreExport() throws {
+        let source = try storeWithEveryState()
+        let first = try BackupTestSupport.exportJSON(source)
+        let fresh = try BackupTestSupport.makeContainer()
+        try BackupTestSupport.restore(from: source, into: fresh)
+        let second = try BackupTestSupport.exportJSON(ModelContext(fresh))
+        XCTAssertEqual(try Self.canonical(second), try Self.canonical(first), Self.firstDifference(first, second))
+        XCTAssertEqual(try states(ModelContext(fresh)), try states(source))
+        XCTAssertEqual(try states(ModelContext(fresh)).first, "Optional(true) Optional(false)")
+    }
+
+    func test_aBackupWithoutTheCompletenessKeys_restoresCleanly() throws {
+        let source = try storeWithEveryState()
+        let url = try BackupSnapshotExporter.exportFullBackupJSON(modelContext: source, fileName: "no-completeness-\(UUID().uuidString).json").url
+        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+        var root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        var removed = 0
+        root["sessions"] = try XCTUnwrap(root["sessions"] as? [[String: Any]]).map { session in
+            var s = session
+            for key in Self.completenessKeys where s.removeValue(forKey: key) != nil { removed += 1 }
+            return s
+        }
+        XCTAssertEqual(removed, 2, "the two that were set were written")
+        try JSONSerialization.data(withJSONObject: root).write(to: url)
+
+        let fresh = try BackupTestSupport.makeContainer()
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: url, modelContainer: fresh, applyingDeviceSideEffects: false)
+        let restored = ModelContext(fresh)
+        XCTAssertEqual(try restored.fetchCount(FetchDescriptor<Session>()), try source.fetchCount(FetchDescriptor<Session>()))
+        XCTAssertTrue(try states(restored).allSatisfy { $0 == "nil nil" })
+    }
+}
