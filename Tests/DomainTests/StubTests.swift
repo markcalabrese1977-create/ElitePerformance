@@ -6283,3 +6283,62 @@ final class ProgramWeekOrderTests: XCTestCase {
         XCTAssertEqual(ProgramWeekOrder.rows([noIndex, second, first, earlier]).map(\.dayLabel), ["Earlier", "First", "Second", "Extra"])
     }
 }
+
+// MARK: - Plan rows: reading an item as rows and writing it back changes nothing
+
+@MainActor
+final class PlanRowTests: XCTestCase {
+    func test_readThenWrite_keepsEveryArray_whateverItsLength() {
+        let cases: [(loads: [Double], reps: [Int], rirs: [Int], roles: [String]?)] = [
+            ([100, 100, 100, 0], [8, 8, 8, 0], [2, 2, 2, 0], nil),
+            ([410, 410], [10, 10, 0, 0], [3, 3, 0, 0], nil),
+            ([12.5, 12.5, 12.5, 0], [10, 10, 10], [2, 2, 2, 2], nil),
+            ([], [], [], []),
+            ([100, 100, 120], [8, 8, 4], [2, 2, 1], ["", "", "top"]),
+            ([100, 100, 100, 100], [8, 8], [], ["", ""]),
+        ]
+        for c in cases {
+            let item = SessionItem(order: 1, exerciseId: "bench_press", targetReps: 8, targetSets: 3, targetRIR: 2, suggestedLoad: 100,
+                                   plannedRepsBySet: c.reps, plannedLoadsBySet: c.loads, plannedRIRsBySet: c.rirs)
+            item.setRolesBySet = c.roles
+            PlanRows(item).write(to: item)
+            XCTAssertEqual(item.plannedLoadsBySet, c.loads)
+            XCTAssertEqual(item.plannedRepsBySet, c.reps)
+            XCTAssertEqual(item.plannedRIRsBySet, c.rirs)
+            XCTAssertEqual(item.setRolesBySet, c.roles)
+        }
+    }
+
+    /// Every item of both lifters' backups: the export before and after is the same.
+    func test_readThenWrite_everyItemOfBothBackups_leavesTheExportIdentical() throws {
+        let env = ProcessInfo.processInfo.environment
+        let paths = [env["EP_RB_MARK"], env["EP_RB_ANGELA"]].compactMap { $0 }
+        guard paths.count == 2 else { throw XCTSkip("set TEST_RUNNER_EP_RB_MARK and TEST_RUNNER_EP_RB_ANGELA") }
+        for path in paths {
+            let container = try BackupTestSupport.makeContainer()
+            _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: container)
+            let ctx = ModelContext(container)
+            func export() throws -> Data {
+                let url = try BackupSnapshotExporter.exportFullBackupJSON(modelContext: ctx).url
+                var object = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+                object["exportedAt"] = nil
+                return try JSONSerialization.data(withJSONObject: Self.ordered(object), options: [.sortedKeys])
+            }
+            let before = try export()
+            let items = try ctx.fetch(FetchDescriptor<SessionItem>())
+            XCTAssertFalse(items.isEmpty)
+            for item in items { PlanRows(item).write(to: item) }
+            try ctx.save()
+            XCTAssertEqual(try export(), before, "\(path): \(items.count) items")
+        }
+    }
+
+    /// Arrays of records in id order: the export does not promise one.
+    private static func ordered(_ value: Any) -> Any {
+        if let object = value as? [String: Any] { return object.mapValues(ordered) }
+        guard let array = value as? [Any] else { return value }
+        let mapped = array.map(ordered)
+        guard let records = mapped as? [[String: Any]], records.allSatisfy({ $0["id"] is String }) else { return mapped }
+        return records.sorted { ($0["id"] as! String) < ($1["id"] as! String) }
+    }
+}
