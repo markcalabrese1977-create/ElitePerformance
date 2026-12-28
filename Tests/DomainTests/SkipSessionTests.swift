@@ -799,7 +799,7 @@ final class ProgramTabKeepsRowsPastTheCountTests: SkipSessionTestCase {
         let (i, ctx, s) = try stored()
         try change(i, ctx, s) { $0.setDelta = -1 }
         XCTAssertEqual(i.targetSets, 2)
-        XCTAssertEqual(i.plannedRepsBySet, [8, 8, 8, 11]); XCTAssertEqual(i.plannedLoadsBySet, [100, 100, 100, 90])
+        XCTAssertEqual(i.plannedRepsBySet, [8, 8, 0, 11]); XCTAssertEqual(i.plannedLoadsBySet, [100, 100, 0, 90])
     }
 
     func test_theRIRStepper_writesTheSetsAndKeepsTheFourth() throws {

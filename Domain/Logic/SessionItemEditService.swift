@@ -411,7 +411,7 @@ enum SessionItemEditService {
 
         func keepRowsPastTheEdit() {
             let tops = (roles ?? []).filter { $0 == SessionItem.topRole }.count
-            item.keepPlannedRows(loads: plannedLoads, reps: plannedReps, rirs: plannedRIRs, past: tops > 0 ? targetSets + tops : 0)
+            item.keepPlannedRows(loads: plannedLoads, reps: plannedReps, rirs: plannedRIRs, past: targetSets + tops)
         }
 
         init(_ i: SessionItem) {
