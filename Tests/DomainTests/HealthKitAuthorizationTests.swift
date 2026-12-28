@@ -766,3 +766,40 @@ final class HealthKitMeasuredSeriesTests: XCTestCase {
         XCTAssertEqual(s.hkTotalCalories, 22)
     }
 }
+
+// MARK: - The re-read while the app is open
+
+final class HealthKitRereadScheduleTests: XCTestCase {
+    private let end = Date(timeIntervalSince1970: 1_790_000_000)
+
+    private func date(completed: Double = 14, workoutEnd: Double? = 0, graph: Bool? = false, recovery: Bool? = false, now: Double) -> Double? {
+        HealthKitWorkoutSummarySyncService.rereadDate(
+            completedAt: end.addingTimeInterval(completed), workoutEnd: workoutEnd.map { end.addingTimeInterval($0) },
+            graphComplete: graph, recoveryComplete: recovery, now: end.addingTimeInterval(now))?.timeIntervalSince(end)
+    }
+
+    func test_aJustCompletedSessionIsReadAgainAtTheWindowsEndPlusTenSeconds() {
+        XCTAssertEqual(date(now: 14), 130)
+        XCTAssertEqual(date(now: 129), 130, "asked again on return to the foreground")
+        XCTAssertEqual(date(completed: -9, now: 0), 130, "completed before the workout ended")
+        XCTAssertEqual(date(graph: true, now: 14), 130, "recovery still incomplete")
+        XCTAssertEqual(date(recovery: true, now: 14), 130, "graph still incomplete")
+        XCTAssertEqual(date(graph: nil, recovery: nil, now: 14), 130, "nothing recorded yet")
+    }
+
+    func test_nothingIsScheduled_onceThePassedMomentOrBothSeriesAreComplete_orWithoutAWorkout() {
+        XCTAssertNil(date(now: 130), "the moment is now: the foreground refresh reads it")
+        XCTAssertNil(date(now: 3600))
+        XCTAssertNil(date(graph: true, recovery: true, now: 14))
+        XCTAssertNil(date(workoutEnd: nil, now: 14))
+        XCTAssertNil(date(completed: -49 * 3600, now: 14), "completed more than two days ago")
+        XCTAssertNil(HealthKitWorkoutSummarySyncService.rereadDate(completedAt: nil, workoutEnd: end, graphComplete: nil,
+                                                                   recoveryComplete: nil, now: end))
+    }
+
+    /// Structure: completing a session and coming to the foreground both ask for it.
+    func test_completionAndForegroundScheduleTheReread() throws {
+        XCTAssertTrue(try HealthKitSource.text("Features/Session/SessionView.swift").contains("scheduleReread(of: session, in: context)"))
+        XCTAssertTrue(try HealthKitSource.text("App/ContentView.swift").contains("scheduleRereads(in: modelContext)"))
+    }
+}

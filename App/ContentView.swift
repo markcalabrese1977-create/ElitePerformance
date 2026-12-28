@@ -87,6 +87,7 @@ struct ContentView: View {
         Task { @MainActor in
             await HealthKitWorkoutSummarySyncService.retryRecentUnlinked(in: modelContext)
             await HealthKitWorkoutSummarySyncService.refreshRecentLinked(in: modelContext)
+            HealthKitWorkoutSummarySyncService.scheduleRereads(in: modelContext)
         }
     }
 

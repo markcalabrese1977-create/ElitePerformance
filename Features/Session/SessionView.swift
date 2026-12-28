@@ -3228,6 +3228,7 @@ final class SessionScreenViewModel: ObservableObject {
         Task { @MainActor in
             await HealthKitWorkoutSummarySyncService
                 .syncForCompletedSession(session, in: context)
+            HealthKitWorkoutSummarySyncService.scheduleReread(of: session, in: context)
         }
         // ✅ Project mechanical load for HealthDashboard (idempotent day-total).
         MechanicalLoadProjector.projectDay(session.completedAt ?? session.date, in: context)

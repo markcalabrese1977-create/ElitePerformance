@@ -371,6 +371,46 @@ enum HealthKitWorkoutSummarySyncService {
         }
     }
 
+    // MARK: - The re-read while the app is open
+
+    /// How long after the window's end the app looks once more.
+    static let rereadMargin: TimeInterval = 10
+
+    /// When to read a session's heart rate again while the app is open: the window after its workout, plus the margin. nil when
+    /// that moment has passed (opening the app reads it then), when both series are complete, or with no completion or linked
+    /// workout, or a completion older than `recentAge`.
+    static func rereadDate(completedAt: Date?, workoutEnd: Date?, graphComplete: Bool?, recoveryComplete: Bool?, now: Date) -> Date? {
+        guard let completedAt, let workoutEnd, completedAt >= now.addingTimeInterval(-recentAge),
+              graphComplete != true || recoveryComplete != true else { return nil }
+        let due = workoutEnd.addingTimeInterval(recoveryLength + rereadMargin)
+        return due > now ? due : nil
+    }
+
+    @MainActor private static var rereads: [PersistentIdentifier: Task<Void, Never>] = [:]
+
+    /// One pending re-read per session: asking again replaces it.
+    @MainActor
+    static func scheduleReread(of session: Session, in context: ModelContext) {
+        let id = session.persistentModelID, now = Date()
+        rereads.removeValue(forKey: id)?.cancel()
+        guard let due = rereadDate(completedAt: session.completedAt, workoutEnd: session.hkWorkoutEnd,
+                                   graphComplete: session.hkGraphComplete, recoveryComplete: session.hkRecoveryComplete, now: now) else { return }
+        rereads[id] = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: UInt64(due.timeIntervalSince(now) * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            rereads[id] = nil
+            // Fetched again: the session may have been deleted or restored over while waiting.
+            guard let current = recentlyCompleted(in: context, now: Date()).first(where: { $0.persistentModelID == id }) else { return }
+            await refreshLinked(current, in: context)
+        }
+    }
+
+    /// Run when the app comes to the foreground.
+    @MainActor
+    static func scheduleRereads(in context: ModelContext) {
+        for session in recentlyCompleted(in: context, now: Date()) { scheduleReread(of: session, in: context) }
+    }
+
     private static func fetchWorkout(id: UUID) async throws -> HKWorkout? {
         try await withCheckedThrowingContinuation { continuation in
             let query = HKSampleQuery(sampleType: HKObjectType.workoutType(), predicate: HKQuery.predicateForObject(with: id),
