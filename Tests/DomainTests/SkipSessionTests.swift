@@ -947,3 +947,38 @@ final class SaveAddsNoBlankElementTests: SkipSessionTestCase {
         XCTAssertEqual(i.plannedRepsBySet, [8, 8, 8, 0, 11])
     }
 }
+
+// MARK: - An added exercise stores a rep band
+
+@MainActor
+final class AddExerciseStoresARepBandTests: SkipSessionTestCase {
+    /// Adds a leg extension from the Program tab or the session screen and returns the new item.
+    private func add(to s: Session, onProgramTab: Bool, _ ctx: ModelContext) throws -> SessionItem {
+        let lift = try XCTUnwrap(ExerciseCatalog.all.first { $0.id == "leg_extension" })
+        if onProgramTab { ProgramDayDetailView.attachExercise(lift, to: s, context: ctx) }
+        else { SessionScreenViewModel(session: s).addExercise(lift, context: ctx) }
+        return try XCTUnwrap(s.items.first { $0.exerciseId == "leg_extension" })
+    }
+
+    func test_withNothingToCopy_theRulebookBandIsStored() throws {
+        for onProgramTab in [false, true] {
+            let ctx = try context(), s = session(ctx, block(ctx), at(12, 18, 5), item())
+            try ctx.save(); pin(at(12, 18, 18))
+            let i = try add(to: s, onProgramTab: onProgramTab, ctx)
+            let band = RepRangeRulebook.range(forExerciseId: "leg_extension")
+            XCTAssertEqual([i.repMin, i.repMax], [band.min, band.max], "Program tab: \(onProgramTab)")
+        }
+    }
+
+    func test_aBandCopiedFromTheSameWave_isKept() throws {
+        for onProgramTab in [false, true] {
+            let ctx = try context(), b = block(ctx)
+            let earlier = item(id: "leg_extension", wave: "b"); earlier.repMin = 6; earlier.repMax = 9
+            session(ctx, b, at(12, 11, 5), earlier, status: .completed)
+            let s = session(ctx, b, at(12, 18, 5), week: 2, item(wave: "b"))
+            try ctx.save(); pin(at(12, 18, 18))
+            let i = try add(to: s, onProgramTab: onProgramTab, ctx)
+            XCTAssertEqual([i.repMin, i.repMax], [6, 9], "Program tab: \(onProgramTab)")
+        }
+    }
+}

@@ -2571,6 +2571,7 @@ final class SessionScreenViewModel: ObservableObject {
             let allSessions = (try? context.fetch(FetchDescriptor<Session>())) ?? []
             WaveSlotRestore.restore(newItem, in: session, allSessions: allSessions, entry: "Today")
         }
+        newItem.storeRepBandIfNone()
 
         // Attach to session + persist
         session.items.append(newItem)

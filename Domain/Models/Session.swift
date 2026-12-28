@@ -749,6 +749,14 @@ extension SessionItem {
         a.append(value)
     }
 
+    /// A new item with no rep band to copy stores the one the session screen would show for the lift, so the coach reads that
+    /// range and not one derived from the planned rows.
+    func storeRepBandIfNone() {
+        guard repMin == nil || repMax == nil else { return }
+        let range = RepRangeRulebook.range(forExerciseId: exerciseId, exerciseName: exerciseNameSnapshot)
+        repMin = range.min; repMax = range.max
+    }
+
     /// Every per-row array reaches row `index`, blank where nothing was entered: a skipped set has its row in all of them.
     /// A longer array is left as it is.
     func reachRow(_ index: Int) {
