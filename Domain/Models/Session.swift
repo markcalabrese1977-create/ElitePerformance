@@ -705,6 +705,19 @@ extension SessionItem {
         plannedRIRsBySet = grow(plannedRIRsBySet)
     }
 
+    /// Puts back what the planned rows stored beyond what an edit owns: past the rows it wrote, and past `owned` (the whole
+    /// layout an item with a top set had). `loads`, `reps` and `rirs` are the arrays as they were before the edit.
+    func keepPlannedRows(loads: [Double], reps: [Int], rirs: [Int], past owned: Int) {
+        func keeping<T: Equatable>(_ new: [T], of stored: [T], blank: T) -> [T] {
+            let start = max(new.count, owned)
+            guard stored.count > start, stored[start...].contains(where: { $0 != blank }) else { return new }   // padding alone is not a value
+            return new + Array(repeating: blank, count: start - new.count) + stored[start...]
+        }
+        plannedLoadsBySet = keeping(plannedLoadsBySet, of: loads, blank: 0)
+        plannedRepsBySet = keeping(plannedRepsBySet, of: reps, blank: 0)
+        plannedRIRsBySet = keeping(plannedRIRsBySet, of: rirs, blank: 0)
+    }
+
     /// The base prescription follows its planned rows, never one of them: for reps, RIR and load separately, when every planned back-off
     /// row holds the same value the base takes it; otherwise the base is left as it is. A stored 0 is an unset row, so it agrees with
     /// nothing. A bodyweight lift has no load base to follow. The one rule for a save of the session screen and for the per-set editors.

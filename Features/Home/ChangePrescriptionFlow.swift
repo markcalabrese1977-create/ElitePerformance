@@ -25,6 +25,8 @@ enum PlanStepperEdits {
         defer { item.stampIfChanged(since: fingerprint) }
         item.planEdited = true
         let old = item.targetSets
+        let loads = item.plannedLoadsBySet, reps = item.plannedRepsBySet, rirs = item.plannedRIRsBySet
+        defer { item.keepPlannedRows(loads: loads, reps: reps, rirs: rirs, past: item.topCount > 0 ? old + item.topCount : 0) }
         if item.hasTopSet {
             item.resizeBackOffs(to: value)   // the top tail and the roles move with the back-off count
         } else {

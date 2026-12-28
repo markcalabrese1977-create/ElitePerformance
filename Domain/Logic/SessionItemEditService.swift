@@ -409,6 +409,11 @@ enum SessionItemEditService {
         let roles: [String]?, topRepMin: Int?, topRepMax: Int?, topRIR: Int?
         let prescribedSets: Int?
 
+        func keepRowsPastTheEdit() {
+            let tops = (roles ?? []).filter { $0 == SessionItem.topRole }.count
+            item.keepPlannedRows(loads: plannedLoads, reps: plannedReps, rirs: plannedRIRs, past: tops > 0 ? targetSets + tops : 0)
+        }
+
         init(_ i: SessionItem) {
             item = i
             prescribedSets = i.prescribedSets
@@ -867,6 +872,8 @@ extension SessionItemEditService {
             abandon()
             throw ReplaceError.verificationFailed(problems)
         }
+        // The new prescription is verified; what each item stored past it goes back where it was.
+        for point in restorePoints { point.keepRowsPastTheEdit() }
         do {
             if hooks.forceSaveFailure { throw ForcedSaveFailure() }
             try context.save()

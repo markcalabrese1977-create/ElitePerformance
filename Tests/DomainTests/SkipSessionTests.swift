@@ -756,6 +756,52 @@ final class ProgramTabKeepsRowsPastTheCountTests: SkipSessionTestCase {
         XCTAssertEqual(i.plannedRIRsBySet, [1, 1, 1, 3])
     }
 
+    func test_aLoadEditOnEveryBackOffRow_movesTheBase_andKeepsTheFourth() throws {
+        let (i, _, _) = try stored()
+        for k in 0..<3 { onProgramTab(i) { PlanStepperEdits.setPlannedLoad(i, at: k, to: 105) } }
+        XCTAssertEqual(i.suggestedLoad, 105)
+        XCTAssertEqual(i.plannedLoadsBySet, [105, 105, 105, 90])
+        XCTAssertEqual(i.plannedRepsBySet, [8, 8, 8, 11]); XCTAssertEqual(i.plannedRIRsBySet, [2, 2, 2, 3])
+    }
+
+    func test_theWorkSetsStepper_keepsTheRowsPastTheCount() throws {
+        let (i, _, _) = try stored()
+        onProgramTab(i) { PlanStepperEdits.setSets(i, to: 2) }
+        XCTAssertEqual(i.plannedRepsBySet, [8, 8, 8, 11]); XCTAssertEqual(i.plannedLoadsBySet, [100, 100, 100, 90])
+        XCTAssertEqual(i.plannedRIRsBySet, [2, 2, 2, 3])
+    }
+
+    func test_theWorkSetsStepper_onATopSetItem_keepsTheRowPastItsLayout() throws {
+        let (i, _, _) = try stored()
+        i.plannedRepsBySet = [8, 8, 8, 5, 11]; i.plannedLoadsBySet = [100, 100, 100, 120, 90]; i.plannedRIRsBySet = [2, 2, 2, 1, 3]
+        i.setRolesBySet = SessionItem.roles(backOffs: 3, tops: 1)
+        onProgramTab(i) { PlanStepperEdits.setSets(i, to: 2) }
+        XCTAssertEqual(i.plannedRepsBySet, [8, 8, 5, 0, 11]); XCTAssertEqual(i.plannedLoadsBySet, [100, 100, 120, 0, 90])
+        XCTAssertEqual(i.plannedRIRsBySet, [2, 2, 1, 0, 3])
+    }
+
+    /// Change prescription, applied as the sheet does it.
+    private func change(_ i: SessionItem, _ ctx: ModelContext, _ s: Session, _ edit: (inout ChangePrescriptionModel) -> Void) throws {
+        var model = ChangePrescriptionModel(session: s, item: i, context: ctx, scope: .thisSession, now: at(12, 18, 18))
+        edit(&model)
+        let plan = try XCTUnwrap(model.plan())
+        try onProgramTab(i) { _ = try model.apply(plan).get() }
+    }
+
+    func test_changePrescription_repsAndRIR_keepTheFourth() throws {
+        let (i, ctx, s) = try stored()
+        try change(i, ctx, s) { $0.changeReps = true; $0.repLow = 10; $0.repHigh = 12; $0.changeRIR = true; $0.rirLow = 1; $0.rirHigh = 1 }
+        XCTAssertEqual(i.plannedRepsBySet, [10, 10, 10, 11]); XCTAssertEqual(i.plannedRIRsBySet, [1, 1, 1, 3])
+        XCTAssertEqual(i.plannedLoadsBySet, [100, 100, 100, 90])
+    }
+
+    func test_changePrescription_oneSetFewer_keepsTheFourth() throws {
+        let (i, ctx, s) = try stored()
+        try change(i, ctx, s) { $0.setDelta = -1 }
+        XCTAssertEqual(i.targetSets, 2)
+        XCTAssertEqual(i.plannedRepsBySet, [8, 8, 8, 11]); XCTAssertEqual(i.plannedLoadsBySet, [100, 100, 100, 90])
+    }
+
     func test_theRIRStepper_writesTheSetsAndKeepsTheFourth() throws {
         let (i, _, _) = try stored()
         onProgramTab(i) { PlanStepperEdits.setRIR(i, to: 0) }
