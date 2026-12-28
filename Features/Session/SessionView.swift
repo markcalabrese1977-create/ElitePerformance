@@ -2023,9 +2023,8 @@ final class SessionScreenViewModel: ObservableObject {
                     RIREntry.setRecorded(matchingItem, at: idx, to: rirToStore)
                     matchingItem.usedRestPauseFlags[idx] = set.usedRestPause
                     matchingItem.restPausePatternsBySet[idx] = set.restPausePattern
-                    matchingItem.dropSetPatternsBySet[idx] = set.usedDropSet && !set.dropSets.isEmpty
-                        ? set.dropSets.map { $0.serialized(unit: loadUnit) }.joined(separator: ",")
-                        : ""
+                    matchingItem.dropSetPatternsBySet[idx] = DropSetEntry.pattern(set.usedDropSet ? set.dropSets : [],
+                                                                                  over: matchingItem.dropSetPatternsBySet[idx], unit: loadUnit)
 
                     exercise.coachMessage = Self.coachLine(for: matchingItem, in: session, context: context)
 
@@ -2816,11 +2815,8 @@ final class SessionScreenViewModel: ObservableObject {
                     item.restPausePatternsBySet[idx] = uiSet.restPausePattern
                     item.pumpRatingsBySet[idx] = uiSet.pumpRating.rawValue
                     // Drop set tracking
-                    if uiSet.usedDropSet && !uiSet.dropSets.isEmpty {
-                        item.dropSetPatternsBySet[idx] = uiSet.dropSets.map { $0.serialized(unit: loadUnit) }.joined(separator: ",")
-                    } else {
-                        item.dropSetPatternsBySet[idx] = ""
-                    }
+                    item.dropSetPatternsBySet[idx] = DropSetEntry.pattern(uiSet.usedDropSet ? uiSet.dropSets : [],
+                                                                          over: item.dropSetPatternsBySet[idx], unit: loadUnit)
                 } else if uiSet.status.isAnySkip {
                     if item.actualReps[idx] > 0 {                        // a logged set, skipped now: the work goes with it
                         item.actualReps[idx] = 0

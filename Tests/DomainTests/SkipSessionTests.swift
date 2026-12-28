@@ -643,3 +643,39 @@ final class SaveKeepsStoredValuesTests: SkipSessionTestCase {
         XCTAssertEqual(i.actualLoads.filter { $0 > 0 }, []); XCTAssertEqual(i.setFeedbackBySet.filter { !$0.isEmpty }, [])
     }
 }
+
+// MARK: - A save does not rewrite a drop it did not change
+
+@MainActor
+final class SaveKeepsTheDropNoteTests: SkipSessionTestCase {
+    private let note = "Dropped to 60 for 3"
+
+    private func stored() throws -> (SessionItem, ModelContext, SessionScreenViewModel) {
+        let i = item(); done(i, reps: 8)
+        i.dropSetPatternsBySet = ["", note, ""]
+        let ctx = try context(), s = session(ctx, block(ctx), at(12, 18, 5), i)
+        try ctx.save(); pin(at(12, 18, 18))
+        return (i, ctx, SessionScreenViewModel(session: s))
+    }
+
+    func test_aSave_keepsIt() throws {
+        let (i, ctx, vm) = try stored()
+        vm.persist(using: ctx)
+        XCTAssertEqual(i.dropSetPatternsBySet[1], note)
+    }
+
+    func test_loggingTheEditedSet_keepsIt() throws {
+        let (i, ctx, vm) = try stored()
+        let id = vm.exercises[0].id, set = vm.exercises[0].sets[1].index
+        vm.editSet(exerciseID: id, setIndex: set, context: ctx)
+        vm.saveEditedSet(exerciseID: id, setIndex: set, context: ctx)
+        XCTAssertEqual(i.dropSetPatternsBySet[1], note)
+    }
+
+    func test_aChangedDrop_isWritten() throws {
+        let (i, ctx, vm) = try stored()
+        vm.exercises[0].sets[1].dropSets = [DropSetEntry(loadText: "55", repsText: "4")]
+        vm.persist(using: ctx)
+        XCTAssertEqual(i.dropSetPatternsBySet[1], "55x4")
+    }
+}
