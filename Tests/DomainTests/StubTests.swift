@@ -4781,15 +4781,18 @@ final class SwapLoadFieldTests: XCTestCase {
     private struct SizedCase {
         let name: String, lift: String, reps: Int, rir: Int, band: ClosedRange<Int>, wave: String?
         let load: Double, histReps: [Int], histRIRs: [Int]
+        var earlier: (load: Double, reps: [Int], rirs: [Int], wave: String?)? = nil      // a week before that
     }
 
     /// The five swaps the launch refresh overwrote on the lifters' data, in shape: the lift was last trained on another day of the block.
     private var sizedCases: [SizedCase] {
         [SizedCase(name: "row 6@2", lift: "seated_cable_row", reps: 6, rir: 2, band: 6...8, wave: "a", load: 87, histReps: [12, 12, 12], histRIRs: [2, 2, 1]),
          SizedCase(name: "bench 8@2", lift: "close_grip_bench_press", reps: 8, rir: 2, band: 8...12, wave: "b", load: 286, histReps: [7, 6, 5], histRIRs: [1, 2, 2]),
-         SizedCase(name: "row 10@2", lift: "seated_cable_row", reps: 10, rir: 2, band: 10...12, wave: "b", load: 87, histReps: [12, 12, 12], histRIRs: [2, 2, 1]),
+         SizedCase(name: "row 10@2", lift: "seated_cable_row", reps: 10, rir: 2, band: 10...12, wave: "a", load: 87, histReps: [12, 12, 12], histRIRs: [2, 2, 1],
+                   earlier: (80, [15, 15, 15], [2, 2, 2], "b")),
          SizedCase(name: "split squat 12@0", lift: "bulgarian_split_squat", reps: 12, rir: 0, band: 12...15, wave: nil, load: 22.5, histReps: [10, 10, 10], histRIRs: [2, 2, 1]),
-         SizedCase(name: "pull 10@0", lift: "pulldown_normal_grip", reps: 10, rir: 0, band: 10...12, wave: nil, load: 25, histReps: [12, 12, 12], histRIRs: [1, 1, 1])]
+         SizedCase(name: "pull 10@0", lift: "pulldown_normal_grip", reps: 10, rir: 0, band: 10...12, wave: nil, load: 25, histReps: [15, 15, 15], histRIRs: [2, 1, 1],
+                   earlier: (25, [15, 13, 12], [1, 1, 1], nil))]
     }
 
     private struct Sized {
@@ -4800,11 +4803,15 @@ final class SwapLoadFieldTests: XCTestCase {
         let (ctx, session, item) = try makeSession(historyLift: nil)
         let meso = MesoBlock(createdAt: Calendar.current.date(byAdding: .day, value: -60, to: Date())!, name: "Block", startDate: Date(), status: .active)
         ctx.insert(meso)
-        item.targetReps = c.reps; item.targetRIR = c.rir; item.repMin = c.band.lowerBound; item.repMax = c.band.upperBound; item.waveRaw = c.wave
+        item.targetReps = c.reps; item.targetRIR = c.rir; item.repMin = c.band.lowerBound; item.repMax = c.band.upperBound; item.waveRaw = c.earlier?.wave ?? c.wave
         session.meso = meso; meso.sessions.append(session)
         try past(c.lift, daysAgo: 2, loads: [c.load, c.load, c.load], reps: c.histReps, rirs: c.histRIRs, wave: c.wave, in: ctx)
-        let history = try XCTUnwrap(try ctx.fetch(FetchDescriptor<Session>()).first { $0.status == .completed })
-        history.meso = meso; meso.sessions.append(history)
+        if let e = c.earlier {
+            try past(c.lift, daysAgo: 9, loads: [e.load, e.load, e.load], reps: e.reps, rirs: e.rirs, wave: e.wave, in: ctx)
+        }
+        for history in try ctx.fetch(FetchDescriptor<Session>()) where history.status == .completed {
+            history.meso = meso; meso.sessions.append(history)
+        }
         try ctx.save()
         _ = try swapped(session, to: c.lift, ctx)
         return Sized(ctx: ctx, meso: meso, session: session, item: item, load: item.suggestedLoad)
