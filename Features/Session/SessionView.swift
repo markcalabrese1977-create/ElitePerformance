@@ -2745,7 +2745,7 @@ final class SessionScreenViewModel: ObservableObject {
 
             let fingerprint = item.writeFingerprint()
             // Declared first so it runs after the stamp, which would clear it: the swap's own write is what the date records.
-            defer { if let at = sizedByASwap.removeValue(forKey: item.persistentModelID) { item.loadSizedAt = at } }
+            defer { if let at = sizedByASwap[item.persistentModelID] { item.loadSizedAt = at; sizedByASwap[item.persistentModelID] = nil } }
             defer { item.stampIfChanged(since: fingerprint) }
 
             // Sync basic exercise info (including swaps)
