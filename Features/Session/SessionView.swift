@@ -2562,6 +2562,7 @@ final class SessionScreenViewModel: ObservableObject {
                 return session.meso == nil && other.meso == nil
             }
 
+            let customExercises = (try? context.fetch(FetchDescriptor<CustomExercise>())) ?? []
             for target in targets {
                 let alreadyExists = target.items.contains { $0.exerciseId == exerciseId }
                 if alreadyExists { continue }
@@ -2575,40 +2576,17 @@ final class SessionScreenViewModel: ObservableObject {
                     continue
                 }
 
-                let newItem = SessionItem(
-                    order: sourceOrder,
-                    exerciseId: sourceItem.exerciseId,
-                    exerciseNameSnapshot: sourceItem.exerciseNameSnapshot,
-                    targetReps: sourceItem.targetReps,
-                    targetSets: sourceItem.effectivePrescribedSets,
-                    targetRIR: sourceItem.targetRIR,
-                    suggestedLoad: sourceItem.suggestedLoad,
-
-                    waveRaw: sourceItem.waveRaw,
-                    priorityRaw: sourceItem.priorityRaw,
-                    setMin: sourceItem.setMin,
-                    setMax: sourceItem.setMax,
-                    repMin: sourceItem.repMin,
-                    repMax: sourceItem.repMax,
-                    targetRIRMin: sourceItem.targetRIRMin,
-                    targetRIRMax: sourceItem.targetRIRMax,
-                    intensifierRaw: sourceItem.intensifierRaw,
-                    intensifierNotes: sourceItem.intensifierNotes,
-                    prescriptionNotes: sourceItem.prescriptionNotes,
-
-                    plannedRepsBySet: sourceItem.plannedRepsBySet,
-                    plannedLoadsBySet: sourceItem.plannedLoadsBySet,
-                    plannedRIRsBySet: sourceItem.plannedRIRsBySet,
-                    actualReps: Array(repeating: 0, count: sourceItem.plannedRepsBySet.count),
-                    actualLoads: Array(repeating: 0, count: sourceItem.plannedLoadsBySet.count),
-                    actualRIRs: RIREntry.unsetArray(count: sourceItem.plannedRIRsBySet.count),
-                    usedRestPauseFlags: Array(repeating: false, count: sourceItem.plannedRepsBySet.count),
-                    restPausePatternsBySet: Array(repeating: "", count: sourceItem.plannedRepsBySet.count),
-                    isCompleted: false,
-                    isPR: false,
-                    coachNote: nil,
-                    nextSuggestedLoad: nil
-                )
+                let newItem = SessionItem(order: sourceOrder, exerciseId: sourceItem.exerciseId, exerciseNameSnapshot: sourceItem.exerciseNameSnapshot,
+                                          targetReps: sourceItem.targetReps, targetSets: sourceItem.effectivePrescribedSets,
+                                          targetRIR: sourceItem.targetRIR, suggestedLoad: sourceItem.suggestedLoad)
+                // Planned rows up to the prescribed count, with their RIRs, roles and top spec: no spare rows.
+                newItem.takePlan(from: sourceItem, bodyweight: ExerciseCatalog.isBodyweight(exerciseId: sourceItem.exerciseId, customExercises: customExercises))
+                let rowCount = newItem.plannedRepsBySet.count
+                newItem.actualReps = Array(repeating: 0, count: rowCount)
+                newItem.actualLoads = Array(repeating: 0.0, count: rowCount)
+                newItem.actualRIRs = RIREntry.unsetArray(count: rowCount)
+                newItem.usedRestPauseFlags = Array(repeating: false, count: rowCount)
+                newItem.restPausePatternsBySet = Array(repeating: "", count: rowCount)
 
                 for item in target.items where item.order >= sourceOrder {
                     item.order += 1

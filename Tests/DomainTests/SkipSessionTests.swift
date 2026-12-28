@@ -1062,3 +1062,36 @@ final class ApplyCopiesTheWholePlanTests: SkipSessionTestCase {
         try check { ProgramPlanPropagationService.applyPlanEditsForward(from: $0, in: $1, now: self.at(12, 18, 18)) }
     }
 }
+
+// MARK: - Propagating an added exercise copies planned rows up to the prescribed count, with roles
+
+@MainActor
+final class PropagateAddedExerciseRowsTests: SkipSessionTestCase {
+    private func propagated(_ shape: (SessionItem) -> Void) throws -> SessionItem {
+        let ctx = try context(), b = block(ctx)
+        let source = session(ctx, b, at(12, 18, 5), item()); source.programIndex = 1
+        let later = session(ctx, b, at(12, 25, 5), week: 2, item(id: "lat_pulldown")); later.programIndex = 2
+        shape(source.items[0])
+        try ctx.save(); pin(at(12, 18, 18))
+        SessionScreenViewModel(session: source).propagateAddedExerciseForward(exerciseId: "bench_press", context: ctx)
+        return try XCTUnwrap(later.items.first { $0.exerciseId == "bench_press" })
+    }
+
+    func test_theSpareRowIsNotCopied() throws {
+        let t = try propagated { i in
+            i.plannedRepsBySet = [8, 8, 8, 8]; i.plannedRIRsBySet = [2, 2, 2, 2]; i.plannedLoadsBySet = [100, 100, 100, 100]
+        }
+        XCTAssertEqual(t.plannedRepsBySet, [8, 8, 8]); XCTAssertEqual(t.plannedRIRsBySet, [2, 2, 2]); XCTAssertEqual(t.plannedLoadsBySet, [100, 100, 100])
+        XCTAssertEqual([t.actualReps.count, t.actualLoads.count, t.actualRIRs.count], [3, 3, 3])
+    }
+
+    func test_aTopSetComesWithItsRoleAndSpec() throws {
+        let t = try propagated { i in
+            i.setRolesBySet = SessionItem.roles(backOffs: 3, tops: 1); i.topRepMin = 3; i.topRepMax = 5; i.topRIR = 1
+            i.plannedRepsBySet = [8, 8, 8, 3]; i.plannedRIRsBySet = [2, 2, 2, 1]; i.plannedLoadsBySet = [100, 100, 100, 120]
+        }
+        XCTAssertEqual(t.setRolesBySet, ["", "", "", "top"])
+        XCTAssertEqual([t.topRepMin, t.topRepMax, t.topRIR], [3, 5, 1])
+        XCTAssertEqual(t.plannedLoadsBySet, [100, 100, 100, 120])
+    }
+}
