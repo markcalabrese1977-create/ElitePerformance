@@ -70,6 +70,8 @@ enum SessionItemEditService {
         let refusals: [Refusal]
         /// First target's seed per wave letter (lowercased; "" for items with no wave), for the preview.
         let seedLoadByWave: [String: Double?]
+        /// The replacement carries no load: the preview says so instead of asking for one.
+        let isBodyweight: Bool
 
         var isApplicable: Bool { !targets.isEmpty }
     }
@@ -117,6 +119,8 @@ enum SessionItemEditService {
         let to = ExerciseCatalog.canonicalExerciseId(for: toExerciseId)
         let startOfToday = Calendar.current.startOfDay(for: now)
 
+        let bodyweight = ExerciseCatalog.isBodyweight(exerciseId: to,
+                                                      customExercises: (try? context.fetch(FetchDescriptor<CustomExercise>())) ?? [])
         func plan(_ targets: [Target], _ refusals: [Refusal]) -> ReplacePlan {
             var seeds: [String: Double?] = [:]
             for t in targets {
@@ -124,7 +128,7 @@ enum SessionItemEditService {
                 if seeds[key] == nil { seeds[key] = .some(t.seedLoad) }
             }
             return ReplacePlan(meso: meso, dayLabel: dayLabel, fromExerciseId: from, toExerciseId: to,
-                               scope: scope, now: now, targets: targets, refusals: refusals, seedLoadByWave: seeds)
+                               scope: scope, now: now, targets: targets, refusals: refusals, seedLoadByWave: seeds, isBodyweight: bodyweight)
         }
 
         // Sessions of this day type that carry the outgoing exercise.

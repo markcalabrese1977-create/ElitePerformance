@@ -257,6 +257,16 @@ final class SessionItemEditServiceTests: XCTestCase {
         XCTAssertGreaterThan(top.plannedLoadsBySet[top.targetSets], 100, "the top row's own load")
     }
 
+    func test_replace_withABodyweightLift_previewsBodyweight_andAsksForNoLoad() throws {
+        let (ctx, block) = try makeBlock()
+        let p = try pick(block)
+        let result = Service.planReplace(meso: block, dayLabel: p.day, from: p.x, to: "push_up", scope: .allRemaining,
+                                         context: ctx, now: date(2026, 9, 1))
+        let rows = ReplaceExerciseModel.rows(result)
+        XCTAssertFalse(rows.isEmpty)
+        XCTAssertEqual(Set(rows.map(\.load)), ["Bodyweight"])
+    }
+
     // MARK: - Refusals
 
     func test_refusals_unsafe_alreadyContainsReplacement_inactiveMeso_sameExercise() throws {
