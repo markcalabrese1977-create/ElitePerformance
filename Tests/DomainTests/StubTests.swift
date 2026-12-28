@@ -4870,6 +4870,23 @@ final class SwapLoadFieldTests: XCTestCase {
         XCTAssertNil(item.loadSizedAt)
     }
 
+    /// The anchor still remembers an older, heavier session; the swap does not load more than the lift was last trained at.
+    func test_swap_inAMaintenanceBlock_neverLoadsAboveTheLastWorkingLoad() throws {
+        let (ctx, session, item) = try makeSession(historyLift: nil)
+        let meso = MesoBlock(name: "Maintenance", startDate: Date(), totalWeeks: 4, isMaintenance: true)
+        ctx.insert(meso)
+        session.meso = meso
+        item.waveRaw = "deload"; item.targetReps = 10; item.targetRIR = 3; item.repMin = 8; item.repMax = 12
+        try past("close_grip_bench_press", daysAgo: 10, loads: [150, 150, 150], reps: [8, 8, 8], rirs: [2, 2, 2], in: ctx)
+        try past("close_grip_bench_press", daysAgo: 2, loads: [80, 80, 80], reps: [8, 8, 8], rirs: [2, 2, 2], in: ctx)
+        _ = try swapped(session, to: "close_grip_bench_press", ctx)
+
+        let history = try ctx.fetch(FetchDescriptor<Session>()).filter { $0.meso == nil && $0 !== session }
+        let anchor = try XCTUnwrap(ProgramGenerator.maintenanceLoad(for: "close_grip_bench_press", reps: 10, rir: 3, in: history, profile: nil))
+        XCTAssertGreaterThan(anchor, 80, "the case must need the cap")
+        XCTAssertEqual(item.suggestedLoad, 80)
+    }
+
     private func addTopSet(to item: SessionItem) {
         item.setRolesBySet = ["", "", "", "top"]; item.topRepMin = 3; item.topRepMax = 5; item.topRIR = 1
         item.plannedLoadsBySet = [100, 100, 100, 120]; item.plannedRepsBySet = [8, 8, 8, 3]; item.plannedRIRsBySet = [2, 2, 2, 1]

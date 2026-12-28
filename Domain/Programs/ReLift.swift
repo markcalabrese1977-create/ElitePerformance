@@ -7,7 +7,8 @@ import SwiftData
 /// - Back-off rows: the newer of the last working load (`LoadProjectionService.lastWorkingLoad`) and the load `OpeningLoad` sizes
 ///   from the recent best, by the date of the session each comes from. When both come from the same session the load is used as
 ///   lifted if that session's reps are inside the slot's rep band, and sized to the slot's reps and RIR if they are not.
-/// - Item of a maintenance block: `ProgramGenerator.maintenanceLoad`, the rule the block's loads are anchored by. No top load.
+/// - Item of a maintenance block: `ProgramGenerator.maintenanceLoad`, the rule the block's loads are anchored by, never above the last
+///   working load. No top load.
 /// - Deload item: `DeloadRule.sizing`, the rule deload items are sized by. No top load.
 /// - Top rows: `OpeningLoad` at the top spec, from past top sets. Never the back-off load.
 /// - Nothing to size from: nil, and the row is left empty (Log asks for a load). A bodyweight lift is always nil.
@@ -50,7 +51,16 @@ enum ReLift {
             let history = all.filter { $0.meso?.isMaintenance != true && $0.persistentModelID != session.persistentModelID }
             let load = ProgramGenerator.maintenanceLoad(for: exerciseId, reps: item.targetReps, rir: item.targetRIR, in: history,
                                                         profile: profile, referenceDate: now)
-            return Loads(backOff: load.flatMap(kept))
+            let before = all.filter { $0.status == .completed && $0.date < session.date }.count
+            let key = "maintenance|\(before)"
+            let last: (load: Double, session: Session)?
+            if let cached = memo.last[key] {
+                last = cached
+            } else {
+                last = LoadProjectionService.lastWorkingLoad(for: exerciseId, currentSession: session, context: context, customExercises: custom)
+                memo.last[key] = .some(last)
+            }
+            return Loads(backOff: load.map { min($0, last?.load ?? $0) }.flatMap(kept))
         }
 
         if item.waveRaw?.trimmingCharacters(in: .whitespaces).lowercased() == "deload" || session.insertedDeload == true {
