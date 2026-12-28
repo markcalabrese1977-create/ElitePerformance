@@ -4758,6 +4758,24 @@ final class SwapLoadFieldTests: XCTestCase {
         XCTAssertEqual(Array(item.plannedLoadsBySet.prefix(3)), Array(repeating: size.load, count: 3))
     }
 
+    func test_swap_inAMaintenanceBlock_takesTheMaintenanceAnchor_notTheDeloadSize() throws {
+        let (ctx, session, item) = try makeSession(historyLift: "close_grip_bench_press", historyLoad: 100)
+        let meso = MesoBlock(name: "Maintenance", startDate: Date(), totalWeeks: 4)
+        meso.isMaintenance = true
+        ctx.insert(meso)
+        session.meso = meso
+        item.waveRaw = "deload"; item.targetReps = 10; item.targetRIR = 3; item.repMin = 8; item.repMax = 12
+        try ctx.save()
+        _ = try swapped(session, to: "close_grip_bench_press", ctx)
+
+        let history = try ctx.fetch(FetchDescriptor<Session>()).filter { $0.meso == nil && $0 !== session }
+        let anchor = try XCTUnwrap(ProgramGenerator.maintenanceLoad(for: "close_grip_bench_press", reps: 10, rir: 3, in: history, profile: nil))
+        let deload = DeloadRule.sizing(exerciseId: "close_grip_bench_press", repMin: 8, in: history, profile: nil, unit: .lb,
+                                       customExercises: [], referenceDate: Date()).load
+        XCTAssertNotEqual(anchor, deload, "the case must tell the two rules apart")
+        XCTAssertEqual(item.suggestedLoad, anchor)
+    }
+
     private func addTopSet(to item: SessionItem) {
         item.setRolesBySet = ["", "", "", "top"]; item.topRepMin = 3; item.topRepMax = 5; item.topRIR = 1
         item.plannedLoadsBySet = [100, 100, 100, 120]; item.plannedRepsBySet = [8, 8, 8, 3]; item.plannedRIRsBySet = [2, 2, 2, 1]
