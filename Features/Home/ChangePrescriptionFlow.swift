@@ -10,6 +10,12 @@ import SwiftData
 enum PlanStepperEdits {
 
 
+    /// The counts the work-set stepper offers: up to 6 to add, and an item already above that keeps its own count (a stepper
+    /// whose value is outside its range would pull the count back to 6). Down to the logged sets.
+    static func setRange(_ item: SessionItem) -> ClosedRange<Int> {
+        max(1, min(item.loggedSetFloor, item.targetSets, 6))...max(6, item.targetSets)
+    }
+
     /// Work-set stepper: this session's set count. The wave's set band (`setMin`/`setMax`) widens to
     /// include it and never narrows, so the "3–4 sets" label cannot exclude the real count.
     static func setSets(_ item: SessionItem, to requested: Int) {
@@ -19,6 +25,8 @@ enum PlanStepperEdits {
         defer { item.stampIfChanged(since: fingerprint) }
         item.planEdited = true
         let old = item.targetSets
+        let loads = item.plannedLoadsBySet, reps = item.plannedRepsBySet, rirs = item.plannedRIRsBySet
+        defer { item.keepPlannedRows(loads: loads, reps: reps, rirs: rirs, past: item.topCount > 0 ? old + item.topCount : 0) }
         if item.hasTopSet {
             item.resizeBackOffs(to: value)   // the top tail and the roles move with the back-off count
         } else {
@@ -49,6 +57,20 @@ enum PlanStepperEdits {
         if let hi = item.setMax { item.setMax = max(hi, sets) }
     }
 
+    /// The Program tab's answer to a new base: the planned back-off rows take it. No row past the set count is written — what is
+    /// stored there is not this screen's (the rule a save follows).
+    static func followBaseReps(_ item: SessionItem) {
+        for idx in 0..<max(0, min(item.targetSets, item.plannedRepsBySet.count)) where !item.isTopRow(idx) {
+            item.plannedRepsBySet[idx] = item.targetReps
+        }
+    }
+
+    static func followBaseRIR(_ item: SessionItem) {
+        for idx in 0..<max(0, min(item.targetSets, item.plannedRIRsBySet.count)) where !item.isTopRow(idx) {
+            item.plannedRIRsBySet[idx] = item.targetRIR
+        }
+    }
+
     /// Per-set load field: marks the plan as hand-set.
     static func setPlannedLoad(_ item: SessionItem, at index: Int, to value: Double) {
         let fingerprint = item.writeFingerprint()
@@ -57,6 +79,7 @@ enum PlanStepperEdits {
             item.plannedLoadsBySet.append(contentsOf: repeatElement(0.0, count: index + 1 - item.plannedLoadsBySet.count))
         }
         item.plannedLoadsBySet[index] = value
+        item.syncBase()
         item.planEdited = true
     }
 
@@ -68,6 +91,7 @@ enum PlanStepperEdits {
             item.plannedRepsBySet.append(contentsOf: repeatElement(0, count: index + 1 - item.plannedRepsBySet.count))
         }
         item.plannedRepsBySet[index] = value
+        item.syncBase()
         item.planEdited = true
     }
 
@@ -79,6 +103,7 @@ enum PlanStepperEdits {
             item.plannedRIRsBySet.append(contentsOf: repeatElement(0, count: index + 1 - item.plannedRIRsBySet.count))
         }
         item.plannedRIRsBySet[index] = value
+        item.syncBase()
         item.planEdited = true
     }
 }

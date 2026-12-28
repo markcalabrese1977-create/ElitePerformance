@@ -841,7 +841,7 @@ private struct ProgramExercisePlanRow: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
 
-                Stepper(value: Binding(get: { item.targetSets }, set: { PlanStepperEdits.setSets(item, to: $0) }), in: max(1, min(item.loggedSetFloor, item.targetSets, 6))...6) {
+                Stepper(value: Binding(get: { item.targetSets }, set: { PlanStepperEdits.setSets(item, to: $0) }), in: PlanStepperEdits.setRange(item)) {
                     Text("\(item.targetSets)")
                         .font(.body)
                         .monospacedDigit()
@@ -958,34 +958,15 @@ private struct ProgramExercisePlanRow: View {
                 }
             }
         }
-        // When base reps change, fill blanks for planned reps (include Set 4)
-        .onChange(of: item.targetReps) { newValue in
+        // A new base goes into the planned rows. See `PlanStepperEdits.followBaseReps`.
+        .onChange(of: item.targetReps) { _ in
             normalizeArraySizes()
-
-            let workingSetCount = min(item.targetSets, item.plannedRepsBySet.count)
-
-            for idx in 0..<workingSetCount {
-                item.plannedRepsBySet[idx] = newValue
-            }
-
-            if workingSetCount < item.plannedRepsBySet.count {
-                for idx in workingSetCount..<item.plannedRepsBySet.count where !item.isTopRow(idx) {
-                    item.plannedRepsBySet[idx] = 0
-                }
-            }
-
+            PlanStepperEdits.followBaseReps(item)
             save()
         }
-        .onChange(of: item.targetRIR) { newValue in
+        .onChange(of: item.targetRIR) { _ in
             normalizeArraySizes()
-
-            let setRows = max(4, item.targetSets)
-            let limit = min(setRows, item.plannedRIRsBySet.count)
-
-            for idx in 0..<limit where !item.isTopRow(idx) {
-                item.plannedRIRsBySet[idx] = newValue
-            }
-
+            PlanStepperEdits.followBaseRIR(item)
             save()
         }
     }

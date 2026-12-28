@@ -415,3 +415,440 @@ final class SkipTodayTests: SkipSessionTestCase {
         XCTAssertTrue(plan.sessionsToDelete.isEmpty, "a skipped session is history")
     }
 }
+
+// MARK: - The base follows the back-off rows, never one of them
+
+@MainActor
+final class BaseFollowsTheRowsTests: SkipSessionTestCase {
+    private func stored(_ item: SessionItem) throws -> (ModelContext, Session) {
+        let ctx = try context(), s = session(ctx, block(ctx), at(12, 18, 5), item)
+        try ctx.save(); pin(at(12, 18, 18))
+        return (ctx, s)
+    }
+    private func save(_ ctx: ModelContext, _ s: Session) { SessionScreenViewModel(session: s).persist(using: ctx) }
+    private func base(_ i: SessionItem) -> [Double] { [Double(i.targetReps), Double(i.targetRIR), i.suggestedLoad] }
+
+    func test_aOneOffOnSetOne_leavesTheBase() throws {
+        let i = item()
+        i.plannedRepsBySet = [11, 8, 8]; i.plannedRIRsBySet = [3, 2, 2]; i.plannedLoadsBySet = [110, 100, 100]
+        let (ctx, s) = try stored(i)
+        save(ctx, s)
+        XCTAssertEqual(base(i), [8, 2, 100])
+    }
+
+    func test_aSave_givesTheBaseWhatEveryBackOffRowHolds_eachFieldOnItsOwn() throws {
+        let i = item()
+        i.plannedRepsBySet = [10, 10, 10]; i.plannedRIRsBySet = [1, 1, 1]; i.plannedLoadsBySet = [120, 120, 125]
+        let (ctx, s) = try stored(i)
+        save(ctx, s)
+        XCTAssertEqual(base(i), [10, 1, 100], "reps and RIR agree; the loads do not")
+    }
+
+    func test_topRows_doNotCount() throws {
+        let i = item()
+        i.plannedRepsBySet = [10, 10, 10, 5]; i.plannedRIRsBySet = [1, 1, 1, 0]; i.plannedLoadsBySet = [120, 120, 120, 150]
+        i.setRolesBySet = SessionItem.roles(backOffs: 3, tops: 1)
+        let (ctx, s) = try stored(i)
+        save(ctx, s)
+        XCTAssertEqual(base(i), [10, 1, 120])
+    }
+
+    /// One editor at a time: each syncs every field, so two used together would cover for each other.
+    private func assertMovesTheBaseOnTheLastRow(_ edit: (SessionItem, Int) -> Void, to want: [Double], file: StaticString = #filePath, line: UInt = #line) throws {
+        let i = item()
+        _ = try stored(i)
+        for k in 0..<3 {
+            XCTAssertEqual(base(i), [8, 2, 100], "after \(k) rows", file: file, line: line)
+            edit(i, k)
+        }
+        XCTAssertEqual(base(i), want, file: file, line: line)
+    }
+
+    func test_theRepsEditor_movesTheBaseOnceEveryBackOffRowAgrees() throws {
+        try assertMovesTheBaseOnTheLastRow({ PlanStepperEdits.setPlannedReps($0, at: $1, to: 10) }, to: [10, 2, 100])
+    }
+
+    func test_theRIREditor_movesTheBaseOnceEveryBackOffRowAgrees() throws {
+        try assertMovesTheBaseOnTheLastRow({ PlanStepperEdits.setPlannedRIR($0, at: $1, to: 1) }, to: [8, 1, 100])
+    }
+
+    func test_theLoadEditor_movesTheBaseOnceEveryBackOffRowAgrees() throws {
+        try assertMovesTheBaseOnTheLastRow({ PlanStepperEdits.setPlannedLoad($0, at: $1, to: 120) }, to: [8, 2, 120])
+    }
+
+    func test_aBodyweightLift_takesNoLoadBaseFromItsRows() throws {
+        let i = item(0, id: "hanging_knee_raise")
+        i.plannedLoadsBySet = [240, 240, 240]
+        let (ctx, s) = try stored(i)
+        save(ctx, s)
+        XCTAssertEqual(i.suggestedLoad, 0)
+    }
+
+    func test_aSwap_dropsTheOldLiftsLoadBase() throws {
+        let i = item()
+        let (ctx, s) = try stored(i)
+        let vm = SessionScreenViewModel(session: s)
+        vm.swapExercise(at: 0, with: try XCTUnwrap(ExerciseCatalog.all.first { $0.id == "hanging_knee_raise" }), context: ctx)
+        vm.persist(using: ctx)
+        XCTAssertEqual(i.exerciseId, "hanging_knee_raise")
+        XCTAssertEqual(i.suggestedLoad, 0)
+        XCTAssertEqual(i.plannedLoadsBySet.filter { $0 > 0 }, [])
+    }
+}
+
+// MARK: - A save keeps every stored set
+
+@MainActor
+final class SaveKeepsStoredSetsTests: SkipSessionTestCase {
+    private func stored(_ item: SessionItem) throws -> (ModelContext, Session, SessionScreenViewModel) {
+        let ctx = try context(), s = session(ctx, block(ctx), at(12, 18, 5), item)
+        try ctx.save(); pin(at(12, 18, 18))
+        return (ctx, s, SessionScreenViewModel(session: s))
+    }
+    private func eight() -> SessionItem {
+        let i = item()
+        i.targetSets = 8
+        i.plannedRepsBySet = Array(repeating: 8, count: 8); i.plannedRIRsBySet = Array(repeating: 2, count: 8)
+        i.plannedLoadsBySet = (0..<8).map { 100 + Double($0) }
+        return i
+    }
+
+    func test_everyStoredSetIsShown() throws {
+        let (_, _, vm) = try stored(eight())
+        XCTAssertEqual(vm.exercises[0].targetSets, 8)
+        XCTAssertEqual(vm.exercises[0].sets.map(\.plannedLoad), (0..<8).map { 100 + Double($0) })
+    }
+
+    func test_aSkippedRowPastTheCount_isShown() throws {
+        let i = item()
+        i.restPausePatternsBySet = ["", "", "", "", "SKIP"]
+        let (_, _, vm) = try stored(i)
+        XCTAssertEqual(vm.exercises[0].sets.count, 5)
+    }
+
+    func test_aSave_keepsEverySet_andAddSetStillStopsAtSix() throws {
+        let i = eight()
+        let (ctx, _, vm) = try stored(i)
+        vm.addSet(toExerciseID: vm.exercises[0].id, context: ctx)
+        vm.persist(using: ctx)
+        XCTAssertEqual(i.targetSets, 8)
+        XCTAssertEqual(i.plannedLoadsBySet, (0..<8).map { 100 + Double($0) })
+    }
+
+    func test_aSave_neverShortensAnArray() throws {
+        let i = item()
+        i.plannedRepsBySet = [8, 8, 8, 0, 9, 7]; i.plannedLoadsBySet = [100, 100, 100, 0, 90, 80]; i.plannedRIRsBySet = [2, 2, 2, 0, 3, 3]
+        let (ctx, _, vm) = try stored(i)
+        vm.persist(using: ctx)
+        XCTAssertEqual(i.plannedRepsBySet.count, 6); XCTAssertEqual(Array(i.plannedRepsBySet.suffix(2)), [9, 7])
+        XCTAssertEqual(Array(i.plannedLoadsBySet.suffix(2)), [90, 80]); XCTAssertEqual(Array(i.plannedRIRsBySet.suffix(2)), [3, 3])
+    }
+
+    func test_aSave_leavesASetCountItDidNotChange() throws {
+        let i = item()
+        let (ctx, _, vm) = try stored(i)
+        i.targetSets = 5                       // changed elsewhere while the screen is open
+        vm.persist(using: ctx)
+        XCTAssertEqual(i.targetSets, 5)
+    }
+
+    func test_addSet_writesTheNewCount() throws {
+        let i = item()
+        let (ctx, _, vm) = try stored(i)
+        vm.addSet(toExerciseID: vm.exercises[0].id, context: ctx)
+        XCTAssertEqual(i.targetSets, 4)
+        i.targetSets = 2
+        vm.persist(using: ctx)
+        XCTAssertEqual(i.targetSets, 2, "written once, by the save Add Set made")
+    }
+}
+
+// MARK: - A save writes what the screen owns and keeps the rest
+
+@MainActor
+final class SaveKeepsStoredValuesTests: SkipSessionTestCase {
+    private func stored(_ item: SessionItem) throws -> (ModelContext, SessionScreenViewModel) {
+        let ctx = try context(), s = session(ctx, block(ctx), at(12, 18, 5), item)
+        try ctx.save(); pin(at(12, 18, 18))
+        return (ctx, SessionScreenViewModel(session: s))
+    }
+    private func logged() -> SessionItem {
+        let i = item(); done(i, reps: 8); return i
+    }
+
+    func test_thePlanOfAnUnplannedRow_isKept() throws {
+        let i = item()
+        i.plannedRepsBySet = [8, 8, 8, 10]; i.plannedLoadsBySet = [100, 100, 100, 90]; i.plannedRIRsBySet = [2, 2, 2, 3]
+        let (ctx, vm) = try stored(i)
+        vm.persist(using: ctx)
+        XCTAssertEqual(i.plannedRepsBySet, [8, 8, 8, 10]); XCTAssertEqual(i.plannedLoadsBySet, [100, 100, 100, 90]); XCTAssertEqual(i.plannedRIRsBySet, [2, 2, 2, 3])
+    }
+
+    func test_whatAnUnloggedRowStores_isKept() throws {
+        let i = logged()
+        i.actualReps = [8, 8, 8, 0]; i.actualLoads = [100, 100, 100, 95]; i.actualRIRs = [2, 2, 2, 2]; i.setFeedbackBySet = ["", "", "", "fatigue"]
+        let (ctx, vm) = try stored(i)
+        vm.persist(using: ctx)
+        XCTAssertEqual(i.actualLoads, [100, 100, 100, 95]); XCTAssertEqual(i.actualRIRs, [2, 2, 2, 2]); XCTAssertEqual(i.setFeedbackBySet, ["", "", "", "fatigue"])
+    }
+
+    func test_theFlagOnALoggedSet_isKept() throws {
+        let i = logged()
+        i.setFeedbackBySet = ["soreness", "", ""]
+        let (ctx, vm) = try stored(i)
+        vm.persist(using: ctx)
+        XCTAssertEqual(i.setFeedbackBySet.prefix(3), ["soreness", "", ""])
+    }
+
+    func test_aLoggedSetSkippedNow_losesItsWork() throws {
+        let i = logged()
+        let (ctx, vm) = try stored(i)
+        vm.skipSet(exerciseID: vm.exercises[0].id, setIndex: 1, context: ctx)
+        XCTAssertEqual(Array(i.actualReps.prefix(3)), [0, 8, 8]); XCTAssertEqual(Array(i.actualLoads.prefix(3)), [0, 100, 100])
+        XCTAssertEqual(i.actualRIRs.first, RIREntry.unset)
+    }
+
+    func test_aSkippedSetLoggedNow_losesTheSkipsReason() throws {
+        let i = item()
+        done(i, reps: nil); i.setFeedbackBySet = ["pain", "", ""]
+        let (ctx, vm) = try stored(i)
+        vm.exercises[0].sets[0].status = .completed; vm.exercises[0].sets[0].actualReps = 8; vm.exercises[0].sets[0].actualLoad = 100
+        vm.persist(using: ctx)
+        XCTAssertEqual(i.setFeedbackBySet.first, "")
+    }
+
+    func test_anRIRTakenOffALoggedSet_isUnset() throws {
+        let i = logged()
+        let (ctx, vm) = try stored(i)
+        vm.exercises[0].sets[0].actualRIR = nil
+        vm.persist(using: ctx)
+        XCTAssertEqual(i.actualRIRs.first, RIREntry.unset)
+    }
+
+    func test_addSet_movesTheStoredRowsDownWithTheScreens() throws {
+        let i = logged()
+        i.actualReps = [8, 8, 8, 6]; i.actualLoads = [100, 100, 100, 80]; i.actualRIRs = [2, 2, 2, 1]; i.setFeedbackBySet = ["", "", "", "fatigue"]
+        let (ctx, vm) = try stored(i)
+        vm.addSet(toExerciseID: vm.exercises[0].id, context: ctx)
+        XCTAssertEqual(i.actualReps, [8, 8, 8, 0, 6]); XCTAssertEqual(i.actualLoads, [100, 100, 100, 0, 80])
+        XCTAssertEqual(i.setFeedbackBySet, ["", "", "", "", "fatigue"])
+    }
+
+    func test_aSwap_leavesNothingOfTheOldLiftOnItsRows() throws {
+        let i = item()
+        i.actualReps = [0, 0, 0, 0]; i.actualLoads = [0, 0, 0, 95]; i.setFeedbackBySet = ["", "", "", "fatigue"]
+        let (ctx, vm) = try stored(i)
+        vm.swapExercise(at: 0, with: try XCTUnwrap(ExerciseCatalog.all.first { $0.id == "hanging_knee_raise" }), context: ctx)
+        vm.persist(using: ctx)
+        XCTAssertEqual(i.actualLoads.filter { $0 > 0 }, []); XCTAssertEqual(i.setFeedbackBySet.filter { !$0.isEmpty }, [])
+    }
+}
+
+// MARK: - A save does not rewrite a drop it did not change
+
+@MainActor
+final class SaveKeepsTheDropNoteTests: SkipSessionTestCase {
+    private let note = "Dropped to 60 for 3"
+
+    private func stored() throws -> (SessionItem, ModelContext, SessionScreenViewModel) {
+        let i = item(); done(i, reps: 8)
+        i.dropSetPatternsBySet = ["", note, ""]
+        let ctx = try context(), s = session(ctx, block(ctx), at(12, 18, 5), i)
+        try ctx.save(); pin(at(12, 18, 18))
+        return (i, ctx, SessionScreenViewModel(session: s))
+    }
+
+    func test_aSave_keepsIt() throws {
+        let (i, ctx, vm) = try stored()
+        vm.persist(using: ctx)
+        XCTAssertEqual(i.dropSetPatternsBySet[1], note)
+    }
+
+    func test_loggingTheEditedSet_keepsIt() throws {
+        let (i, ctx, vm) = try stored()
+        let id = vm.exercises[0].id, set = vm.exercises[0].sets[1].index
+        vm.editSet(exerciseID: id, setIndex: set, context: ctx)
+        vm.saveEditedSet(exerciseID: id, setIndex: set, context: ctx)
+        XCTAssertEqual(i.dropSetPatternsBySet[1], note)
+    }
+
+    func test_aChangedDrop_isWritten() throws {
+        let (i, ctx, vm) = try stored()
+        vm.exercises[0].sets[1].dropSets = [DropSetEntry(loadText: "55", repsText: "4")]
+        vm.persist(using: ctx)
+        XCTAssertEqual(i.dropSetPatternsBySet[1], "55x4")
+    }
+}
+
+// MARK: - The set stepper on an item above six sets
+
+@MainActor
+final class SetStepperAboveSixTests: SkipSessionTestCase {
+    /// Eight stored rows, the first `logged` of them done, each with its own numbers.
+    private func eight(logged: Int) throws -> SessionItem {
+        let i = item()
+        i.targetSets = 8
+        i.plannedRepsBySet = [8, 8, 8, 8, 8, 8, 8, 9]; i.plannedLoadsBySet = [100, 100, 100, 100, 100, 100, 100, 95]
+        i.plannedRIRsBySet = [2, 2, 2, 2, 2, 2, 2, 1]
+        i.actualReps = (0..<8).map { $0 < logged ? 8 : 0 }; i.actualLoads = (0..<8).map { $0 < logged ? 100 : 0 }
+        let ctx = try context()
+        session(ctx, block(ctx), at(12, 18, 5), i)
+        try ctx.save()
+        return i
+    }
+
+    private func rows(_ i: SessionItem) -> [[Double]] {
+        [i.plannedRepsBySet.map(Double.init), i.plannedLoadsBySet, i.plannedRIRsBySet.map(Double.init), i.actualReps.map(Double.init), i.actualLoads]
+    }
+
+    func test_itsOwnCountIsInRange() throws {
+        XCTAssertEqual(PlanStepperEdits.setRange(try eight(logged: 0)), 1...8)
+        XCTAssertEqual(PlanStepperEdits.setRange(try eight(logged: 7)), 6...8)
+    }
+
+    func test_everyCountItOffers_keepsEveryStoredRow() throws {
+        for logged in [0, 7] {
+            let i = try eight(logged: logged), before = rows(i)
+            while i.targetSets > PlanStepperEdits.setRange(i).lowerBound {
+                let was = i.targetSets
+                PlanStepperEdits.setSets(i, to: was - 1)
+                guard i.targetSets < was else { break }      // held at the logged sets
+                XCTAssertEqual(rows(i), before, "\(logged) logged, at \(i.targetSets) sets")
+            }
+            XCTAssertEqual(i.targetSets, logged == 0 ? 1 : 7)
+            XCTAssertEqual(rows(i), before)
+        }
+    }
+}
+
+// MARK: - A Program tab edit leaves the rows past the set count alone
+
+@MainActor
+final class ProgramTabKeepsRowsPastTheCountTests: SkipSessionTestCase {
+    /// Three planned sets and a stored fourth row with its own numbers.
+    private func stored() throws -> (SessionItem, ModelContext, Session) {
+        let i = item()
+        i.plannedRepsBySet = [8, 8, 8, 11]; i.plannedLoadsBySet = [100, 100, 100, 90]; i.plannedRIRsBySet = [2, 2, 2, 3]
+        let ctx = try context(), s = session(ctx, block(ctx), at(12, 18, 5), i)
+        try ctx.save()
+        return (i, ctx, s)
+    }
+
+    /// An edit as the Program tab runs it: the view's watchers answer a base that moved.
+    private func onProgramTab(_ i: SessionItem, _ edit: () throws -> Void) rethrows {
+        let reps = i.targetReps, rir = i.targetRIR
+        try edit()
+        if i.targetReps != reps { PlanStepperEdits.followBaseReps(i) }
+        if i.targetRIR != rir { PlanStepperEdits.followBaseRIR(i) }
+    }
+
+    func test_repsOnEveryBackOffRow_moveTheBase_andKeepTheFourth() throws {
+        let (i, _, _) = try stored()
+        for k in 0..<3 { onProgramTab(i) { PlanStepperEdits.setPlannedReps(i, at: k, to: 9) } }
+        XCTAssertEqual(i.targetReps, 9)
+        XCTAssertEqual(i.plannedRepsBySet, [9, 9, 9, 11])
+    }
+
+    func test_rirOnEveryBackOffRow_movesTheBase_andKeepsTheFourth() throws {
+        let (i, _, _) = try stored()
+        for k in 0..<3 { onProgramTab(i) { PlanStepperEdits.setPlannedRIR(i, at: k, to: 1) } }
+        XCTAssertEqual(i.targetRIR, 1)
+        XCTAssertEqual(i.plannedRIRsBySet, [1, 1, 1, 3])
+    }
+
+    func test_aLoadEditOnEveryBackOffRow_movesTheBase_andKeepsTheFourth() throws {
+        let (i, _, _) = try stored()
+        for k in 0..<3 { onProgramTab(i) { PlanStepperEdits.setPlannedLoad(i, at: k, to: 105) } }
+        XCTAssertEqual(i.suggestedLoad, 105)
+        XCTAssertEqual(i.plannedLoadsBySet, [105, 105, 105, 90])
+        XCTAssertEqual(i.plannedRepsBySet, [8, 8, 8, 11]); XCTAssertEqual(i.plannedRIRsBySet, [2, 2, 2, 3])
+    }
+
+    func test_theWorkSetsStepper_keepsTheRowsPastTheCount() throws {
+        let (i, _, _) = try stored()
+        onProgramTab(i) { PlanStepperEdits.setSets(i, to: 2) }
+        XCTAssertEqual(i.plannedRepsBySet, [8, 8, 8, 11]); XCTAssertEqual(i.plannedLoadsBySet, [100, 100, 100, 90])
+        XCTAssertEqual(i.plannedRIRsBySet, [2, 2, 2, 3])
+    }
+
+    func test_theWorkSetsStepper_onATopSetItem_keepsTheRowPastItsLayout() throws {
+        let (i, _, _) = try stored()
+        i.plannedRepsBySet = [8, 8, 8, 5, 11]; i.plannedLoadsBySet = [100, 100, 100, 120, 90]; i.plannedRIRsBySet = [2, 2, 2, 1, 3]
+        i.setRolesBySet = SessionItem.roles(backOffs: 3, tops: 1)
+        onProgramTab(i) { PlanStepperEdits.setSets(i, to: 2) }
+        XCTAssertEqual(i.plannedRepsBySet, [8, 8, 5, 0, 11]); XCTAssertEqual(i.plannedLoadsBySet, [100, 100, 120, 0, 90])
+        XCTAssertEqual(i.plannedRIRsBySet, [2, 2, 1, 0, 3])
+    }
+
+    /// Change prescription, applied as the sheet does it.
+    private func change(_ i: SessionItem, _ ctx: ModelContext, _ s: Session, _ edit: (inout ChangePrescriptionModel) -> Void) throws {
+        var model = ChangePrescriptionModel(session: s, item: i, context: ctx, scope: .thisSession, now: at(12, 18, 18))
+        edit(&model)
+        let plan = try XCTUnwrap(model.plan())
+        try onProgramTab(i) { _ = try model.apply(plan).get() }
+    }
+
+    func test_changePrescription_repsAndRIR_keepTheFourth() throws {
+        let (i, ctx, s) = try stored()
+        try change(i, ctx, s) { $0.changeReps = true; $0.repLow = 10; $0.repHigh = 12; $0.changeRIR = true; $0.rirLow = 1; $0.rirHigh = 1 }
+        XCTAssertEqual(i.plannedRepsBySet, [10, 10, 10, 11]); XCTAssertEqual(i.plannedRIRsBySet, [1, 1, 1, 3])
+        XCTAssertEqual(i.plannedLoadsBySet, [100, 100, 100, 90])
+    }
+
+    func test_changePrescription_oneSetFewer_keepsTheFourth() throws {
+        let (i, ctx, s) = try stored()
+        try change(i, ctx, s) { $0.setDelta = -1 }
+        XCTAssertEqual(i.targetSets, 2)
+        XCTAssertEqual(i.plannedRepsBySet, [8, 8, 0, 11]); XCTAssertEqual(i.plannedLoadsBySet, [100, 100, 0, 90])
+    }
+
+    func test_theRIRStepper_writesTheSetsAndKeepsTheFourth() throws {
+        let (i, _, _) = try stored()
+        onProgramTab(i) { PlanStepperEdits.setRIR(i, to: 0) }
+        XCTAssertEqual(i.plannedRIRsBySet, [0, 0, 0, 3])
+    }
+}
+
+// MARK: - A save on a finished session does not fill empty planned rows
+
+@MainActor
+final class FinishedSessionKeepsEmptyPlansTests: SkipSessionTestCase {
+    /// Three logged sets whose planned loads, reps and RIRs were never written, under a base that has a load.
+    private func saved(_ status: SessionStatus) throws -> SessionItem {
+        let i = item()
+        i.plannedRepsBySet = [0, 0, 0]; i.plannedLoadsBySet = [0, 0, 0]; i.plannedRIRsBySet = []
+        done(i, reps: 8)
+        let ctx = try context(), s = session(ctx, block(ctx), at(12, 18, 5), i, status: status)
+        try ctx.save(); pin(at(12, 18, 18))
+        let vm = SessionScreenViewModel(session: s)
+        vm.setSessionNote(exerciseID: vm.exercises[0].id, text: "note", context: ctx)
+        XCTAssertEqual(i.sessionNote, "note")
+        return i
+    }
+
+    func test_aFinishedSession_keepsThemEmpty() throws {
+        let i = try saved(.completed)
+        XCTAssertEqual(i.plannedRepsBySet.filter { $0 != 0 }, []); XCTAssertEqual(i.plannedLoadsBySet.filter { $0 != 0 }, [])
+        XCTAssertEqual(i.plannedRIRsBySet.filter { $0 != 0 }, [])
+        XCTAssertEqual(i.suggestedLoad, 100)
+    }
+
+    func test_anOpenSession_stillWritesThePlanItShows() throws {
+        let i = try saved(.planned)
+        XCTAssertEqual(Array(i.plannedRepsBySet.prefix(3)), [8, 8, 8]); XCTAssertEqual(Array(i.plannedLoadsBySet.prefix(3)), [100, 100, 100])
+        XCTAssertEqual(Array(i.plannedRIRsBySet.prefix(3)), [2, 2, 2])
+    }
+
+    func test_aSwapOnAFinishedSession_stillSizesThePlan() throws {
+        let i = item()
+        let ctx = try context(), b = block(ctx)
+        let earlier = item(60, id: "hammer_curl"); done(earlier, reps: 8, load: 60)
+        session(ctx, b, at(12, 11, 5), earlier, status: .completed)
+        let s = session(ctx, b, at(12, 18, 5), i, status: .completed)
+        try ctx.save(); pin(at(12, 18, 18))
+        let vm = SessionScreenViewModel(session: s)
+        vm.swapExercise(at: 0, with: try XCTUnwrap(ExerciseCatalog.all.first { $0.id == "hammer_curl" }), context: ctx)
+        vm.persist(using: ctx)
+        XCTAssertGreaterThan(i.plannedLoadsBySet.first ?? 0, 0)
+    }
+}

@@ -27,6 +27,15 @@ struct DropSetEntry: Identifiable, Equatable {
 
     static func parse(from string: String) -> [DropSetEntry] { parse(from: string, unit: .lb) }
 
+    /// What to store for `entries` over the text a row already holds. When they show what that text shows, it is kept as it is: a
+    /// save must not rewrite a drop it did not change (a note typed as words would read back as "…x0").
+    static func pattern(_ entries: [DropSetEntry], over current: String, unit: LoadUnit) -> String {
+        let shown = parse(from: current, unit: unit)
+        let unchanged = entries.count == shown.count
+            && zip(entries, shown).allSatisfy { $0.loadText == $1.loadText && $0.repsText == $1.repsText }
+        return unchanged ? current : entries.map { $0.serialized(unit: unit) }.joined(separator: ",")
+    }
+
     /// `loadText` of each entry is shown in `unit`; the stored pattern holds lb.
     static func parse(from string: String, unit: LoadUnit) -> [DropSetEntry] {
         guard !string.isEmpty else { return [] }

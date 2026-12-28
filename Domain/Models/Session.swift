@@ -705,6 +705,59 @@ extension SessionItem {
         plannedRIRsBySet = grow(plannedRIRsBySet)
     }
 
+    /// Puts back what the planned rows stored beyond what an edit owns: past the rows it wrote, and past `owned` (the whole
+    /// layout an item with a top set had). `loads`, `reps` and `rirs` are the arrays as they were before the edit.
+    func keepPlannedRows(loads: [Double], reps: [Int], rirs: [Int], past owned: Int) {
+        func keeping<T: Equatable>(_ new: [T], of stored: [T], blank: T) -> [T] {
+            let start = max(new.count, owned)
+            guard stored.count > start, stored[start...].contains(where: { $0 != blank }) else { return new }   // padding alone is not a value
+            return new + Array(repeating: blank, count: start - new.count) + stored[start...]
+        }
+        plannedLoadsBySet = keeping(plannedLoadsBySet, of: loads, blank: 0)
+        plannedRepsBySet = keeping(plannedRepsBySet, of: reps, blank: 0)
+        plannedRIRsBySet = keeping(plannedRIRsBySet, of: rirs, blank: 0)
+    }
+
+    /// The base prescription follows its planned rows, never one of them: for reps, RIR and load separately, when every planned back-off
+    /// row holds the same value the base takes it; otherwise the base is left as it is. A stored 0 is an unset row, so it agrees with
+    /// nothing. A bodyweight lift has no load base to follow. The one rule for a save of the session screen and for the per-set editors.
+    func syncBase() {
+        let rows = (0..<max(0, targetSets)).filter { !isTopRow($0) }
+        func shared<T: Comparable & AdditiveArithmetic>(_ values: [T]) -> T? {
+            guard let first = rows.first, values.indices.contains(first), values[first] > .zero,
+                  rows.allSatisfy({ values.indices.contains($0) && values[$0] == values[first] }) else { return nil }
+            return values[first]
+        }
+        if let reps = shared(plannedRepsBySet), reps != targetReps { targetReps = reps }
+        if let rir = shared(plannedRIRsBySet), rir != targetRIR { targetRIR = rir }
+        if let load = shared(plannedLoadsBySet), load != suggestedLoad {
+            let customs = (try? modelContext?.fetch(FetchDescriptor<CustomExercise>())) ?? []
+            if !ExerciseCatalog.isBodyweight(exerciseId: exerciseId, customExercises: customs) { suggestedLoad = load }
+        }
+    }
+
+    /// Opens an empty row at `index`, moving the stored rows from there down one. An array that ends before it is left as it is.
+    func insertBlankRow(at index: Int) {
+        func open<T>(_ a: inout [T], _ empty: T) { if index >= 0, index < a.count { a.insert(empty, at: index) } }
+        open(&plannedRepsBySet, 0); open(&plannedLoadsBySet, 0); open(&plannedRIRsBySet, 0)
+        open(&actualReps, 0); open(&actualLoads, 0); open(&actualRIRs, RIREntry.unset)
+        open(&usedRestPauseFlags, false); open(&restPausePatternsBySet, ""); open(&dropSetPatternsBySet, "")
+        open(&setFeedbackBySet, ""); open(&pumpRatingsBySet, 0)
+        if var roles = setRolesBySet { open(&roles, ""); setRolesBySet = roles }
+    }
+
+    /// Empties every logged value and switch, keeping the rows: a swap, where they were the old lift's.
+    func clearLoggedRows() {
+        actualReps = Array(repeating: 0, count: actualReps.count)
+        actualLoads = Array(repeating: 0, count: actualLoads.count)
+        actualRIRs = RIREntry.unsetArray(count: actualRIRs.count)
+        usedRestPauseFlags = Array(repeating: false, count: usedRestPauseFlags.count)
+        restPausePatternsBySet = Array(repeating: "", count: restPausePatternsBySet.count)
+        dropSetPatternsBySet = Array(repeating: "", count: dropSetPatternsBySet.count)
+        setFeedbackBySet = Array(repeating: "", count: setFeedbackBySet.count)
+        pumpRatingsBySet = Array(repeating: 0, count: pumpRatingsBySet.count)
+    }
+
     /// Role array for `targetSets` back-off rows followed by `topCount` top rows.
     static func roles(backOffs: Int, tops: Int) -> [String] {
         Array(repeating: "", count: max(0, backOffs)) + Array(repeating: topRole, count: max(0, tops))
