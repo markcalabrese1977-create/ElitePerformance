@@ -705,6 +705,24 @@ extension SessionItem {
         plannedRIRsBySet = grow(plannedRIRsBySet)
     }
 
+    /// The base prescription follows its planned rows, never one of them: for reps, RIR and load separately, when every planned back-off
+    /// row holds the same value the base takes it; otherwise the base is left as it is. A stored 0 is an unset row, so it agrees with
+    /// nothing. A bodyweight lift has no load base to follow. The one rule for a save of the session screen and for the per-set editors.
+    func syncBase() {
+        let rows = (0..<max(0, targetSets)).filter { !isTopRow($0) }
+        func shared<T: Comparable & AdditiveArithmetic>(_ values: [T]) -> T? {
+            guard let first = rows.first, values.indices.contains(first), values[first] > .zero,
+                  rows.allSatisfy({ values.indices.contains($0) && values[$0] == values[first] }) else { return nil }
+            return values[first]
+        }
+        if let reps = shared(plannedRepsBySet), reps != targetReps { targetReps = reps }
+        if let rir = shared(plannedRIRsBySet), rir != targetRIR { targetRIR = rir }
+        if let load = shared(plannedLoadsBySet), load != suggestedLoad {
+            let customs = (try? modelContext?.fetch(FetchDescriptor<CustomExercise>())) ?? []
+            if !ExerciseCatalog.isBodyweight(exerciseId: exerciseId, customExercises: customs) { suggestedLoad = load }
+        }
+    }
+
     /// Role array for `targetSets` back-off rows followed by `topCount` top rows.
     static func roles(backOffs: Int, tops: Int) -> [String] {
         Array(repeating: "", count: max(0, backOffs)) + Array(repeating: topRole, count: max(0, tops))

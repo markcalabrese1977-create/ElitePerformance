@@ -415,3 +415,83 @@ final class SkipTodayTests: SkipSessionTestCase {
         XCTAssertTrue(plan.sessionsToDelete.isEmpty, "a skipped session is history")
     }
 }
+
+// MARK: - The base follows the back-off rows, never one of them
+
+@MainActor
+final class BaseFollowsTheRowsTests: SkipSessionTestCase {
+    private func stored(_ item: SessionItem) throws -> (ModelContext, Session) {
+        let ctx = try context(), s = session(ctx, block(ctx), at(12, 18, 5), item)
+        try ctx.save(); pin(at(12, 18, 18))
+        return (ctx, s)
+    }
+    private func save(_ ctx: ModelContext, _ s: Session) { SessionScreenViewModel(session: s).persist(using: ctx) }
+    private func base(_ i: SessionItem) -> [Double] { [Double(i.targetReps), Double(i.targetRIR), i.suggestedLoad] }
+
+    func test_aOneOffOnSetOne_leavesTheBase() throws {
+        let i = item()
+        i.plannedRepsBySet = [11, 8, 8]; i.plannedRIRsBySet = [3, 2, 2]; i.plannedLoadsBySet = [110, 100, 100]
+        let (ctx, s) = try stored(i)
+        save(ctx, s)
+        XCTAssertEqual(base(i), [8, 2, 100])
+    }
+
+    func test_aSave_givesTheBaseWhatEveryBackOffRowHolds_eachFieldOnItsOwn() throws {
+        let i = item()
+        i.plannedRepsBySet = [10, 10, 10]; i.plannedRIRsBySet = [1, 1, 1]; i.plannedLoadsBySet = [120, 120, 125]
+        let (ctx, s) = try stored(i)
+        save(ctx, s)
+        XCTAssertEqual(base(i), [10, 1, 100], "reps and RIR agree; the loads do not")
+    }
+
+    func test_topRows_doNotCount() throws {
+        let i = item()
+        i.plannedRepsBySet = [10, 10, 10, 5]; i.plannedRIRsBySet = [1, 1, 1, 0]; i.plannedLoadsBySet = [120, 120, 120, 150]
+        i.setRolesBySet = SessionItem.roles(backOffs: 3, tops: 1)
+        let (ctx, s) = try stored(i)
+        save(ctx, s)
+        XCTAssertEqual(base(i), [10, 1, 120])
+    }
+
+    /// One editor at a time: each syncs every field, so two used together would cover for each other.
+    private func assertMovesTheBaseOnTheLastRow(_ edit: (SessionItem, Int) -> Void, to want: [Double], file: StaticString = #filePath, line: UInt = #line) throws {
+        let i = item()
+        _ = try stored(i)
+        for k in 0..<3 {
+            XCTAssertEqual(base(i), [8, 2, 100], "after \(k) rows", file: file, line: line)
+            edit(i, k)
+        }
+        XCTAssertEqual(base(i), want, file: file, line: line)
+    }
+
+    func test_theRepsEditor_movesTheBaseOnceEveryBackOffRowAgrees() throws {
+        try assertMovesTheBaseOnTheLastRow({ PlanStepperEdits.setPlannedReps($0, at: $1, to: 10) }, to: [10, 2, 100])
+    }
+
+    func test_theRIREditor_movesTheBaseOnceEveryBackOffRowAgrees() throws {
+        try assertMovesTheBaseOnTheLastRow({ PlanStepperEdits.setPlannedRIR($0, at: $1, to: 1) }, to: [8, 1, 100])
+    }
+
+    func test_theLoadEditor_movesTheBaseOnceEveryBackOffRowAgrees() throws {
+        try assertMovesTheBaseOnTheLastRow({ PlanStepperEdits.setPlannedLoad($0, at: $1, to: 120) }, to: [8, 2, 120])
+    }
+
+    func test_aBodyweightLift_takesNoLoadBaseFromItsRows() throws {
+        let i = item(0, id: "hanging_knee_raise")
+        i.plannedLoadsBySet = [240, 240, 240]
+        let (ctx, s) = try stored(i)
+        save(ctx, s)
+        XCTAssertEqual(i.suggestedLoad, 0)
+    }
+
+    func test_aSwap_dropsTheOldLiftsLoadBase() throws {
+        let i = item()
+        let (ctx, s) = try stored(i)
+        let vm = SessionScreenViewModel(session: s)
+        vm.swapExercise(at: 0, with: try XCTUnwrap(ExerciseCatalog.all.first { $0.id == "hanging_knee_raise" }), context: ctx)
+        vm.persist(using: ctx)
+        XCTAssertEqual(i.exerciseId, "hanging_knee_raise")
+        XCTAssertEqual(i.suggestedLoad, 0)
+        XCTAssertEqual(i.plannedLoadsBySet.filter { $0 > 0 }, [])
+    }
+}

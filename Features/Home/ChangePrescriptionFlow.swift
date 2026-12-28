@@ -57,6 +57,7 @@ enum PlanStepperEdits {
             item.plannedLoadsBySet.append(contentsOf: repeatElement(0.0, count: index + 1 - item.plannedLoadsBySet.count))
         }
         item.plannedLoadsBySet[index] = value
+        item.syncBase()
         item.planEdited = true
     }
 
@@ -68,6 +69,7 @@ enum PlanStepperEdits {
             item.plannedRepsBySet.append(contentsOf: repeatElement(0, count: index + 1 - item.plannedRepsBySet.count))
         }
         item.plannedRepsBySet[index] = value
+        item.syncBase()
         item.planEdited = true
     }
 
@@ -79,6 +81,7 @@ enum PlanStepperEdits {
             item.plannedRIRsBySet.append(contentsOf: repeatElement(0, count: index + 1 - item.plannedRIRsBySet.count))
         }
         item.plannedRIRsBySet[index] = value
+        item.syncBase()
         item.planEdited = true
     }
 }

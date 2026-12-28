@@ -2459,7 +2459,7 @@ final class SessionScreenViewModel: ObservableObject {
 
         var sizedAt: Date?
         // The new lift's loads (`ReLift`): the slot's reps, RIR, roles and bands stay. A row with nothing to size it stays empty.
-        // persist() writes them to the item's planned arrays and suggestedLoad.
+        // persist() writes them to the item's planned arrays, and the base follows the rows (`syncBase`).
         if let item = Self.sessionItem(for: exercise, in: session) {
             let loads = ReLift.loads(to: catalogExercise.id, for: item, in: session, context: context, now: Self.clock())
             if loads.backOff != nil { sizedAt = Self.clock() }
@@ -2481,6 +2481,8 @@ final class SessionScreenViewModel: ObservableObject {
         // Write back to the swapped item by identity — never by exerciseId, which can match another
         // item of the same exercise earlier in the session.
         if let item = Self.sessionItem(for: exercise, in: session) {
+            let fingerprint = item.writeFingerprint()
+            defer { item.stampIfChanged(since: fingerprint) }
             item.exerciseId = catalogExercise.id
             item.exerciseNameSnapshot = catalogExercise.name
             item.prescriptionNotes = nil
@@ -2488,6 +2490,9 @@ final class SessionScreenViewModel: ObservableObject {
             item.setDrafts = nil
             item.planEdited = false      // the edits were to the old lift's plan
             item.loadSizedAt = nil       // the old lift's; persist() records the new one once the load is written
+            // The old lift's loads, base and rows: a save keeps what it finds, so none of them may stay on the new lift.
+            item.suggestedLoad = 0
+            item.plannedLoadsBySet = Array(repeating: 0, count: item.plannedLoadsBySet.count)
             sizedByASwap[item.persistentModelID] = sizedAt
         }
     }
@@ -2753,20 +2758,6 @@ final class SessionScreenViewModel: ObservableObject {
             item.exerciseNameSnapshot = uiExercise.name
             item.targetSets = uiExercise.targetSets
 
-            if let firstSet = uiExercise.sets.first {
-                item.targetReps = firstSet.plannedReps
-                // FIX B — Bodyweight exercises never store a numeric suggested load.
-                // Re-stamping firstSet.plannedLoad unconditionally is what re-seeded the
-                // phantom on every save (open reads suggestedLoad → plannedLoad, save
-                // writes it back). For BW, force 0 so the plan pill stays "BW".
-                item.suggestedLoad = ExerciseCatalog.isBodyweight(exerciseId: uiExercise.exerciseId)
-                    ? 0
-                    : firstSet.plannedLoad
-                if let plannedRIR = firstSet.plannedRIR {
-                    item.targetRIR = plannedRIR
-                }
-            }
-
             let setCount = uiExercise.sets.count
 
             // Resize arrays to match UI
@@ -2833,6 +2824,8 @@ final class SessionScreenViewModel: ObservableObject {
                                     }
                                 }
             }
+
+            item.syncBase()
 
             item.isCompleted = uiExercise.isComplete
             item.coachNote = uiExercise.coachMessage.isEmpty ? nil : uiExercise.coachMessage
