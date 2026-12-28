@@ -221,7 +221,8 @@ final class SessionItemEditServiceTests: XCTestCase {
             XCTAssertEqual(t.item.suggestedLoad, seed)
             XCTAssertEqual(t.item.plannedLoadsBySet, Array(repeating: seed, count: t.item.targetSets))
             if t.waveRaw?.lowercased() == "deload" { XCTAssertLessThan(seed, 100, "the deload size") }
-            else { XCTAssertEqual(seed, 100, "the load last lifted; the 999 decoy never contributes") }
+            else if inBand(t.item, 10) { XCTAssertEqual(seed, 100, "the load last lifted; the 999 decoy never contributes") }
+            else { XCTAssertNotEqual(seed, 100, "10 reps is outside this slot's band: sized to the slot") }
         }
     }
 
@@ -530,8 +531,8 @@ final class SessionItemEditServiceTests: XCTestCase {
             let t = try XCTUnwrap(result.targets.first { $0.waveRaw?.lowercased() == letter })
             let new = try XCTUnwrap(t.seedLoad)
             lines.append("wave \(letter.uppercased()) (\(t.item.targetReps) reps @ RIR \(t.item.targetRIR)): \(new)")
-            // One session of the replacement: both sources are that session, so the load is the one lifted, not resized to the slot.
-            XCTAssertEqual(new, 130)
+            // One session of the replacement: the load is used as lifted only when its 9 reps are inside the slot's band.
+            if inBand(t.item, 9) { XCTAssertEqual(new, 130) } else { XCTAssertNotEqual(new, 130) }
         }
         print("SEED_COMPARE 130x9@RIR2 history, 12-week fixture\n" + lines.joined(separator: "\n"))
     }
@@ -545,6 +546,10 @@ final class SessionItemEditServiceTests: XCTestCase {
     ) -> Service.ChangePlan {
         Service.planChangePrescription(meso: block, dayLabel: day, exerciseId: exercise, letters: letters,
                                        includeDeload: includeDeload, scope: scope, change: change, now: now)
+    }
+
+    private func inBand(_ i: SessionItem, _ reps: Int) -> Bool {
+        ((i.repMin ?? i.targetReps)...max(i.repMin ?? i.targetReps, i.repMax ?? i.targetReps)).contains(reps)
     }
 
     private func letter(_ i: SessionItem) -> String { i.waveRaw?.lowercased() ?? "" }

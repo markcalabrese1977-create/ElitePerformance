@@ -4717,6 +4717,24 @@ final class SwapLoadFieldTests: XCTestCase {
         XCTAssertEqual([item.targetReps, item.targetRIR, item.targetSets], [8, 2, 3], "the slot's prescription stays")
     }
 
+    /// One session of the new lift, so both sources are that session: inside the slot's band the load is used as lifted.
+    func test_swap_tie_insideTheRepBand_keepsTheLoadAsLifted() throws {
+        let (ctx, session, item) = try makeSession(historyLift: nil)
+        item.repMin = 6; item.repMax = 10
+        try past("close_grip_bench_press", daysAgo: 3, loads: [100, 100, 100], reps: [10, 9, 8], rirs: [2, 2, 2], in: ctx)
+        _ = try swapped(session, to: "close_grip_bench_press", ctx)
+        XCTAssertEqual(item.suggestedLoad, 100)
+    }
+
+    func test_swap_tie_outsideTheRepBand_sizesTheLoadToTheSlot() throws {
+        let (ctx, session, item) = try makeSession(historyLift: nil)
+        item.repMin = 6; item.repMax = 10
+        try past("close_grip_bench_press", daysAgo: 3, loads: [100, 100, 100], reps: [15, 15, 14], rirs: [2, 2, 2], in: ctx)
+        _ = try swapped(session, to: "close_grip_bench_press", ctx)
+        XCTAssertGreaterThan(item.suggestedLoad, 100, "15 reps at 100 is more than 100 for 8")
+        XCTAssertEqual(Array(item.plannedLoadsBySet.prefix(3)), Array(repeating: item.suggestedLoad, count: 3))
+    }
+
     func test_swap_clearsPlanEdited_andKeepsRepsRIRsAndBands() throws {
         let (ctx, session, item) = try makeSession(historyLift: "close_grip_bench_press", historyLoad: 80)
         item.planEdited = true

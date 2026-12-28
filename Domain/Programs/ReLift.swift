@@ -5,7 +5,8 @@ import SwiftData
 /// lift's. Swap (session screen) and Replace exercise (Program tab) both read it.
 ///
 /// - Back-off rows: the newer of the last working load (`LoadProjectionService.lastWorkingLoad`) and the load `OpeningLoad` sizes
-///   from the recent best, by the date of the session each comes from. A tie is the last working load.
+///   from the recent best, by the date of the session each comes from. When both come from the same session the load is used as
+///   lifted if that session's reps are inside the slot's rep band, and sized to the slot's reps and RIR if they are not.
 /// - Deload item: `DeloadRule.sizing`, the rule deload items are sized by. No top load.
 /// - Top rows: `OpeningLoad` at the top spec, from past top sets. Never the back-off load.
 /// - Nothing to size from: nil, and the row is left empty (Log asks for a load). A bodyweight lift is always nil.
@@ -77,8 +78,14 @@ enum ReLift {
         memo.last.updateValue(last, forKey: "\(seen)|\(wave)")
         let sized = opening(reps: item.targetReps, rir: item.targetRIR, role: .backOff)
         let sizedDate = sized.sets.map(\.date).max() ?? .distantPast
+        // A load lifted for reps the slot does not ask for is not the slot's load: on a tie the sized one is used then.
+        func inBand(_ last: (load: Double, session: Session)) -> Bool {
+            guard let reps = reps(of: exerciseId, at: last.load, in: last.session) else { return true }
+            let low = item.repMin ?? item.targetReps
+            return (low...max(low, item.repMax ?? item.targetReps)).contains(reps)
+        }
         let backOff: Double
-        if let last, sized.load <= 0 || sizedDate <= last.session.date {
+        if let last, sized.load <= 0 || sizedDate < last.session.date || (sizedDate == last.session.date && inBand(last)) {
             backOff = last.load
         } else {
             backOff = sized.load
@@ -89,5 +96,18 @@ enum ReLift {
             top = kept(opening(reps: item.topRepMin ?? item.targetReps, rir: item.topRIR ?? item.targetRIR, role: .top).load)
         }
         return Loads(backOff: kept(backOff), top: top)
+    }
+
+    /// The reps a session did the lift for: the middle of its back-off working sets, from the item the last working load came from.
+    private static func reps(of exerciseId: String, at load: Double, in session: Session) -> Int? {
+        let canonical = ExerciseCatalog.canonicalExerciseId(for: exerciseId)
+        for item in session.items.sorted(by: { $0.order < $1.order })
+        where ExerciseCatalog.canonicalExerciseId(for: item.exerciseId) == canonical {
+            let rows = WorkingSetFilter.workingRows(of: item, role: .backOff)
+            guard rows.last?.load == load else { continue }
+            let reps = rows.map(\.reps).sorted()
+            return reps[reps.count / 2]
+        }
+        return nil
     }
 }
