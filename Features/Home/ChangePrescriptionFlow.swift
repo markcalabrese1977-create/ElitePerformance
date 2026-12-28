@@ -10,6 +10,12 @@ import SwiftData
 enum PlanStepperEdits {
 
 
+    /// The counts the work-set stepper offers: up to 6 to add, and an item already above that keeps its own count (a stepper
+    /// whose value is outside its range would pull the count back to 6). Down to the logged sets.
+    static func setRange(_ item: SessionItem) -> ClosedRange<Int> {
+        max(1, min(item.loggedSetFloor, item.targetSets, 6))...max(6, item.targetSets)
+    }
+
     /// Work-set stepper: this session's set count. The wave's set band (`setMin`/`setMax`) widens to
     /// include it and never narrows, so the "3–4 sets" label cannot exclude the real count.
     static func setSets(_ item: SessionItem, to requested: Int) {

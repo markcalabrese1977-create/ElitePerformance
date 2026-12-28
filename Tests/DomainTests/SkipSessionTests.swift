@@ -679,3 +679,44 @@ final class SaveKeepsTheDropNoteTests: SkipSessionTestCase {
         XCTAssertEqual(i.dropSetPatternsBySet[1], "55x4")
     }
 }
+
+// MARK: - The set stepper on an item above six sets
+
+@MainActor
+final class SetStepperAboveSixTests: SkipSessionTestCase {
+    /// Eight stored rows, the first `logged` of them done, each with its own numbers.
+    private func eight(logged: Int) throws -> SessionItem {
+        let i = item()
+        i.targetSets = 8
+        i.plannedRepsBySet = [8, 8, 8, 8, 8, 8, 8, 9]; i.plannedLoadsBySet = [100, 100, 100, 100, 100, 100, 100, 95]
+        i.plannedRIRsBySet = [2, 2, 2, 2, 2, 2, 2, 1]
+        i.actualReps = (0..<8).map { $0 < logged ? 8 : 0 }; i.actualLoads = (0..<8).map { $0 < logged ? 100 : 0 }
+        let ctx = try context()
+        session(ctx, block(ctx), at(12, 18, 5), i)
+        try ctx.save()
+        return i
+    }
+
+    private func rows(_ i: SessionItem) -> [[Double]] {
+        [i.plannedRepsBySet.map(Double.init), i.plannedLoadsBySet, i.plannedRIRsBySet.map(Double.init), i.actualReps.map(Double.init), i.actualLoads]
+    }
+
+    func test_itsOwnCountIsInRange() throws {
+        XCTAssertEqual(PlanStepperEdits.setRange(try eight(logged: 0)), 1...8)
+        XCTAssertEqual(PlanStepperEdits.setRange(try eight(logged: 7)), 6...8)
+    }
+
+    func test_everyCountItOffers_keepsEveryStoredRow() throws {
+        for logged in [0, 7] {
+            let i = try eight(logged: logged), before = rows(i)
+            while i.targetSets > PlanStepperEdits.setRange(i).lowerBound {
+                let was = i.targetSets
+                PlanStepperEdits.setSets(i, to: was - 1)
+                guard i.targetSets < was else { break }      // held at the logged sets
+                XCTAssertEqual(rows(i), before, "\(logged) logged, at \(i.targetSets) sets")
+            }
+            XCTAssertEqual(i.targetSets, logged == 0 ? 1 : 7)
+            XCTAssertEqual(rows(i), before)
+        }
+    }
+}
