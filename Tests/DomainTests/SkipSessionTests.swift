@@ -706,6 +706,11 @@ final class SetStepperAboveSixTests: SkipSessionTestCase {
         XCTAssertEqual(PlanStepperEdits.setRange(try eight(logged: 7)), 6...8)
     }
 
+    /// `rows` with the three planned arrays ending at `count`: "-" drops the removed set's planned row. The logged arrays are whole.
+    private func endingThePlan(_ rows: [[Double]], at count: Int) -> [[Double]] {
+        rows.prefix(3).map { Array($0.prefix(count)) } + rows.dropFirst(3)
+    }
+
     func test_everyCountItOffers_keepsEveryStoredRow() throws {
         for logged in [0, 7] {
             let i = try eight(logged: logged), before = rows(i)
@@ -713,10 +718,10 @@ final class SetStepperAboveSixTests: SkipSessionTestCase {
                 let was = i.targetSets
                 PlanStepperEdits.setSets(i, to: was - 1)
                 guard i.targetSets < was else { break }      // held at the logged sets
-                XCTAssertEqual(rows(i), before, "\(logged) logged, at \(i.targetSets) sets")
+                XCTAssertEqual(rows(i), endingThePlan(before, at: i.targetSets), "\(logged) logged, at \(i.targetSets) sets")
             }
             XCTAssertEqual(i.targetSets, logged == 0 ? 1 : 7)
-            XCTAssertEqual(rows(i), before)
+            XCTAssertEqual(rows(i), endingThePlan(before, at: i.targetSets))
         }
     }
 }
