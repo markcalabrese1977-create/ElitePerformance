@@ -1004,3 +1004,30 @@ final class DerivedRepRangeIgnoresZeroRowsTests: SkipSessionTestCase {
         XCTAssertEqual(decision(planned: [0, 0, 0], reps: 5), decision(planned: [8, 8, 8], reps: 5))
     }
 }
+
+// MARK: - "Add exercise" builds the same item on both screens
+
+@MainActor
+final class AddExerciseOneBuilderTests: SkipSessionTestCase {
+    private func added(_ id: String, onProgramTab: Bool) throws -> SessionItem {
+        let ctx = try context(), s = session(ctx, block(ctx), at(12, 18, 5), item(id: "lat_pulldown"))
+        try ctx.save(); pin(at(12, 18, 18))
+        let lift = try XCTUnwrap(ExerciseCatalog.all.first { $0.id == id })
+        if onProgramTab { ProgramDayDetailView.attachExercise(lift, to: s, context: ctx) }
+        else { SessionScreenViewModel(session: s).addExercise(lift, context: ctx) }
+        return try XCTUnwrap(s.items.first { $0.exerciseId == id })
+    }
+
+    private func prescription(_ i: SessionItem) -> [String] {
+        ["\(i.targetSets)", "\(i.targetReps)", "\(i.targetRIR)", "\(String(describing: i.repMin))-\(String(describing: i.repMax))",
+         "\(i.plannedRepsBySet)", "\(i.plannedRIRsBySet)", "\(i.plannedLoadsBySet)"]
+    }
+
+    func test_bothScreensGiveTheSameSetsRepsRIRAndBand() throws {
+        for (id, reps) in [("bench_press", 10), ("leg_extension", 12)] {
+            let today = try added(id, onProgramTab: false), program = try added(id, onProgramTab: true)
+            XCTAssertEqual([today.targetSets, today.targetReps, today.targetRIR], [3, reps, 2], id)
+            XCTAssertEqual(prescription(program), prescription(today), id)
+        }
+    }
+}

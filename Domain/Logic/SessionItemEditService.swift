@@ -537,6 +537,62 @@ struct PrescriptionChange: Equatable {
 
 // MARK: - The note under an exercise
 
+// MARK: - Add exercise
+
+extension SessionItemEditService {
+    /// The one builder behind "Add exercise" on the session screen and the Program tab: 3 sets of 10 (compound) or 12
+    /// (isolation) at RIR 2, with the lift's rep band and last load. A wave block gives the slot its wave prescription
+    /// instead; a maintenance block its own. The item is attached to `session`; the caller saves.
+    @discardableResult
+    static func addExercise(_ catalog: CatalogExercise, to session: Session, context: ModelContext, entry: String) -> SessionItem {
+        let load = UserProfile.clampedLoad(
+            LoadProjectionService.lastKnownLoad(for: catalog.id, currentSession: session, context: context),
+            exerciseId: catalog.id,
+            profile: try? context.fetch(FetchDescriptor<UserProfile>()).first
+        )
+        // The deload-style prescription is how the coaching engine recognizes a maintenance exercise (waveRaw == "deload").
+        let isMaintenance = session.meso?.isMaintenance == true
+        let sets = isMaintenance ? 2 : 3
+        let reps = isMaintenance ? 10 : (catalog.isCompound ? 10 : 12)
+        let rir = isMaintenance ? 3 : 2
+        let slots = isMaintenance ? 2 : 4
+
+        let item = SessionItem(
+            order: (session.items.map(\.order).max() ?? 0) + 1,
+            exerciseId: catalog.id,
+            exerciseNameSnapshot: catalog.name,
+            targetReps: reps,
+            targetSets: sets,
+            targetRIR: rir,
+            suggestedLoad: load,
+            plannedRepsBySet: Array(repeating: reps, count: slots),
+            plannedLoadsBySet: Array(repeating: load, count: slots),
+            plannedRIRsBySet: Array(repeating: rir, count: slots),
+            actualReps: Array(repeating: 0, count: slots),
+            actualLoads: Array(repeating: 0.0, count: slots),
+            actualRIRs: RIREntry.unsetArray(count: slots)
+        )
+        if isMaintenance {
+            item.waveRaw = WaveType.deload.rawValue
+            item.priorityRaw = ExercisePriority.standard.rawValue
+            item.setMin = 2; item.setMax = 3
+            item.repMin = 8; item.repMax = 12
+            item.targetRIRMin = 3; item.targetRIRMax = 4
+            item.intensifierRaw = IntensifierType.none.rawValue
+            item.prescriptionNotes = "Maintenance — hold loads, manage fatigue."
+        } else {
+            let all = (try? context.fetch(FetchDescriptor<Session>())) ?? []
+            WaveSlotRestore.restore(item, in: session, allSessions: all, entry: entry)
+        }
+        item.storeRepBandIfNone()
+        session.items.append(item)
+        context.insert(item)
+        // The new item takes its load now by the startup rules (held, estimated, cross-day), not at the next launch.
+        if !isMaintenance { PlaceholderRefresh.refreshNewItem(item, in: context) }
+        return item
+    }
+}
+
 extension SessionItem {
     /// The line the session screen shows under the exercise name: `intensifierNotes` if it has text, else
     /// `prescriptionNotes` (both trimmed). Defined once in `NoteFields.displayed`, which
