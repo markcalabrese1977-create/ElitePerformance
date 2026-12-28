@@ -483,22 +483,55 @@ final class HealthKitLinkKeptTests: XCTestCase {
         XCTAssertFalse(source.calls.contains("workouts"), "no search for another workout")
     }
 
-    func test_nothingStoredIsOverwritten() async throws {
+    func test_anIncompleteSeries_andTheValuesReadWithIt_areReadAgain() async throws {
         let ctx = try makeContext()
         let mine = workout()
         let graphOnly = bare(ctx, to: mine.uuid)
         graphOnly.hkHeartRateSeriesBPM = [99]; graphOnly.hkHeartRateSeriesStepSeconds = 7; graphOnly.hkTotalCalories = 22
+        graphOnly.hkAvgHeartRate = 90; graphOnly.hkMaxHeartRate = 91
         let zonesOnly = bare(ctx, to: mine.uuid)
         zonesOnly.hkZone2Seconds = 33
         await HealthKitWorkoutSummarySyncService.refreshRecentLinked(in: ctx, now: end.addingTimeInterval(3600),
                                                                      source: FakeSource(workouts: [mine], samples: during))
-        XCTAssertEqual(graphOnly.hkHeartRateSeriesBPM, [99])
-        XCTAssertEqual(graphOnly.hkHeartRateSeriesStepSeconds, 7)
-        XCTAssertEqual(graphOnly.hkTotalCalories, 22)
-        XCTAssertGreaterThan(zoneTotal(graphOnly), 0, "its zones were empty")
-        XCTAssertEqual(zoneTotal(zonesOnly), 33)
-        XCTAssertEqual(zonesOnly.hkZone2Seconds, 33)
-        XCTAssertEqual(zonesOnly.hkHeartRateSeriesBPM.first, 140, "its graph was empty")
+        XCTAssertEqual(graphOnly.hkHeartRateSeriesBPM.first, 140)
+        XCTAssertEqual(graphOnly.hkHeartRateSeriesStepSeconds, 20)
+        XCTAssertEqual([graphOnly.hkTotalCalories, graphOnly.hkAvgHeartRate, graphOnly.hkMaxHeartRate], [120, 130, 150])
+        XCTAssertGreaterThan(zoneTotal(graphOnly), 0)
+        XCTAssertEqual(zonesOnly.hkHeartRateSeriesBPM.first, 140)
+        XCTAssertGreaterThan(zoneTotal(zonesOnly), 33, "zones without a graph are read again with it")
+    }
+
+    func test_aCompleteSeries_andEveryValueStoredWithIt_areNeverChanged_alsoByASecondComplete() async throws {
+        let ctx = try makeContext()
+        // Recent by the real clock, which a second Complete uses.
+        let done = Date().addingTimeInterval(-3600)
+        let mine = HKWorkout(activityType: .traditionalStrengthTraining, start: done.addingTimeInterval(-2700), end: done)
+        let s = Session(date: done, status: .completed, weekIndex: 1, dayLabel: "Push", items: [])
+        s.completedAt = done
+        ctx.insert(s)
+        s.hkWorkoutUUID = mine.uuid.uuidString; s.hkWorkoutStart = mine.startDate; s.hkWorkoutEnd = done; s.hkDuration = 100
+        s.hkActiveCalories = 11; s.hkTotalCalories = 22; s.hkAvgHeartRate = 90; s.hkMaxHeartRate = 91
+        s.hkZone1Seconds = 1; s.hkZone2Seconds = 2; s.hkZone3Seconds = 3; s.hkZone4Seconds = 4; s.hkZone5Seconds = 5
+        s.hkHeartRateSeriesBPM = [99, 98]; s.hkHeartRateSeriesStepSeconds = 7
+        s.hkPostWorkoutHeartRateBPM = [97, 96]; s.hkPostWorkoutHeartRateStepSeconds = 5
+        s.hkGraphComplete = true; s.hkRecoveryComplete = true
+        func everything() -> [String] {
+            ["\(s.hkWorkoutUUID ?? "-")", "\(s.hkDuration)", "\(s.hkActiveCalories)", "\(s.hkTotalCalories)", "\(s.hkAvgHeartRate)",
+             "\(s.hkMaxHeartRate)", "\(s.hkZone1Seconds) \(s.hkZone2Seconds) \(s.hkZone3Seconds) \(s.hkZone4Seconds) \(s.hkZone5Seconds)",
+             "\(s.hkHeartRateSeriesBPM) \(s.hkHeartRateSeriesStepSeconds)",
+             "\(s.hkPostWorkoutHeartRateBPM) \(s.hkPostWorkoutHeartRateStepSeconds)", "\(String(describing: s.hkGraphComplete))",
+             "\(String(describing: s.hkRecoveryComplete))"]
+        }
+        let before = everything()
+        let readings = [-2000.0, -10, 1, 60, 119].map { offset -> HKQuantitySample in
+            HKQuantitySample(type: HKQuantityType(.heartRate), quantity: HKQuantity(unit: HKUnit.count().unitDivided(by: .minute()), doubleValue: 140),
+                             start: done.addingTimeInterval(offset), end: done.addingTimeInterval(offset))
+        }
+        let source = FakeSource(workouts: [mine], samples: readings)
+        await HealthKitWorkoutSummarySyncService.refreshRecentLinked(in: ctx, source: source)
+        await HealthKitWorkoutSummarySyncService.syncForCompletedSession(s, in: ctx, source: source)   // a second Complete
+        XCTAssertEqual(everything(), before)
+        XCTAssertEqual(source.calls, [], "Health is not asked")
     }
 
     func test_aSessionCompletedMoreThanTwoDaysAgo_getsNoGraphZonesOrCalories() async throws {
