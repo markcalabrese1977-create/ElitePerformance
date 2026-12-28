@@ -53,8 +53,10 @@ enum SessionItemEditService {
         let waveRaw: String?
         /// "4 x 8-12 @ RIR 2-3" — straight from the item's own prescription.
         let prescription: String
-        /// Load the replacement starts at, from completed history. Nil: nothing to seed from (the item starts at 0).
+        /// Back-off load the replacement starts at (`ReLift`). Nil: nothing to size from (the item starts at 0).
         let seedLoad: Double?
+        /// Top-row load (`ReLift`). Nil: no top set, or nothing to size it from.
+        let topLoad: Double?
     }
 
     struct ReplacePlan {
@@ -136,12 +138,8 @@ enum SessionItemEditService {
             return plan([], candidates.map { Refusal(session: $0.session, reason: .sameExercise) } + refusals)
         }
 
-        let allSessions = (try? context.fetch(FetchDescriptor<Session>())) ?? []
-        let custom = (try? context.fetch(FetchDescriptor<CustomExercise>())) ?? []
-        let profile = try? context.fetch(FetchDescriptor<UserProfile>()).first
-        let unit = profile?.loadUnit ?? .lb
-
         var targets: [Target] = []
+        let memo = ReLift.Memo()
         for (session, item) in candidates {
             if let reason = safetyRefusal(meso: meso, session: session) {
                 refusals.append(Refusal(session: session, reason: reason)); continue
@@ -149,14 +147,10 @@ enum SessionItemEditService {
             if session.items.contains(where: { ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) == to }) {
                 refusals.append(Refusal(session: session, reason: .alreadyContainsReplacement)); continue
             }
-            // The seed never exceeds the lifter's max for the replacement (no max / fixed-load / bodyweight: unchanged).
-            let seed = HistorySeedLoad.load(
-                for: to, goalReps: item.targetReps, targetRIR: item.targetRIR, in: allSessions,
-                loadIncrement: UserProfile.loadStep(for: to, profile: profile, unit: unit), unit: unit, bodyWeight: profile?.bodyWeight, customExercises: custom, referenceDate: now
-            ).map { UserProfile.clampedLoad($0, exerciseId: to, profile: profile, customExercises: custom) }
+            let loads = ReLift.loads(to: to, for: item, in: session, context: context, now: now, memo: memo)
             targets.append(Target(
                 session: session, item: item, date: session.date, weekIndex: session.weekIndex,
-                waveRaw: item.waveRaw, prescription: prescriptionSummary(item), seedLoad: seed
+                waveRaw: item.waveRaw, prescription: prescriptionSummary(item), seedLoad: loads.backOff, topLoad: loads.top
             ))
         }
         return plan(targets, refusals)
@@ -268,11 +262,11 @@ enum SessionItemEditService {
             item.setDrafts = nil      // typed for the old lift
 
             let sets = max(0, item.targetSets)
-            // A top set (its role, range and RIR) survives a replace; its load restarts at 0 for the new lift.
+            // A top set (its role, range and RIR) survives a replace; its load is the new lift's own.
             let rows = sets + item.topCount
             let seed = target.seedLoad ?? 0
             item.suggestedLoad = seed
-            item.plannedLoadsBySet = Array(repeating: seed, count: sets) + Array(repeating: 0.0, count: item.topCount)
+            item.plannedLoadsBySet = Array(repeating: seed, count: sets) + Array(repeating: target.topLoad ?? 0, count: item.topCount)
 
             item.actualLoads = Array(repeating: 0.0, count: rows)
             item.actualReps = Array(repeating: 0, count: rows)

@@ -215,20 +215,45 @@ final class SessionItemEditServiceTests: XCTestCase {
 
         let now = other.date.addingTimeInterval(86400)
         let result = plan(block, ctx, p, now: now)
-        let expected = try XCTUnwrap(HistorySeedLoad.load(
-            for: p.y, goalReps: try XCTUnwrap(result.targets.first).item.targetReps,
-            targetRIR: try XCTUnwrap(result.targets.first).item.targetRIR,
-            in: (try ctx.fetch(FetchDescriptor<Session>())), loadIncrement: 2.5, referenceDate: now))
-        XCTAssertGreaterThan(expected, 0)
-        XCTAssertLessThan(expected, 200, "the 999 decoy never contributes")
-
         try Service.apply(result, in: ctx)
         for t in result.targets {
             let seed = try XCTUnwrap(t.seedLoad)
             XCTAssertEqual(t.item.suggestedLoad, seed)
             XCTAssertEqual(t.item.plannedLoadsBySet, Array(repeating: seed, count: t.item.targetSets))
-            XCTAssertLessThan(seed, 200)
+            if t.waveRaw?.lowercased() == "deload" { XCTAssertLessThan(seed, 100, "the deload size") }
+            else { XCTAssertEqual(seed, 100, "the load last lifted; the 999 decoy never contributes") }
         }
+    }
+
+    /// Replace sizes as swap does: the deload size on a deload item, the top row its own load, and the preview shows what is written.
+    func test_replace_takesTheDeloadSize_andSizesTheTopRow() throws {
+        let (ctx, block) = try makeBlock()
+        let p = try pick(block)
+        let days = sessions(block).filter { $0.dayLabel == p.day && item($0, p.x) != nil }
+        let other = try XCTUnwrap(sessions(block).first { $0.dayLabel != p.day })
+        other.items.append(SessionItem(order: 99, exerciseId: p.y, targetReps: 8, targetSets: 3, targetRIR: 2, suggestedLoad: 0,
+                                       actualReps: [8, 8, 8], actualLoads: [100, 100, 100]))
+        other.status = .completed
+        let deload = try XCTUnwrap(item(days[days.count - 1], p.x)), top = try XCTUnwrap(item(days[days.count - 2], p.x))
+        deload.waveRaw = "deload"
+        top.setRolesBySet = Array(repeating: "", count: top.targetSets) + ["top"]
+        top.topRepMin = 3; top.topRepMax = 5; top.topRIR = 1
+        try ctx.save()
+
+        let now = other.date.addingTimeInterval(86400)
+        let result = plan(block, ctx, p, now: now)
+        try Service.apply(result, in: ctx)
+
+        let size = DeloadRule.sizing(exerciseId: p.y, repMin: deload.repMin ?? deload.targetReps, in: try ctx.fetch(FetchDescriptor<Session>()),
+                                     profile: nil, unit: .lb, customExercises: [], referenceDate: now)
+        XCTAssertGreaterThan(size.load, 0)
+        XCTAssertEqual(deload.suggestedLoad, size.load)
+        XCTAssertEqual(deload.plannedLoadsBySet, Array(repeating: size.load, count: deload.targetSets))
+        XCTAssertEqual(result.targets.first { $0.item === deload }?.seedLoad, size.load, "the preview shows what is written")
+
+        XCTAssertEqual(Array(top.plannedLoadsBySet.prefix(top.targetSets)), Array(repeating: 100.0, count: top.targetSets))
+        XCTAssertEqual(top.plannedLoadsBySet.count, top.targetSets + 1)
+        XCTAssertGreaterThan(top.plannedLoadsBySet[top.targetSets], 100, "the top row's own load")
     }
 
     // MARK: - Refusals
@@ -503,13 +528,10 @@ final class SessionItemEditServiceTests: XCTestCase {
         var lines: [String] = []
         for letter in ["a", "b", "c"] {
             let t = try XCTUnwrap(result.targets.first { $0.waveRaw?.lowercased() == letter })
-            let reps = t.item.targetReps, rir = t.item.targetRIR
-            // C3 formula: e1RM from reps only.
-            let oldE1 = E1RMCalculator.e1RM(load: 130, reps: 9)
-            let old = E1RMCalculator.rounded(E1RMCalculator.load(for: oldE1, reps: reps, targetRIR: rir), increment: 2.5)
             let new = try XCTUnwrap(t.seedLoad)
-            lines.append("wave \(letter.uppercased()) (\(reps) reps @ RIR \(rir)): C3 \(old) -> C3b \(new)")
-            XCTAssertLessThanOrEqual(new, old, "no RIR credit: the seed is the reps-only load rounded down")
+            lines.append("wave \(letter.uppercased()) (\(t.item.targetReps) reps @ RIR \(t.item.targetRIR)): \(new)")
+            // One session of the replacement: both sources are that session, so the load is the one lifted, not resized to the slot.
+            XCTAssertEqual(new, 130)
         }
         print("SEED_COMPARE 130x9@RIR2 history, 12-week fixture\n" + lines.joined(separator: "\n"))
     }

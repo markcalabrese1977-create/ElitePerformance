@@ -22,12 +22,22 @@ enum ReLift {
         func load(isTop: Bool) -> Double { (isTop ? top : backOff) ?? 0 }
     }
 
+    /// What one plan over many sessions reads once and works out once: targets with the same history and slot share the answer.
+    /// Good for one replacement lift, one `now` and one unchanged store.
+    final class Memo {
+        fileprivate var sessions: [Session]?
+        fileprivate var ratings: [Int: Bool] = [:]
+        fileprivate var last: [String: (load: Double, session: Session)?] = [:]
+        fileprivate var sized: [String: OpeningLoad.Sizing] = [:]
+    }
+
     static func loads(to exerciseId: String, for item: SessionItem, in session: Session, context: ModelContext,
-                      now: Date, calendar: Calendar = .current) -> Loads {
+                      now: Date, calendar: Calendar = .current, memo: Memo = Memo()) -> Loads {
         let custom = (try? context.fetch(FetchDescriptor<CustomExercise>())) ?? []
         if ExerciseCatalog.isBodyweight(exerciseId: exerciseId, customExercises: custom) { return Loads() }
         let profile = try? context.fetch(FetchDescriptor<UserProfile>()).first
-        let all = (try? context.fetch(FetchDescriptor<Session>())) ?? []
+        let all = memo.sessions ?? (try? context.fetch(FetchDescriptor<Session>())) ?? []
+        memo.sessions = all
         func kept(_ load: Double) -> Double? {
             let value = UserProfile.clampedLoad(load, exerciseId: exerciseId, profile: profile, customExercises: custom)
             return value > 0 ? value : nil
@@ -40,20 +50,31 @@ enum ReLift {
         }
 
         let today = calendar.startOfDay(for: now)
-        let history = all.filter { $0.date < session.date && $0.persistentModelID != session.persistentModelID }
+        let history = all.filter { $0.status == .completed && $0.date < session.date && $0.persistentModelID != session.persistentModelID }
         let recentStart = calendar.date(byAdding: .day, value: -recentDays, to: today) ?? today
         let recent = history.filter { $0.date >= recentStart }
-        let lastDone = history.filter { $0.status == .completed && $0.countsAsPerformance }.max { $0.date < $1.date }
-        let settings = OpeningLoad.Settings(
-            profile: profile, customExercises: custom, effortOff: EffortTracking.mode == .off,
-            ratingsAllZero: CoachingEngine.lifterRatingsUninformative(asOf: lastDone, allSessions: history, policy: .shipped),
-            referenceDate: today)
+        // Completed sessions earlier than this one: two targets with the same count see the same history.
+        let seen = history.count
+        let lastDone = history.filter(\.countsAsPerformance).max { $0.date < $1.date }
+        let allZero = memo.ratings[seen]
+            ?? CoachingEngine.lifterRatingsUninformative(asOf: lastDone, allSessions: history, policy: .shipped)
+        memo.ratings[seen] = allZero
+        let settings = OpeningLoad.Settings(profile: profile, customExercises: custom, effortOff: EffortTracking.mode == .off,
+                                            ratingsAllZero: allZero, referenceDate: today)
         func opening(reps: Int, rir: Int, role: WorkingSetFilter.Role) -> OpeningLoad.Sizing {
-            OpeningLoad.size(for: exerciseId, goalReps: reps, targetRIR: rir, role: role, verdict: nil,
-                             previousBlock: recent, history: history, blockStart: today, settings: settings)
+            let key = "\(seen)|\(reps)|\(rir)|\(role)"
+            let sizing = memo.sized[key] ?? OpeningLoad.size(for: exerciseId, goalReps: reps, targetRIR: rir, role: role, verdict: nil,
+                                                             previousBlock: recent, history: history, blockStart: today, settings: settings)
+            memo.sized[key] = sizing
+            return sizing
         }
 
-        let last = LoadProjectionService.lastWorkingLoad(for: exerciseId, currentSession: session, context: context, customExercises: custom)
+        // `lastWorkingLoad` reads the session for its date and its wave letter only.
+        let wave = session.items.sorted { $0.order < $1.order }
+            .compactMap { $0.waveRaw?.trimmingCharacters(in: .whitespaces).lowercased() }.first { !$0.isEmpty } ?? ""
+        let last = memo.last["\(seen)|\(wave)"]
+            ?? LoadProjectionService.lastWorkingLoad(for: exerciseId, currentSession: session, context: context, customExercises: custom)
+        memo.last.updateValue(last, forKey: "\(seen)|\(wave)")
         let sized = opening(reps: item.targetReps, rir: item.targetRIR, role: .backOff)
         let sizedDate = sized.sets.map(\.date).max() ?? .distantPast
         let backOff: Double
