@@ -649,7 +649,7 @@ final class HealthKitMeasuredSeriesTests: XCTestCase {
     private func storedBefore(_ ctx: ModelContext) -> Session {
         let s = session(ctx, completedAfter: 14)
         s.hkWorkoutUUID = mine.uuid.uuidString; s.hkWorkoutStart = mine.startDate; s.hkWorkoutEnd = mine.endDate
-        s.hkPostWorkoutHeartRateBPM = [150, 148, 146, 144] + Array(repeating: 142, count: 20); s.hkPostWorkoutHeartRateStepSeconds = 5
+        s.hkPostWorkoutHeartRateBPM = [150, 148, 144] + Array(repeating: 142, count: 21); s.hkPostWorkoutHeartRateStepSeconds = 5
         s.hkHeartRateSeriesBPM = [99]; s.hkHeartRateSeriesStepSeconds = 7
         s.hkAvgHeartRate = 90; s.hkMaxHeartRate = 91; s.hkTotalCalories = 22; s.hkZone2Seconds = 33
         return s
@@ -698,6 +698,28 @@ final class HealthKitMeasuredSeriesTests: XCTestCase {
         let before = s.hkPostWorkoutHeartRateBPM
         await refresh(ctx, at: 1800, source(toTheEnd + fiveReadings))
         XCTAssertEqual(s.hkPostWorkoutHeartRateBPM, before)
+    }
+
+    func test_aReReadWithFewerReadings_leavesTheGraphAndEverythingReadWithIt() async throws {
+        let ctx = try makeContext()
+        let s = session(ctx, completedAfter: 900)
+        await HealthKitWorkoutSummarySyncService.syncForCompletedSession(s, in: ctx, source: source(cutOff + allTwoMinutes))
+        XCTAssertEqual(s.hkGraphComplete, false)
+        s.hkAvgHeartRate = 90; s.hkMaxHeartRate = 91; s.hkTotalCalories = 22; s.hkZone2Seconds = 33
+        let before = stored(s) + ["\(s.hkZone1Seconds) \(s.hkZone3Seconds) \(s.hkZone4Seconds) \(s.hkZone5Seconds)"]
+        await refresh(ctx, at: 1800, source([beat(-2400, 100), beat(-1800, 100)] + allTwoMinutes))
+        XCTAssertEqual(stored(s) + ["\(s.hkZone1Seconds) \(s.hkZone3Seconds) \(s.hkZone4Seconds) \(s.hkZone5Seconds)"], before)
+        XCTAssertEqual(s.hkGraphComplete, false)
+    }
+
+    func test_aSeriesStoredBefore_isKeptWhenTheReReadHasFewerReadingsThanItCertainlyHolds() async throws {
+        let ctx = try makeContext()
+        let s = storedBefore(ctx)
+        s.hkHeartRateSeriesBPM = [110, 120, 130, 135, 138, 150, 150, 150]; s.hkHeartRateSeriesStepSeconds = 20
+        let before = stored(s)
+        // Two points of recovery and three of graph; the stored series certainly hold three and five.
+        await refresh(ctx, at: 3600, source([beat(-2700, 100), beat(-2660, 101), beat(1, 90), beat(6, 91)]))
+        XCTAssertEqual(stored(s), before)
     }
 
     func test_aSeriesStoredBeforeThisBuild_isReadAgainInsideTwoDays_andLeftAloneAfter() async throws {

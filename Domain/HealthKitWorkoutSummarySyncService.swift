@@ -253,8 +253,8 @@ enum HealthKitWorkoutSummarySyncService {
             if needsRecovery,
                !session.hkPostWorkoutHeartRateBPM.isEmpty || now >= workout.endDate.addingTimeInterval(recoveryLength),
                let post = try await recoverySeries(after: workout.endDate, source: source),
-               // Never shorter than a series already measured; one stored before may be padded, so any read replaces it.
-               session.hkRecoveryComplete == nil || post.series.count >= session.hkPostWorkoutHeartRateBPM.count {
+               // A re-read never shortens what is stored.
+               post.series.count >= measuredCount(session.hkPostWorkoutHeartRateBPM, recorded: session.hkRecoveryComplete != nil) {
                 session.hkPostWorkoutHeartRateBPM = post.series
                 session.hkPostWorkoutHeartRateStepSeconds = post.step
                 session.hkRecoveryComplete = post.complete
@@ -268,12 +268,20 @@ enum HealthKitWorkoutSummarySyncService {
         }
     }
 
+    /// How many points of a stored series are certainly measured. One stored before completeness was recorded may end in repeats of
+    /// its last reading, which cannot be told from real ones, so its final run of equal values is not counted.
+    private static func measuredCount(_ series: [Double], recorded: Bool) -> Int {
+        guard !recorded, let last = series.last else { return series.count }
+        return series.count - series.reversed().prefix { $0 == last }.count
+    }
+
     private static func hasNoZones(_ s: Session) -> Bool {
         [s.hkZone1Seconds, s.hkZone2Seconds, s.hkZone3Seconds, s.hkZone4Seconds, s.hkZone5Seconds].allSatisfy { $0 == 0 }
     }
 
     /// The graph, zones, average, max and calories of a linked session: the empty ones, or with `replacing` (the graph was not
-    /// complete) all that Health can now give. Nothing is replaced by an empty value. Every read happens before the first write.
+    /// complete) all that Health can now give. Nothing is replaced by an empty value, and when the new graph has fewer readings
+    /// than the stored one, the stored graph and the values read with it stay. Every read happens before the first write.
     /// Returns whether anything was written.
     @MainActor
     private static func fillSeries(_ session: Session, from workout: HKWorkout, replacing: Bool, in context: ModelContext,
@@ -300,6 +308,11 @@ enum HealthKitWorkoutSummarySyncService {
             }
         }
 
+        // A re-read never shortens: a poorer one only fills what is empty.
+        let replacing = replacing && series.map {
+            $0.series.count >= measuredCount(session.hkHeartRateSeriesBPM, recorded: session.hkGraphComplete != nil)
+        } ?? false
+
         var changed = false
         func write(_ field: ReferenceWritableKeyPath<Session, Double>, _ value: Double) {
             guard value > 0, replacing || session[keyPath: field] == 0 else { return }
@@ -310,8 +323,7 @@ enum HealthKitWorkoutSummarySyncService {
         write(\.hkTotalCalories, total)
         write(\.hkAvgHeartRate, stats.avg)
         write(\.hkMaxHeartRate, stats.max)
-        if let series, session.hkHeartRateSeriesBPM.isEmpty
-            || (replacing && (session.hkGraphComplete == nil || series.series.count >= session.hkHeartRateSeriesBPM.count)) {
+        if let series, replacing || session.hkHeartRateSeriesBPM.isEmpty {
             session.hkHeartRateSeriesBPM = series.series
             session.hkHeartRateSeriesStepSeconds = series.step
             session.hkGraphComplete = series.complete
