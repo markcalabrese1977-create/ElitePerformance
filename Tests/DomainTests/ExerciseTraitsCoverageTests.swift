@@ -191,7 +191,7 @@ final class ExerciseTraitsCoverageTests: XCTestCase {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         let snapshot = try decoder.decode(BackupSnapshotV1.self, from: data)
-        let customs = snapshot.customExercises
+        let customs = snapshot.customExercises ?? []
         print("TRAITS| fixture customs: \(customs.count)")
 
         let byName = Dictionary(grouping: ExerciseCatalog.builtIn, by: { folded($0.name) })

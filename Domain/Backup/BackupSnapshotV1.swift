@@ -10,7 +10,8 @@ struct BackupSnapshotV1: Codable {
     let sessions: [SessionBackupDTO]
     let sessionHistory: [SessionHistoryBackupDTO]
     let exerciseNotes: [ExerciseNoteBackupDTO]
-    let customExercises: [CustomExerciseBackupDTO]
+    /// Absent from backups made before custom exercises moved out of UserDefaults: nil, restored as none.
+    let customExercises: [CustomExerciseBackupDTO]?
 
     // Added (backup-completeness fix). Optional so OLD backup files that predate
     // this key still decode: synthesized Codable maps an absent key to nil.
@@ -260,7 +261,8 @@ struct SessionItemBackupDTO: Codable {
     let actualRIRs: [Int]
     let usedRestPauseFlags: [Bool]
     let restPausePatternsBySet: [String]
-        let dropSetPatternsBySet: [String]
+    /// Absent from backups made before drop sets were exported: nil, restored as none.
+    let dropSetPatternsBySet: [String]?
     let setFeedbackBySet: [String]?
         let pumpRatingsBySet: [Int]?
 

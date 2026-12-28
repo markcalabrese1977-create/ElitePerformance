@@ -1095,3 +1095,40 @@ final class PropagateAddedExerciseRowsTests: SkipSessionTestCase {
         XCTAssertEqual(t.plannedLoadsBySet, [100, 100, 100, 120])
     }
 }
+
+// MARK: - Backups made before two fields existed
+
+@MainActor
+final class OldBackupWithoutTwoFieldsTests: SkipSessionTestCase {
+    func test_aBackupWithoutCustomExercisesAndDropSetsImports() throws {
+        let from = try context(), b = block(from)
+        let trained = item(); done(trained, reps: 8, load: 100)
+        session(from, b, at(12, 14, 9), trained, status: .completed)
+        from.insert(SessionHistory(date: at(12, 14, 9), weekIndex: 1, title: "Upper A", subtitle: "", totalExercises: 1, totalSets: 3, totalVolume: 2400, exercises: []))
+        try from.save()
+        let url = try BackupSnapshotExporter.exportFullBackupJSON(modelContext: from, fileName: "old-shape-\(UUID().uuidString).json").url
+        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+
+        // The shape of a backup from before either field: neither key is there at all.
+        var root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        XCTAssertNotNil(root.removeValue(forKey: "customExercises"))
+        root["sessions"] = try XCTUnwrap(root["sessions"] as? [[String: Any]]).map { session in
+            var s = session
+            s["items"] = (s["items"] as? [[String: Any]])?.map { item in var i = item; XCTAssertNotNil(i.removeValue(forKey: "dropSetPatternsBySet")); return i }
+            return s
+        }
+        try JSONSerialization.data(withJSONObject: root).write(to: url)
+        XCTAssertEqual(try BackupContentSummary.of(file: url).customExercises, 0)
+
+        let sandbox = DefaultsSandbox(); defer { sandbox.restore() }
+        let into = try context()
+        let result = try BackupSnapshotImporter.importFullBackupJSON(from: url, modelContainer: into.container, applyingDeviceSideEffects: false)
+        XCTAssertEqual(result.customExerciseCount, 0)
+        let sessions = try ModelContext(into.container).fetch(FetchDescriptor<Session>())
+        XCTAssertEqual(sessions.count, 1)
+        XCTAssertEqual(sessions.first?.items.first?.dropSetPatternsBySet, [])
+        XCTAssertEqual(sessions.first?.items.first?.actualLoads.prefix(3), [100, 100, 100])
+        XCTAssertEqual(try ModelContext(into.container).fetch(FetchDescriptor<SessionHistory>()).count, 1)
+        XCTAssertEqual(try ModelContext(into.container).fetch(FetchDescriptor<CustomExercise>()).count, 0)
+    }
+}

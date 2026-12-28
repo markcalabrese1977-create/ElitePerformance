@@ -42,7 +42,7 @@ struct BackupContentSummary: Equatable {
         return BackupContentSummary(
             exportedAt: snap.exportedAt, sessions: snap.sessions.count, completedSessions: completed.count,
             lastCompletedDate: completed.filter(\.isPerformed).map(\.date).max(), sessionHistory: snap.sessionHistory.count,
-            customExercises: snap.customExercises.count, mesoBlocks: snap.mesoBlocks.count,
+            customExercises: snap.customExercises?.count ?? 0, mesoBlocks: snap.mesoBlocks.count,
             lastCompletedSessionId: completed.filter(\.isPerformed).max(by: { $0.date < $1.date })?.id,
             completedSessionIds: Set(completed.compactMap(\.id)),
             buildIdentity: snap.metadata?.summaryText,
