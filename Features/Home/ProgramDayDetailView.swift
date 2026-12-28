@@ -407,6 +407,7 @@ struct ProgramDayDetailView: View {
             let all = (try? modelContext.fetch(FetchDescriptor<Session>())) ?? []
             WaveSlotRestore.restore(newItem, in: session, allSessions: all, entry: "Program tab")
         }
+        newItem.storeRepBandIfNone()
         session.items.append(newItem)
         // The new item takes its load now by the startup rules (held, estimated, cross-day), not at the next launch.
         if !isMaintenanceSession { PlaceholderRefresh.refreshNewItem(newItem, in: modelContext) }

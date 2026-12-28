@@ -1998,33 +1998,20 @@ final class SessionScreenViewModel: ObservableObject {
                 let idx = setIndex - 1
 
                 if idx >= 0 {
-                    while matchingItem.actualReps.count <= idx {
-                        matchingItem.actualReps.append(0)
-                    }
-                    while matchingItem.actualLoads.count <= idx {
-                        matchingItem.actualLoads.append(0)
-                    }
-                    if matchingItem.actualRIRs.count <= idx { RIREntry.resize(matchingItem, to: idx + 1) }
-                    while matchingItem.usedRestPauseFlags.count <= idx {
-                        matchingItem.usedRestPauseFlags.append(false)
-                    }
-                    while matchingItem.restPausePatternsBySet.count <= idx {
-                        matchingItem.restPausePatternsBySet.append("")
-                    }
-                    
-                    while matchingItem.dropSetPatternsBySet.count <= idx {
-                        matchingItem.dropSetPatternsBySet.append("")
-                    }
-
-                    matchingItem.actualReps[idx] = reps
-                    matchingItem.actualLoads[idx] = loadToStore
                     // In every mode an untouched RIR is stored as unset: the plan's number is never recorded as an actual.
                     let rirToStore = set.actualRIR ?? RIREntry.unset
-                    RIREntry.setRecorded(matchingItem, at: idx, to: rirToStore)
-                    matchingItem.usedRestPauseFlags[idx] = set.usedRestPause
-                    matchingItem.restPausePatternsBySet[idx] = set.restPausePattern
-                    matchingItem.dropSetPatternsBySet[idx] = DropSetEntry.pattern(set.usedDropSet ? set.dropSets : [],
-                                                                                  over: matchingItem.dropSetPatternsBySet[idx], unit: loadUnit)
+
+                    // As the save writes them (`SessionItem.put`): no array grows for a blank.
+                    SessionItem.put(reps, at: idx, in: &matchingItem.actualReps, blank: nil, filler: 0)
+                    SessionItem.put(loadToStore, at: idx, in: &matchingItem.actualLoads, blank: nil, filler: 0)
+                    if rirToStore != RIREntry.unset || idx < matchingItem.actualRIRs.count {
+                        RIREntry.setRecorded(matchingItem, at: idx, to: rirToStore)
+                    }
+                    SessionItem.put(set.usedRestPause, at: idx, in: &matchingItem.usedRestPauseFlags, blank: false)
+                    SessionItem.put(set.restPausePattern, at: idx, in: &matchingItem.restPausePatternsBySet, blank: "")
+                    SessionItem.put(DropSetEntry.pattern(set.usedDropSet ? set.dropSets : [],
+                                                         over: SessionItem.row(matchingItem.dropSetPatternsBySet, idx, ""), unit: loadUnit),
+                                    at: idx, in: &matchingItem.dropSetPatternsBySet, blank: "")
 
                     exercise.coachMessage = Self.coachLine(for: matchingItem, in: session, context: context)
 
@@ -2584,6 +2571,7 @@ final class SessionScreenViewModel: ObservableObject {
             let allSessions = (try? context.fetch(FetchDescriptor<Session>())) ?? []
             WaveSlotRestore.restore(newItem, in: session, allSessions: allSessions, entry: "Today")
         }
+        newItem.storeRepBandIfNone()
 
         // Attach to session + persist
         session.items.append(newItem)
@@ -2766,25 +2754,13 @@ final class SessionScreenViewModel: ObservableObject {
             let setCount = uiExercise.sets.count
 
             // A save writes what the screen owns and keeps everything else as stored: a row's plan when the row is planned, its
-            // actuals when it is logged (or was, and is skipped now). No array is shortened.
-            func kept<T>(_ stored: [T], _ empty: T) -> [T] { stored + Array(repeating: empty, count: max(0, setCount - stored.count)) }
-            item.plannedRepsBySet        = kept(item.plannedRepsBySet, 0)
-            item.plannedLoadsBySet       = kept(item.plannedLoadsBySet, 0)
-            item.plannedRIRsBySet        = kept(item.plannedRIRsBySet, 0)
-            item.actualReps              = kept(item.actualReps, 0)
-            item.actualLoads             = kept(item.actualLoads, 0)
-            item.actualRIRs              = kept(item.actualRIRs, RIREntry.unset)
-            item.usedRestPauseFlags      = kept(item.usedRestPauseFlags, false)
-            item.restPausePatternsBySet  = kept(item.restPausePatternsBySet, "")
-            item.dropSetPatternsBySet    = kept(item.dropSetPatternsBySet, "")
-            item.setFeedbackBySet        = kept(item.setFeedbackBySet, "")
-            item.pumpRatingsBySet        = kept(item.pumpRatingsBySet, 0)
-
+            // actuals when it is logged (or was, and is skipped now). No array is shortened, and none grows for a blank
+            // (`SessionItem.put`): the optional extra row writes nothing until it holds something.
             if uiExercise.sets.contains(where: \.isTop) {
-                var roles = kept(item.setRolesBySet ?? [], "")
-                for k in 0..<setCount { roles[k] = "" }
+                var roles = item.setRolesBySet ?? []
+                for k in 0..<min(setCount, roles.count) { roles[k] = "" }
                 for uiSet in uiExercise.sets where uiSet.isTop && uiSet.index - 1 < setCount {
-                    roles[uiSet.index - 1] = SessionItem.topRole
+                    SessionItem.put(SessionItem.topRole, at: uiSet.index - 1, in: &roles, blank: "")
                 }
                 item.setRolesBySet = roles
             }
@@ -2801,27 +2777,38 @@ final class SessionScreenViewModel: ObservableObject {
                 // Planned: only the rows the plan has (the planned sets and the top rows). The logger's extra row past targetSets is shown with
                 // the base reps / RIR, but that is not a prescription: it stays at the array padding (0) in the store.
                 if idx < item.targetSets || uiSet.isTop {
-                    if fillsEmptyPlans || item.plannedRepsBySet[idx] != 0 { item.plannedRepsBySet[idx] = uiSet.plannedReps }
-                    if fillsEmptyPlans || item.plannedLoadsBySet[idx] != 0 { item.plannedLoadsBySet[idx] = uiSet.plannedLoad }
-                    if fillsEmptyPlans || item.plannedRIRsBySet[idx] != 0 { item.plannedRIRsBySet[idx] = uiSet.plannedRIR ?? item.targetRIR }
+                    if fillsEmptyPlans || SessionItem.row(item.plannedRepsBySet, idx, 0) != 0 {
+                        SessionItem.put(uiSet.plannedReps, at: idx, in: &item.plannedRepsBySet, blank: 0)
+                    }
+                    if fillsEmptyPlans || SessionItem.row(item.plannedLoadsBySet, idx, 0) != 0 {
+                        SessionItem.put(uiSet.plannedLoad, at: idx, in: &item.plannedLoadsBySet, blank: 0)
+                    }
+                    if fillsEmptyPlans || SessionItem.row(item.plannedRIRsBySet, idx, 0) != 0 {
+                        SessionItem.put(uiSet.plannedRIR ?? item.targetRIR, at: idx, in: &item.plannedRIRsBySet, blank: 0)
+                    }
                 }
 
                 // Actuals and switches are written for a LOGGED set alone. A set that is only typed into is a draft (`storeDrafts`),
                 // so no save (this one runs for the whole screen) can turn it into work done.
                 if uiSet.isLogged {
                     let reps = max(0, uiSet.actualReps ?? 0)
-                    item.actualReps[idx] = reps
-                    // Persist load even if 0 when reps exist (BW/no-load work)
-                    item.actualLoads[idx] = reps > 0 ? uiSet.actualLoad ?? 0 : 0
-                    RIREntry.setRecorded(item, at: idx, to: max(RIREntry.unset, uiSet.actualRIR ?? RIREntry.unset))
-                    item.usedRestPauseFlags[idx] = uiSet.usedRestPause
-                    if item.restPausePatternsBySet[idx] == "SKIP" { item.setFeedbackBySet[idx] = "" }     // the skip's reason went with it
-                    item.restPausePatternsBySet[idx] = uiSet.restPausePattern
-                    item.pumpRatingsBySet[idx] = uiSet.pumpRating.rawValue
+                    // A logged set keeps its reps and load together. Persist load even if 0 when reps exist (BW/no-load work).
+                    SessionItem.put(reps, at: idx, in: &item.actualReps, blank: reps > 0 ? nil : 0, filler: 0)
+                    SessionItem.put(reps > 0 ? uiSet.actualLoad ?? 0 : 0, at: idx, in: &item.actualLoads, blank: reps > 0 ? nil : 0, filler: 0)
+                    let rir = max(RIREntry.unset, uiSet.actualRIR ?? RIREntry.unset)
+                    if rir != RIREntry.unset || idx < item.actualRIRs.count { RIREntry.setRecorded(item, at: idx, to: rir) }
+                    SessionItem.put(uiSet.usedRestPause, at: idx, in: &item.usedRestPauseFlags, blank: false)
+                    if SessionItem.row(item.restPausePatternsBySet, idx, "") == "SKIP" {     // the skip's reason went with it
+                        SessionItem.put("", at: idx, in: &item.setFeedbackBySet, blank: "")
+                    }
+                    SessionItem.put(uiSet.restPausePattern, at: idx, in: &item.restPausePatternsBySet, blank: "")
+                    SessionItem.put(uiSet.pumpRating.rawValue, at: idx, in: &item.pumpRatingsBySet, blank: 0)
                     // Drop set tracking
-                    item.dropSetPatternsBySet[idx] = DropSetEntry.pattern(uiSet.usedDropSet ? uiSet.dropSets : [],
-                                                                          over: item.dropSetPatternsBySet[idx], unit: loadUnit)
+                    SessionItem.put(DropSetEntry.pattern(uiSet.usedDropSet ? uiSet.dropSets : [],
+                                                         over: SessionItem.row(item.dropSetPatternsBySet, idx, ""), unit: loadUnit),
+                                    at: idx, in: &item.dropSetPatternsBySet, blank: "")
                 } else if uiSet.status.isAnySkip {
+                    item.reachRow(idx)                                   // a skipped set has its row in every array
                     if item.actualReps[idx] > 0 {                        // a logged set, skipped now: the work goes with it
                         item.actualReps[idx] = 0
                         item.actualLoads[idx] = 0
@@ -2834,9 +2821,9 @@ final class SessionScreenViewModel: ObservableObject {
                     item.setFeedbackBySet[idx] = uiSet.status.feedbackValue.rawValue
                 } else {
                     // An open set's switches live in its draft; what else the row stores is left alone.
-                    item.usedRestPauseFlags[idx] = false
-                    item.restPausePatternsBySet[idx] = ""
-                    item.dropSetPatternsBySet[idx] = ""
+                    SessionItem.put(false, at: idx, in: &item.usedRestPauseFlags, blank: false)
+                    SessionItem.put("", at: idx, in: &item.restPausePatternsBySet, blank: "")
+                    SessionItem.put("", at: idx, in: &item.dropSetPatternsBySet, blank: "")
                 }
             }
 

@@ -159,12 +159,11 @@ final class EarnedVolumeCharacterizationTests: XCTestCase {
 
         XCTAssertEqual(row4.plannedLoad, 100, "the visible 4th row takes the set-3 seed")
         XCTAssertEqual(row5.plannedLoad, 0, "the spare row, off screen, has no plan")
-        XCTAssertEqual(item.plannedLoadsBySet, [100, 100, 100, 100, 0])
+        XCTAssertEqual(item.plannedLoadsBySet, [100, 100, 100, 100])
         XCTAssertEqual(item.actualLoads[3], 105)
         XCTAssertEqual(item.actualReps[3], 8)
-        XCTAssertEqual(item.actualReps.count, 5, "arrays are sized to UI rows (5), not targetSets (4)")
-        XCTAssertEqual(item.actualReps[4], 0, "hidden 5th row stays unlogged")
-        XCTAssertEqual(item.actualLoads[4], 0)
+        XCTAssertEqual(item.actualReps.count, 4, "arrays end at the last row with a value: the hidden 5th row has no element")
+        XCTAssertEqual(item.actualLoads.count, 4)
     }
 
     func test_addSet_prefilledLoadLeftAlone() throws {
@@ -180,7 +179,7 @@ final class EarnedVolumeCharacterizationTests: XCTestCase {
         XCTAssertEqual(prefilled, "100", "the added set is prefilled with the lift's load")
         XCTAssertEqual(item.actualLoads[3], 100)
         XCTAssertEqual(item.actualReps[3], 8)
-        XCTAssertEqual(item.actualReps[4], 0, "hidden 5th row stays unlogged")
+        XCTAssertEqual(item.actualReps.count, 4, "the hidden 5th row has no element")
         // Coaching: the added set counts as a working set, so all 4 are logged and the load goes up.
         let r = CoachingEngine.recommend(for: item)
         XCTAssertEqual(r?.nextSuggestedLoad, 105)
@@ -197,7 +196,7 @@ final class EarnedVolumeCharacterizationTests: XCTestCase {
         log(vm, ctx, set: 4, load: nil)
         XCTAssertEqual(prefilled, "100")
         XCTAssertEqual(item.actualLoads[3], 100, "same as the unpadded case: the padded 0 is replaced by the new row")
-        XCTAssertEqual(item.plannedLoadsBySet.count, 5)
+        XCTAssertEqual(item.plannedLoadsBySet.count, 4)
     }
 
     func test_addSet_loggedTopSetIsWhatCoachingReads() throws {
