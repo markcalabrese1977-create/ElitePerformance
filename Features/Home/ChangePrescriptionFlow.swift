@@ -26,11 +26,16 @@ enum PlanStepperEdits {
         item.planEdited = true
         let old = item.targetSets
         let loads = item.plannedLoadsBySet, reps = item.plannedRepsBySet, rirs = item.plannedRIRsBySet
-        defer { item.keepPlannedRows(loads: loads, reps: reps, rirs: rirs, past: item.topCount > 0 ? old + item.topCount : 0) }
+        defer { item.keepPlannedRows(loads: loads, reps: reps, rirs: rirs, past: old + item.topCount) }
         if item.hasTopSet {
             item.resizeBackOffs(to: value)   // the top tail and the roles move with the back-off count
         } else {
             item.setPrescribedSets(value)
+            if value < old {                     // a removed set's planned row goes with it, as in Change prescription
+                item.plannedLoadsBySet = Array(item.plannedLoadsBySet.prefix(value))
+                item.plannedRepsBySet = Array(item.plannedRepsBySet.prefix(value))
+                item.plannedRIRsBySet = Array(item.plannedRIRsBySet.prefix(value))
+            }
             item.seedNewPlannedSets(from: old)   // a new set copies the set before it
         }
         widenSetBand(item, toInclude: value)

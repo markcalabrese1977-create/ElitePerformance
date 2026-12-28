@@ -764,11 +764,31 @@ final class ProgramTabKeepsRowsPastTheCountTests: SkipSessionTestCase {
         XCTAssertEqual(i.plannedRepsBySet, [8, 8, 8, 11]); XCTAssertEqual(i.plannedRIRsBySet, [2, 2, 2, 3])
     }
 
-    func test_theWorkSetsStepper_keepsTheRowsPastTheCount() throws {
+    func test_theWorkSetsStepper_dropsTheRemovedRow_andKeepsTheRowsPastTheCount() throws {
         let (i, _, _) = try stored()
         onProgramTab(i) { PlanStepperEdits.setSets(i, to: 2) }
+        XCTAssertEqual(i.plannedRepsBySet, [8, 8, 0, 11]); XCTAssertEqual(i.plannedLoadsBySet, [100, 100, 0, 90])
+        XCTAssertEqual(i.plannedRIRsBySet, [2, 2, 0, 3])
+    }
+
+    func test_theWorkSetsStepper_withNothingPastTheCount_endsTheRowsAtTheNewCount() throws {
+        for extra in [[], [0]] {
+            let (i, _, _) = try stored()
+            i.plannedRepsBySet = [8, 8, 8] + extra; i.plannedLoadsBySet = [100, 100, 100] + extra.map(Double.init)
+            i.plannedRIRsBySet = [2, 2, 2] + extra
+            onProgramTab(i) { PlanStepperEdits.setSets(i, to: 2) }
+            XCTAssertEqual(i.plannedRepsBySet, [8, 8]); XCTAssertEqual(i.plannedLoadsBySet, [100, 100])
+            XCTAssertEqual(i.plannedRIRsBySet, [2, 2])
+        }
+    }
+
+    func test_theWorkSetsStepper_neverDropsALoggedRow() throws {
+        let (i, _, _) = try stored()
+        i.actualReps = [8, 8, 8]; i.actualLoads = [100, 100, 100]
+        onProgramTab(i) { PlanStepperEdits.setSets(i, to: 1) }
+        XCTAssertEqual(i.targetSets, 3)
         XCTAssertEqual(i.plannedRepsBySet, [8, 8, 8, 11]); XCTAssertEqual(i.plannedLoadsBySet, [100, 100, 100, 90])
-        XCTAssertEqual(i.plannedRIRsBySet, [2, 2, 2, 3])
+        XCTAssertEqual(i.actualReps, [8, 8, 8])
     }
 
     func test_theWorkSetsStepper_onATopSetItem_keepsTheRowPastItsLayout() throws {
