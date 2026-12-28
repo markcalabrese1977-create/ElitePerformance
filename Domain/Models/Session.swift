@@ -723,6 +723,28 @@ extension SessionItem {
         }
     }
 
+    /// Opens an empty row at `index`, moving the stored rows from there down one. An array that ends before it is left as it is.
+    func insertBlankRow(at index: Int) {
+        func open<T>(_ a: inout [T], _ empty: T) { if index >= 0, index < a.count { a.insert(empty, at: index) } }
+        open(&plannedRepsBySet, 0); open(&plannedLoadsBySet, 0); open(&plannedRIRsBySet, 0)
+        open(&actualReps, 0); open(&actualLoads, 0); open(&actualRIRs, RIREntry.unset)
+        open(&usedRestPauseFlags, false); open(&restPausePatternsBySet, ""); open(&dropSetPatternsBySet, "")
+        open(&setFeedbackBySet, ""); open(&pumpRatingsBySet, 0)
+        if var roles = setRolesBySet { open(&roles, ""); setRolesBySet = roles }
+    }
+
+    /// Empties every logged value and switch, keeping the rows: a swap, where they were the old lift's.
+    func clearLoggedRows() {
+        actualReps = Array(repeating: 0, count: actualReps.count)
+        actualLoads = Array(repeating: 0, count: actualLoads.count)
+        actualRIRs = RIREntry.unsetArray(count: actualRIRs.count)
+        usedRestPauseFlags = Array(repeating: false, count: usedRestPauseFlags.count)
+        restPausePatternsBySet = Array(repeating: "", count: restPausePatternsBySet.count)
+        dropSetPatternsBySet = Array(repeating: "", count: dropSetPatternsBySet.count)
+        setFeedbackBySet = Array(repeating: "", count: setFeedbackBySet.count)
+        pumpRatingsBySet = Array(repeating: 0, count: pumpRatingsBySet.count)
+    }
+
     /// Role array for `targetSets` back-off rows followed by `topCount` top rows.
     static func roles(backOffs: Int, tops: Int) -> [String] {
         Array(repeating: "", count: max(0, backOffs)) + Array(repeating: topRole, count: max(0, tops))

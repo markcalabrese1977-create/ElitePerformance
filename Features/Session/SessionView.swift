@@ -2280,6 +2280,8 @@ final class SessionScreenViewModel: ObservableObject {
         exercise.detail = EffortTracking.joined([weekText, muscleText, setsText, repsText, rirText])
 
         exercises[exerciseIdx] = exercise
+        // A save keeps what is stored by position, so the stored rows move down with the screen's.
+        Self.sessionItem(for: exercise, in: session)?.insertBlankRow(at: nextIndex - 1)
         persist(using: context)
         exercises[exerciseIdx].setCountChanged = false
         // The count changed: a line that counts the sets is rebuilt from the saved item.
@@ -2495,6 +2497,7 @@ final class SessionScreenViewModel: ObservableObject {
             // The old lift's loads, base and rows: a save keeps what it finds, so none of them may stay on the new lift.
             item.suggestedLoad = 0
             item.plannedLoadsBySet = Array(repeating: 0, count: item.plannedLoadsBySet.count)
+            item.clearLoggedRows()
             sizedByASwap[item.persistentModelID] = sizedAt
         }
     }
@@ -2763,22 +2766,24 @@ final class SessionScreenViewModel: ObservableObject {
 
             let setCount = uiExercise.sets.count
 
-            // The screen's rows are rebuilt. A stored row past them is kept as it is: a save never shortens an array.
-            func rebuilt<T>(_ stored: [T], _ empty: T) -> [T] { Array(repeating: empty, count: setCount) + stored.dropFirst(setCount) }
-            item.plannedRepsBySet        = rebuilt(item.plannedRepsBySet, 0)
-            item.plannedLoadsBySet       = rebuilt(item.plannedLoadsBySet, 0)
-            item.plannedRIRsBySet        = rebuilt(item.plannedRIRsBySet, 0)
-            item.actualReps              = rebuilt(item.actualReps, 0)
-            item.actualLoads             = rebuilt(item.actualLoads, 0)
-            item.actualRIRs              = rebuilt(item.actualRIRs, RIREntry.unset)
-            item.usedRestPauseFlags      = rebuilt(item.usedRestPauseFlags, false)
-            item.restPausePatternsBySet  = rebuilt(item.restPausePatternsBySet, "")
-            item.dropSetPatternsBySet    = rebuilt(item.dropSetPatternsBySet, "")
-            item.setFeedbackBySet        = rebuilt(item.setFeedbackBySet, "")
-            item.pumpRatingsBySet        = rebuilt(item.pumpRatingsBySet, 0)
+            // A save writes what the screen owns and keeps everything else as stored: a row's plan when the row is planned, its
+            // actuals when it is logged (or was, and is skipped now). No array is shortened.
+            func kept<T>(_ stored: [T], _ empty: T) -> [T] { stored + Array(repeating: empty, count: max(0, setCount - stored.count)) }
+            item.plannedRepsBySet        = kept(item.plannedRepsBySet, 0)
+            item.plannedLoadsBySet       = kept(item.plannedLoadsBySet, 0)
+            item.plannedRIRsBySet        = kept(item.plannedRIRsBySet, 0)
+            item.actualReps              = kept(item.actualReps, 0)
+            item.actualLoads             = kept(item.actualLoads, 0)
+            item.actualRIRs              = kept(item.actualRIRs, RIREntry.unset)
+            item.usedRestPauseFlags      = kept(item.usedRestPauseFlags, false)
+            item.restPausePatternsBySet  = kept(item.restPausePatternsBySet, "")
+            item.dropSetPatternsBySet    = kept(item.dropSetPatternsBySet, "")
+            item.setFeedbackBySet        = kept(item.setFeedbackBySet, "")
+            item.pumpRatingsBySet        = kept(item.pumpRatingsBySet, 0)
 
             if uiExercise.sets.contains(where: \.isTop) {
-                var roles = rebuilt(item.setRolesBySet ?? [], "")
+                var roles = kept(item.setRolesBySet ?? [], "")
+                for k in 0..<setCount { roles[k] = "" }
                 for uiSet in uiExercise.sets where uiSet.isTop && uiSet.index - 1 < setCount {
                     roles[uiSet.index - 1] = SessionItem.topRole
                 }
@@ -2801,32 +2806,38 @@ final class SessionScreenViewModel: ObservableObject {
                 // Actuals and switches are written for a LOGGED set alone. A set that is only typed into is a draft (`storeDrafts`),
                 // so no save (this one runs for the whole screen) can turn it into work done.
                 if uiSet.isLogged {
-                    if let reps = uiSet.actualReps, reps > 0 {
-                        item.actualReps[idx] = reps
-                        // Persist load even if 0 when reps exist (BW/no-load work)
-                        item.actualLoads[idx] = uiSet.actualLoad ?? 0
-                    }
-                    if let rir = uiSet.actualRIR, rir >= 0 {
-                        RIREntry.setRecorded(item, at: idx, to: rir)
-                    }
+                    let reps = max(0, uiSet.actualReps ?? 0)
+                    item.actualReps[idx] = reps
+                    // Persist load even if 0 when reps exist (BW/no-load work)
+                    item.actualLoads[idx] = reps > 0 ? uiSet.actualLoad ?? 0 : 0
+                    RIREntry.setRecorded(item, at: idx, to: max(RIREntry.unset, uiSet.actualRIR ?? RIREntry.unset))
                     item.usedRestPauseFlags[idx] = uiSet.usedRestPause
+                    if item.restPausePatternsBySet[idx] == "SKIP" { item.setFeedbackBySet[idx] = "" }     // the skip's reason went with it
+                    item.restPausePatternsBySet[idx] = uiSet.restPausePattern
+                    item.pumpRatingsBySet[idx] = uiSet.pumpRating.rawValue
+                    // Drop set tracking
+                    if uiSet.usedDropSet && !uiSet.dropSets.isEmpty {
+                        item.dropSetPatternsBySet[idx] = uiSet.dropSets.map { $0.serialized(unit: loadUnit) }.joined(separator: ",")
+                    } else {
+                        item.dropSetPatternsBySet[idx] = ""
+                    }
+                } else if uiSet.status.isAnySkip {
+                    if item.actualReps[idx] > 0 {                        // a logged set, skipped now: the work goes with it
+                        item.actualReps[idx] = 0
+                        item.actualLoads[idx] = 0
+                        RIREntry.setRecorded(item, at: idx, to: RIREntry.unset)
+                        item.pumpRatingsBySet[idx] = 0
+                    }
+                    item.usedRestPauseFlags[idx] = false
+                    item.dropSetPatternsBySet[idx] = ""
+                    item.restPausePatternsBySet[idx] = "SKIP"
+                    item.setFeedbackBySet[idx] = uiSet.status.feedbackValue.rawValue
+                } else {
+                    // An open set's switches live in its draft; what else the row stores is left alone.
+                    item.usedRestPauseFlags[idx] = false
+                    item.restPausePatternsBySet[idx] = ""
+                    item.dropSetPatternsBySet[idx] = ""
                 }
-
-                // Skip encoding takes priority; otherwise store the RP pattern text
-                // Skip encoding takes priority; otherwise store the RP pattern text
-                                if uiSet.status.isAnySkip {
-                                    item.restPausePatternsBySet[idx] = "SKIP"
-                                    item.setFeedbackBySet[idx] = uiSet.status.feedbackValue.rawValue
-                                } else if uiSet.isLogged {
-                                    item.restPausePatternsBySet[idx] = uiSet.restPausePattern
-                                    item.pumpRatingsBySet[idx] = uiSet.pumpRating.rawValue
-                                    // Drop set tracking
-                                    if uiSet.usedDropSet && !uiSet.dropSets.isEmpty {
-                                        item.dropSetPatternsBySet[idx] = uiSet.dropSets.map { $0.serialized(unit: loadUnit) }.joined(separator: ",")
-                                    } else {
-                                        item.dropSetPatternsBySet[idx] = ""
-                                    }
-                                }
             }
 
             item.syncBase()

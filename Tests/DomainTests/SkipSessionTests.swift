@@ -562,3 +562,84 @@ final class SaveKeepsStoredSetsTests: SkipSessionTestCase {
         XCTAssertEqual(i.targetSets, 2, "written once, by the save Add Set made")
     }
 }
+
+// MARK: - A save writes what the screen owns and keeps the rest
+
+@MainActor
+final class SaveKeepsStoredValuesTests: SkipSessionTestCase {
+    private func stored(_ item: SessionItem) throws -> (ModelContext, SessionScreenViewModel) {
+        let ctx = try context(), s = session(ctx, block(ctx), at(12, 18, 5), item)
+        try ctx.save(); pin(at(12, 18, 18))
+        return (ctx, SessionScreenViewModel(session: s))
+    }
+    private func logged() -> SessionItem {
+        let i = item(); done(i, reps: 8); return i
+    }
+
+    func test_thePlanOfAnUnplannedRow_isKept() throws {
+        let i = item()
+        i.plannedRepsBySet = [8, 8, 8, 10]; i.plannedLoadsBySet = [100, 100, 100, 90]; i.plannedRIRsBySet = [2, 2, 2, 3]
+        let (ctx, vm) = try stored(i)
+        vm.persist(using: ctx)
+        XCTAssertEqual(i.plannedRepsBySet, [8, 8, 8, 10]); XCTAssertEqual(i.plannedLoadsBySet, [100, 100, 100, 90]); XCTAssertEqual(i.plannedRIRsBySet, [2, 2, 2, 3])
+    }
+
+    func test_whatAnUnloggedRowStores_isKept() throws {
+        let i = logged()
+        i.actualReps = [8, 8, 8, 0]; i.actualLoads = [100, 100, 100, 95]; i.actualRIRs = [2, 2, 2, 2]; i.setFeedbackBySet = ["", "", "", "fatigue"]
+        let (ctx, vm) = try stored(i)
+        vm.persist(using: ctx)
+        XCTAssertEqual(i.actualLoads, [100, 100, 100, 95]); XCTAssertEqual(i.actualRIRs, [2, 2, 2, 2]); XCTAssertEqual(i.setFeedbackBySet, ["", "", "", "fatigue"])
+    }
+
+    func test_theFlagOnALoggedSet_isKept() throws {
+        let i = logged()
+        i.setFeedbackBySet = ["soreness", "", ""]
+        let (ctx, vm) = try stored(i)
+        vm.persist(using: ctx)
+        XCTAssertEqual(i.setFeedbackBySet.prefix(3), ["soreness", "", ""])
+    }
+
+    func test_aLoggedSetSkippedNow_losesItsWork() throws {
+        let i = logged()
+        let (ctx, vm) = try stored(i)
+        vm.skipSet(exerciseID: vm.exercises[0].id, setIndex: 1, context: ctx)
+        XCTAssertEqual(Array(i.actualReps.prefix(3)), [0, 8, 8]); XCTAssertEqual(Array(i.actualLoads.prefix(3)), [0, 100, 100])
+        XCTAssertEqual(i.actualRIRs.first, RIREntry.unset)
+    }
+
+    func test_aSkippedSetLoggedNow_losesTheSkipsReason() throws {
+        let i = item()
+        done(i, reps: nil); i.setFeedbackBySet = ["pain", "", ""]
+        let (ctx, vm) = try stored(i)
+        vm.exercises[0].sets[0].status = .completed; vm.exercises[0].sets[0].actualReps = 8; vm.exercises[0].sets[0].actualLoad = 100
+        vm.persist(using: ctx)
+        XCTAssertEqual(i.setFeedbackBySet.first, "")
+    }
+
+    func test_anRIRTakenOffALoggedSet_isUnset() throws {
+        let i = logged()
+        let (ctx, vm) = try stored(i)
+        vm.exercises[0].sets[0].actualRIR = nil
+        vm.persist(using: ctx)
+        XCTAssertEqual(i.actualRIRs.first, RIREntry.unset)
+    }
+
+    func test_addSet_movesTheStoredRowsDownWithTheScreens() throws {
+        let i = logged()
+        i.actualReps = [8, 8, 8, 6]; i.actualLoads = [100, 100, 100, 80]; i.actualRIRs = [2, 2, 2, 1]; i.setFeedbackBySet = ["", "", "", "fatigue"]
+        let (ctx, vm) = try stored(i)
+        vm.addSet(toExerciseID: vm.exercises[0].id, context: ctx)
+        XCTAssertEqual(i.actualReps, [8, 8, 8, 0, 6]); XCTAssertEqual(i.actualLoads, [100, 100, 100, 0, 80])
+        XCTAssertEqual(i.setFeedbackBySet, ["", "", "", "", "fatigue"])
+    }
+
+    func test_aSwap_leavesNothingOfTheOldLiftOnItsRows() throws {
+        let i = item()
+        i.actualReps = [0, 0, 0, 0]; i.actualLoads = [0, 0, 0, 95]; i.setFeedbackBySet = ["", "", "", "fatigue"]
+        let (ctx, vm) = try stored(i)
+        vm.swapExercise(at: 0, with: try XCTUnwrap(ExerciseCatalog.all.first { $0.id == "hanging_knee_raise" }), context: ctx)
+        vm.persist(using: ctx)
+        XCTAssertEqual(i.actualLoads.filter { $0 > 0 }, []); XCTAssertEqual(i.setFeedbackBySet.filter { !$0.isEmpty }, [])
+    }
+}
