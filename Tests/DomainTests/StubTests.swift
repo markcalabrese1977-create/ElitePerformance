@@ -4682,6 +4682,102 @@ final class SwapLoadFieldTests: XCTestCase {
         XCTAssertEqual(item.actualLoads.first, 80)
     }
 
+    // MARK: Swap takes the new lift's loads
+
+    private func past(_ lift: String, daysAgo: Int, loads: [Double], reps: [Int], rirs: [Int], roles: [String]? = nil,
+                      wave: String? = nil, in ctx: ModelContext) throws {
+        let n = loads.count - (roles?.filter { $0 == "top" }.count ?? 0)
+        let h = SessionItem(order: 1, exerciseId: lift, targetReps: 8, targetSets: n, targetRIR: 2, suggestedLoad: loads[0], waveRaw: wave)
+        h.plannedLoadsBySet = loads; h.actualLoads = loads; h.actualReps = reps; h.actualRIRs = rirs
+        h.setRolesBySet = roles
+        if roles != nil { h.topRepMin = 3; h.topRepMax = 5; h.topRIR = 1 }
+        ctx.insert(Session(date: Calendar.current.date(byAdding: .day, value: -daysAgo, to: Date())!, status: .completed,
+                           weekIndex: 1, dayLabel: "Lower B", items: [h]))
+        try ctx.save()
+    }
+
+    private func swapped(_ session: Session, to lift: String, _ ctx: ModelContext) throws -> SessionScreenViewModel {
+        let vm = SessionScreenViewModel(session: session)
+        vm.swapExercise(at: 0, with: try catalog(lift), context: ctx)
+        vm.persist(using: ctx)
+        return vm
+    }
+
+    /// The last working load is from an older session than the recent best it loses to: here the newest session is the last one.
+    func test_swap_takesTheNewerOfTheLastLoadAndTheRecentBest() throws {
+        let (ctx, session, item) = try makeSession(historyLift: nil)
+        item.waveRaw = "a"
+        session.items.first?.waveRaw = "a"
+        // Same wave as the slot, 30 days ago: the last working load. A heavier other-wave session since: the newer source.
+        try past("close_grip_bench_press", daysAgo: 30, loads: [80, 80, 80], reps: [8, 8, 8], rirs: [2, 2, 2], wave: "a", in: ctx)
+        try past("close_grip_bench_press", daysAgo: 3, loads: [120, 120, 120], reps: [8, 8, 8], rirs: [2, 2, 2], wave: "b", in: ctx)
+        _ = try swapped(session, to: "close_grip_bench_press", ctx)
+        XCTAssertGreaterThan(item.suggestedLoad, 100, "sized from the recent best, not the older same-wave 80")
+        XCTAssertEqual(item.plannedLoadsBySet.prefix(3).filter { $0 == item.suggestedLoad }.count, 3)
+        XCTAssertEqual([item.targetReps, item.targetRIR, item.targetSets], [8, 2, 3], "the slot's prescription stays")
+    }
+
+    func test_swap_clearsPlanEdited_andKeepsRepsRIRsAndBands() throws {
+        let (ctx, session, item) = try makeSession(historyLift: "close_grip_bench_press", historyLoad: 80)
+        item.planEdited = true
+        item.plannedRepsBySet = [8, 7, 6]; item.plannedRIRsBySet = [2, 2, 1]
+        item.repMin = 6; item.repMax = 8
+        _ = try swapped(session, to: "close_grip_bench_press", ctx)
+        XCTAssertFalse(item.planEdited)
+        XCTAssertEqual(Array(item.plannedRepsBySet.prefix(3)), [8, 7, 6])
+        XCTAssertEqual(Array(item.plannedRIRsBySet.prefix(3)), [2, 2, 1])
+        XCTAssertEqual([item.repMin, item.repMax], [6, 8])
+    }
+
+    func test_swap_onADeloadItem_takesTheDeloadSize() throws {
+        let (ctx, session, item) = try makeSession(historyLift: "close_grip_bench_press", historyLoad: 100)
+        item.waveRaw = "deload"; item.repMin = 8; item.targetRIR = 4
+        _ = try swapped(session, to: "close_grip_bench_press", ctx)
+        let size = DeloadRule.sizing(exerciseId: "close_grip_bench_press", repMin: 8, in: try ctx.fetch(FetchDescriptor<Session>()),
+                                     profile: nil, unit: .lb, customExercises: [], referenceDate: Date())
+        XCTAssertEqual(item.suggestedLoad, size.load)
+        XCTAssertLessThanOrEqual(item.suggestedLoad, 95)
+        XCTAssertEqual(Array(item.plannedLoadsBySet.prefix(3)), Array(repeating: size.load, count: 3))
+    }
+
+    private func addTopSet(to item: SessionItem) {
+        item.setRolesBySet = ["", "", "", "top"]; item.topRepMin = 3; item.topRepMax = 5; item.topRIR = 1
+        item.plannedLoadsBySet = [100, 100, 100, 120]; item.plannedRepsBySet = [8, 8, 8, 3]; item.plannedRIRsBySet = [2, 2, 2, 1]
+    }
+
+    func test_swap_sizesTheTopRowFromTopSets() throws {
+        let (ctx, session, item) = try makeSession(historyLift: nil)
+        addTopSet(to: item)
+        try past("close_grip_bench_press", daysAgo: 3, loads: [80, 80, 80, 110], reps: [8, 8, 8, 4], rirs: [2, 2, 2, 1],
+                 roles: ["", "", "", "top"], in: ctx)
+        let vm = try swapped(session, to: "close_grip_bench_press", ctx)
+        XCTAssertEqual(Array(item.plannedLoadsBySet.prefix(3)), [80, 80, 80])
+        XCTAssertGreaterThan(item.plannedLoadsBySet[3], 100, "the top row's own load")
+        XCTAssertEqual(vm.exercises[0].sets.first { $0.isTop }?.plannedLoad, item.plannedLoadsBySet[3])
+        XCTAssertEqual(item.setRolesBySet, ["", "", "", "top"])
+    }
+
+    /// No top set ever done: `OpeningLoad` sizes the top spec from the straight sets, so it is heavier than the back-offs, never a copy.
+    func test_swap_sizesTheTopRowFromStraightSets_whenNoTopSetWasEverDone() throws {
+        let (ctx, session, item) = try makeSession(historyLift: "close_grip_bench_press", historyLoad: 80)
+        addTopSet(to: item)
+        _ = try swapped(session, to: "close_grip_bench_press", ctx)
+        XCTAssertEqual(Array(item.plannedLoadsBySet.prefix(3)), [80, 80, 80])
+        XCTAssertGreaterThan(item.plannedLoadsBySet[3], 80)
+    }
+
+    func test_swap_toALiftWithNoHistory_leavesTheTopRowEmptyToo() throws {
+        let (ctx, session, item) = try makeSession(historyLift: nil)
+        addTopSet(to: item)
+        item.planEdited = true
+        let vm = try swapped(session, to: "seated_cable_row", ctx)
+        XCTAssertFalse(item.planEdited)
+        XCTAssertEqual(Array(item.plannedLoadsBySet.prefix(4)), [0, 0, 0, 0], "neither the old lift's loads nor a copy")
+        let top = try XCTUnwrap(vm.exercises[0].sets.first { $0.isTop })
+        XCTAssertEqual(top.actualLoadText, "")
+        XCTAssertTrue(top.requiresLoadEntry)
+    }
+
     func test_swapToABodyweightLift_isUnchanged() throws {
         let (ctx, session, _) = try makeSession(historyLift: nil)
         let vm = SessionScreenViewModel(session: session)

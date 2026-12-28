@@ -1,0 +1,72 @@
+import Foundation
+import SwiftData
+
+/// The loads an item takes when its lift changes. The slot keeps its sets, reps, RIR, roles and bands; only the load is the new
+/// lift's. Swap (session screen) and Replace exercise (Program tab) both read it.
+///
+/// - Back-off rows: the newer of the last working load (`LoadProjectionService.lastWorkingLoad`) and the load `OpeningLoad` sizes
+///   from the recent best, by the date of the session each comes from. A tie is the last working load.
+/// - Deload item: `DeloadRule.sizing`, the rule deload items are sized by. No top load.
+/// - Top rows: `OpeningLoad` at the top spec, from past top sets. Never the back-off load.
+/// - Nothing to size from: nil, and the row is left empty (Log asks for a load). A bodyweight lift is always nil.
+enum ReLift {
+
+    /// How far back "recent" reaches for the best set; with nothing that recent, `OpeningLoad` reads all history.
+    static let recentDays = 42
+
+    struct Loads: Equatable {
+        var backOff: Double?
+        var top: Double?
+
+        /// The load of one row; 0 is empty.
+        func load(isTop: Bool) -> Double { (isTop ? top : backOff) ?? 0 }
+    }
+
+    static func loads(to exerciseId: String, for item: SessionItem, in session: Session, context: ModelContext,
+                      now: Date, calendar: Calendar = .current) -> Loads {
+        let custom = (try? context.fetch(FetchDescriptor<CustomExercise>())) ?? []
+        if ExerciseCatalog.isBodyweight(exerciseId: exerciseId, customExercises: custom) { return Loads() }
+        let profile = try? context.fetch(FetchDescriptor<UserProfile>()).first
+        let all = (try? context.fetch(FetchDescriptor<Session>())) ?? []
+        func kept(_ load: Double) -> Double? {
+            let value = UserProfile.clampedLoad(load, exerciseId: exerciseId, profile: profile, customExercises: custom)
+            return value > 0 ? value : nil
+        }
+
+        if item.waveRaw?.trimmingCharacters(in: .whitespaces).lowercased() == "deload" || session.insertedDeload == true {
+            let sizing = DeloadRule.sizing(exerciseId: exerciseId, repMin: item.repMin ?? item.targetReps, in: all, profile: profile,
+                                           unit: profile?.loadUnit ?? .lb, customExercises: custom, referenceDate: now)
+            return Loads(backOff: sizing.basis == .noHistory ? nil : kept(sizing.load))
+        }
+
+        let today = calendar.startOfDay(for: now)
+        let history = all.filter { $0.date < session.date && $0.persistentModelID != session.persistentModelID }
+        let recentStart = calendar.date(byAdding: .day, value: -recentDays, to: today) ?? today
+        let recent = history.filter { $0.date >= recentStart }
+        let lastDone = history.filter { $0.status == .completed && $0.countsAsPerformance }.max { $0.date < $1.date }
+        let settings = OpeningLoad.Settings(
+            profile: profile, customExercises: custom, effortOff: EffortTracking.mode == .off,
+            ratingsAllZero: CoachingEngine.lifterRatingsUninformative(asOf: lastDone, allSessions: history, policy: .shipped),
+            referenceDate: today)
+        func opening(reps: Int, rir: Int, role: WorkingSetFilter.Role) -> OpeningLoad.Sizing {
+            OpeningLoad.size(for: exerciseId, goalReps: reps, targetRIR: rir, role: role, verdict: nil,
+                             previousBlock: recent, history: history, blockStart: today, settings: settings)
+        }
+
+        let last = LoadProjectionService.lastWorkingLoad(for: exerciseId, currentSession: session, context: context, customExercises: custom)
+        let sized = opening(reps: item.targetReps, rir: item.targetRIR, role: .backOff)
+        let sizedDate = sized.sets.map(\.date).max() ?? .distantPast
+        let backOff: Double
+        if let last, sized.load <= 0 || sizedDate <= last.session.date {
+            backOff = last.load
+        } else {
+            backOff = sized.load
+        }
+
+        var top: Double?
+        if item.hasTopSet {
+            top = kept(opening(reps: item.topRepMin ?? item.targetReps, rir: item.topRIR ?? item.targetRIR, role: .top).load)
+        }
+        return Loads(backOff: kept(backOff), top: top)
+    }
+}
