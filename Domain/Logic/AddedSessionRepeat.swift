@@ -51,8 +51,10 @@ enum AddedSessionRepeat {
         ProgramOrder.applies(to: s) && s.meso?.status == .active && BlockReschedule.isUnstarted(s)
     }
 
-    /// The new planned session: the source's lifts, order, sets, rep and effort targets, each lift at the load last used for it on any
-    /// day. No `programIndex`, like every added session. Nothing logged, noted or rated on the source is copied.
+    /// The new planned session: the source's lifts, order, prescribed sets, rep and effort targets and notes. When the source is the
+    /// latest finished session of its name, a lift takes what the coach earned from it (the load its note names); otherwise, and where
+    /// the coach names no load, the load last used for it on any day. No `programIndex`, like every added session. Nothing logged or
+    /// rated on the source is copied.
     @discardableResult
     static func create(_ option: Option, on date: Date, week: Int, meso: MesoBlock?, in context: ModelContext) throws -> Session {
         let day = Calendar.current.startOfDay(for: date)
@@ -67,8 +69,40 @@ enum AddedSessionRepeat {
         let session = Session(date: day, status: .planned, readinessStars: 0, sessionNotes: nil, weekIndex: week, dayLabel: option.name, items: items, completedAt: nil)
         session.meso = meso
         context.insert(session)
+        let isLatest = !all.contains { $0.status == .completed && $0.addedName == option.name && $0.date > option.source.date }
+        if isLatest { takeCoachResults(from: option.source, onto: session, in: context) }
         do { try context.save() } catch { context.rollback(); throw error }
         return session
+    }
+
+    /// Writes onto each copied lift what carry-forward would write from the source's item: the coach's load (the used load for a
+    /// fixed-load lift). A lift it writes nothing for (pain, too few sets logged, bodyweight, a deload copy) keeps its load.
+    private static func takeCoachResults(from source: Session, onto session: Session, in context: ModelContext) {
+        let engine = PlanMemoryEngine(context: context)
+        let inputs = engine.loadPolicyInputs()
+        let all = (try? context.fetch(FetchDescriptor<Session>(sortBy: [SortDescriptor(\Session.date, order: .forward)]))) ?? []
+        let pairs = zip(source.items.sorted { $0.order < $1.order }, session.items.sorted { $0.order < $1.order })
+        for (from, item) in pairs {
+            let step = UserProfile.loadStep(for: from.exerciseId, profile: inputs.profile, unit: inputs.unit)
+            let exempt = UserProfile.isProgressionExempt(exerciseId: from.exerciseId, profile: inputs.profile)
+            func value(_ d: PlanMemoryEngine.PropagationDecision) -> Double? {
+                if case .write(let load) = d, load > 0 { return load }
+                return nil
+            }
+            let load = value(engine.propagationDecision(
+                sourceItem: from, targetItem: item, session: source, allSessions: all, activeMesoIDs: inputs.activeMesoIDs, loadIncrement: step,
+                bodyWeight: inputs.bodyWeight, customExercises: inputs.customExercises, progressionEnabled: inputs.progressionEnabled,
+                isProgressionExempt: exempt))
+            let top = item.hasTopSet ? value(engine.topPropagationDecision(
+                sourceItem: from, targetItem: item, session: source, allSessions: all, activeMesoIDs: inputs.activeMesoIDs, loadIncrement: step,
+                bodyWeight: inputs.bodyWeight, customExercises: inputs.customExercises, progressionEnabled: inputs.progressionEnabled,
+                isProgressionExempt: exempt)) : nil
+            guard load != nil || top != nil else { continue }
+            PlanMemoryEngine.applyPropagatedLoad(load, top: top, to: item)
+            PlanMemoryEngine.alignToBase(on: item, profile: inputs.profile, step: step, unit: inputs.unit)
+            PlanMemoryEngine.enforceMax(on: item, profile: inputs.profile, customExercises: inputs.customExercises)
+            item.loadEverWritten = true
+        }
     }
 
     /// The working load lifted most recently, on any day of any block (deloads aside), within the lift's max. 0 for a bodyweight lift or
@@ -80,7 +114,7 @@ enum AddedSessionRepeat {
     }
 
     private static func copy(of src: SessionItem, load: Double, inMaintenance: Bool) -> SessionItem {
-        let sets = max(1, src.targetSets)
+        let sets = max(1, src.effectivePrescribedSets)
         func rows(_ values: [Int], fallback: Int, isSet: (Int) -> Bool) -> [Int] {
             let v = src.backOffValues(values)
             return (0..<sets).map { v.indices.contains($0) && isSet(v[$0]) ? v[$0] : fallback }
@@ -104,6 +138,10 @@ enum AddedSessionRepeat {
             item.setRolesBySet = SessionItem.roles(backOffs: sets, tops: tops)
             item.topRepMin = src.topRepMin; item.topRepMax = src.topRepMax; item.topRIR = src.topRIR
         }
+        item.prescriptionNotes = src.prescriptionNotes
+        item.intensifierNotes = src.intensifierNotes
+        item.sessionNote = src.sessionNote
+        if load > 0 { PlaceholderRefresh.clearStaleNoHistoryNote(item) }
         // The load comes from work the lifter did, not from block setup.
         item.loadEverWritten = load > 0
         return item
