@@ -207,12 +207,16 @@ struct AnalyticsView: View {
                 estimatedVolumeK: LoadFormatter(unit: unit).volumeK(a.volume)
             )
         }
-        .sorted {
-            if $0.loggedEntries != $1.loggedEntries { return $0.loggedEntries > $1.loggedEntries }
-            return $0.estimatedVolumeK > $1.estimatedVolumeK
-        }
+        .sorted(by: Self.listedBefore)
 
         return rows.count > limit ? Array(rows.prefix(limit)) : rows
+    }
+
+    /// Most logged entries first, then most volume. Ties go by name (and id), so they do not move from one computation to the next.
+    static func listedBefore(_ a: TopExerciseRow, _ b: TopExerciseRow) -> Bool {
+        if a.loggedEntries != b.loggedEntries { return a.loggedEntries > b.loggedEntries }
+        if a.estimatedVolumeK != b.estimatedVolumeK { return a.estimatedVolumeK > b.estimatedVolumeK }
+        return (a.exerciseName, a.exerciseId) < (b.exerciseName, b.exerciseId)
     }
 
     // MARK: - Models

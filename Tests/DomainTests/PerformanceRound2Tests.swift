@@ -143,6 +143,22 @@ final class CoachInputsTests: XCTestCase {
     }
 }
 
+// MARK: - Analytics list order
+
+@MainActor
+final class AnalyticsListOrderTests: XCTestCase {
+    func test_exercisesTiedOnEntriesAndVolume_areListedByName() {
+        func row(_ id: String, _ name: String, _ entries: Int = 5, _ volume: Int = 10) -> AnalyticsView.TopExerciseRow {
+            .init(exerciseId: id, exerciseName: name, loggedEntries: entries, estimatedVolumeK: volume)
+        }
+        let rows = [row("e", "Row"), row("c", "Curl"), row("d", "Curl"), row("a", "Squat", 6, 1), row("b", "Bench", 5, 11)]
+        for start in 0..<rows.count {
+            let shuffled = Array(rows[start...] + rows[..<start])
+            XCTAssertEqual(shuffled.sorted(by: AnalyticsView.listedBefore).map(\.exerciseId), ["a", "b", "c", "d", "e"])
+        }
+    }
+}
+
 // MARK: - History
 
 /// History builds the rows near the screen, not one per workout ever done.
