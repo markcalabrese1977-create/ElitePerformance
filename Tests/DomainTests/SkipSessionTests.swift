@@ -982,3 +982,153 @@ final class AddExerciseStoresARepBandTests: SkipSessionTestCase {
         }
     }
 }
+
+// MARK: - A rep range derived from the planned rows ignores rows holding 0
+
+@MainActor
+final class DerivedRepRangeIgnoresZeroRowsTests: SkipSessionTestCase {
+    private func decision(planned: [Int], reps: Int) -> String {
+        let i = item()
+        i.repMin = nil; i.repMax = nil
+        i.plannedRepsBySet = planned
+        done(i, reps: reps)
+        let r = CoachingEngine.recommend(for: i, policy: .shipped, minLoadIncrement: 5, unit: .lb, priorExposureWasRIRHold: false, ratingsUninformative: false)
+        return "\(String(describing: r?.nextSuggestedLoad)) \(r?.message ?? "-")"
+    }
+
+    func test_aZeroRowIsNotTheBottomOfTheRange() {
+        XCTAssertEqual(decision(planned: [8, 8, 8, 0], reps: 5), decision(planned: [8, 8, 8], reps: 5))
+    }
+
+    func test_rowsThatAllHoldZero_useTheTargetReps() {
+        XCTAssertEqual(decision(planned: [0, 0, 0], reps: 5), decision(planned: [8, 8, 8], reps: 5))
+    }
+}
+
+// MARK: - "Add exercise" builds the same item on both screens
+
+@MainActor
+final class AddExerciseOneBuilderTests: SkipSessionTestCase {
+    private func added(_ id: String, onProgramTab: Bool) throws -> SessionItem {
+        let ctx = try context(), s = session(ctx, block(ctx), at(12, 18, 5), item(id: "lat_pulldown"))
+        try ctx.save(); pin(at(12, 18, 18))
+        let lift = try XCTUnwrap(ExerciseCatalog.all.first { $0.id == id })
+        if onProgramTab { ProgramDayDetailView.attachExercise(lift, to: s, context: ctx) }
+        else { SessionScreenViewModel(session: s).addExercise(lift, context: ctx) }
+        return try XCTUnwrap(s.items.first { $0.exerciseId == id })
+    }
+
+    private func prescription(_ i: SessionItem) -> [String] {
+        ["\(i.targetSets)", "\(i.targetReps)", "\(i.targetRIR)", "\(String(describing: i.repMin))-\(String(describing: i.repMax))",
+         "\(i.plannedRepsBySet)", "\(i.plannedRIRsBySet)", "\(i.plannedLoadsBySet)"]
+    }
+
+    func test_bothScreensGiveTheSameSetsRepsRIRAndBand() throws {
+        for (id, reps) in [("bench_press", 10), ("leg_extension", 12)] {
+            let today = try added(id, onProgramTab: false), program = try added(id, onProgramTab: true)
+            XCTAssertEqual([today.targetSets, today.targetReps, today.targetRIR], [3, reps, 2], id)
+            XCTAssertEqual(prescription(program), prescription(today), id)
+        }
+    }
+}
+
+// MARK: - Apply to block and apply forward copy rows, RIRs, roles and top spec together
+
+@MainActor
+final class ApplyCopiesTheWholePlanTests: SkipSessionTestCase {
+    private func check(_ apply: (Session, ModelContext) -> Void, file: StaticString = #filePath, line: UInt = #line) throws {
+        let ctx = try context(), b = block(ctx)
+        let source = session(ctx, b, at(12, 11, 5), item(), status: .completed); source.programIndex = 1
+        // Apply to block reads the real clock, so the target is ahead of today whenever this runs.
+        let later = session(ctx, b, Date(timeIntervalSinceNow: 14 * 86_400), week: 2, item()); later.programIndex = 2
+        let s = source.items[0]
+        s.setRolesBySet = SessionItem.roles(backOffs: 3, tops: 1); s.topRepMin = 3; s.topRepMax = 5; s.topRIR = 1
+        s.plannedRepsBySet = [8, 7, 6, 3]; s.plannedRIRsBySet = [3, 2, 1, 1]; s.plannedLoadsBySet = [100, 100, 100, 120]
+        try ctx.save(); pin(at(12, 18, 18))
+        apply(source, ctx)
+        let t = later.items[0]
+        XCTAssertEqual(t.plannedRepsBySet, [8, 7, 6, 3], file: file, line: line)
+        XCTAssertEqual(t.plannedRIRsBySet, [3, 2, 1, 1], file: file, line: line)
+        XCTAssertEqual(t.plannedLoadsBySet, [100, 100, 100, 120], file: file, line: line)
+        XCTAssertEqual(t.setRolesBySet, s.setRolesBySet, file: file, line: line)
+        XCTAssertEqual([t.topRepMin, t.topRepMax, t.topRIR], [3, 5, 1], file: file, line: line)
+    }
+
+    func test_applyToBlock() throws {
+        try check { ProgramPlanPropagationService.applyToBlock(from: $0, in: $1) }
+    }
+
+    func test_applyForward() throws {
+        try check { ProgramPlanPropagationService.applyPlanEditsForward(from: $0, in: $1, now: self.at(12, 18, 18)) }
+    }
+}
+
+// MARK: - Propagating an added exercise copies planned rows up to the prescribed count, with roles
+
+@MainActor
+final class PropagateAddedExerciseRowsTests: SkipSessionTestCase {
+    private func propagated(_ shape: (SessionItem) -> Void) throws -> SessionItem {
+        let ctx = try context(), b = block(ctx)
+        let source = session(ctx, b, at(12, 18, 5), item()); source.programIndex = 1
+        let later = session(ctx, b, at(12, 25, 5), week: 2, item(id: "lat_pulldown")); later.programIndex = 2
+        shape(source.items[0])
+        try ctx.save(); pin(at(12, 18, 18))
+        SessionScreenViewModel(session: source).propagateAddedExerciseForward(exerciseId: "bench_press", context: ctx)
+        return try XCTUnwrap(later.items.first { $0.exerciseId == "bench_press" })
+    }
+
+    func test_theSpareRowIsNotCopied() throws {
+        let t = try propagated { i in
+            i.plannedRepsBySet = [8, 8, 8, 8]; i.plannedRIRsBySet = [2, 2, 2, 2]; i.plannedLoadsBySet = [100, 100, 100, 100]
+        }
+        XCTAssertEqual(t.plannedRepsBySet, [8, 8, 8]); XCTAssertEqual(t.plannedRIRsBySet, [2, 2, 2]); XCTAssertEqual(t.plannedLoadsBySet, [100, 100, 100])
+        XCTAssertEqual([t.actualReps.count, t.actualLoads.count, t.actualRIRs.count], [3, 3, 3])
+    }
+
+    func test_aTopSetComesWithItsRoleAndSpec() throws {
+        let t = try propagated { i in
+            i.setRolesBySet = SessionItem.roles(backOffs: 3, tops: 1); i.topRepMin = 3; i.topRepMax = 5; i.topRIR = 1
+            i.plannedRepsBySet = [8, 8, 8, 3]; i.plannedRIRsBySet = [2, 2, 2, 1]; i.plannedLoadsBySet = [100, 100, 100, 120]
+        }
+        XCTAssertEqual(t.setRolesBySet, ["", "", "", "top"])
+        XCTAssertEqual([t.topRepMin, t.topRepMax, t.topRIR], [3, 5, 1])
+        XCTAssertEqual(t.plannedLoadsBySet, [100, 100, 100, 120])
+    }
+}
+
+// MARK: - Backups made before two fields existed
+
+@MainActor
+final class OldBackupWithoutTwoFieldsTests: SkipSessionTestCase {
+    func test_aBackupWithoutCustomExercisesAndDropSetsImports() throws {
+        let from = try context(), b = block(from)
+        let trained = item(); done(trained, reps: 8, load: 100)
+        session(from, b, at(12, 14, 9), trained, status: .completed)
+        from.insert(SessionHistory(date: at(12, 14, 9), weekIndex: 1, title: "Upper A", subtitle: "", totalExercises: 1, totalSets: 3, totalVolume: 2400, exercises: []))
+        try from.save()
+        let url = try BackupSnapshotExporter.exportFullBackupJSON(modelContext: from, fileName: "old-shape-\(UUID().uuidString).json").url
+        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+
+        // The shape of a backup from before either field: neither key is there at all.
+        var root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        XCTAssertNotNil(root.removeValue(forKey: "customExercises"))
+        root["sessions"] = try XCTUnwrap(root["sessions"] as? [[String: Any]]).map { session in
+            var s = session
+            s["items"] = (s["items"] as? [[String: Any]])?.map { item in var i = item; XCTAssertNotNil(i.removeValue(forKey: "dropSetPatternsBySet")); return i }
+            return s
+        }
+        try JSONSerialization.data(withJSONObject: root).write(to: url)
+        XCTAssertEqual(try BackupContentSummary.of(file: url).customExercises, 0)
+
+        let sandbox = DefaultsSandbox(); defer { sandbox.restore() }
+        let into = try context()
+        let result = try BackupSnapshotImporter.importFullBackupJSON(from: url, modelContainer: into.container, applyingDeviceSideEffects: false)
+        XCTAssertEqual(result.customExerciseCount, 0)
+        let sessions = try ModelContext(into.container).fetch(FetchDescriptor<Session>())
+        XCTAssertEqual(sessions.count, 1)
+        XCTAssertEqual(sessions.first?.items.first?.dropSetPatternsBySet, [])
+        XCTAssertEqual(sessions.first?.items.first?.actualLoads.prefix(3), [100, 100, 100])
+        XCTAssertEqual(try ModelContext(into.container).fetch(FetchDescriptor<SessionHistory>()).count, 1)
+        XCTAssertEqual(try ModelContext(into.container).fetch(FetchDescriptor<CustomExercise>()).count, 0)
+    }
+}

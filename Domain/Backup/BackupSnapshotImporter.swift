@@ -277,7 +277,7 @@ enum BackupSnapshotImporter {
                     actualRIRs: itemDTO.actualRIRs,
                     usedRestPauseFlags: itemDTO.usedRestPauseFlags,
                     restPausePatternsBySet: itemDTO.restPausePatternsBySet,
-                                        dropSetPatternsBySet: itemDTO.dropSetPatternsBySet,
+                                        dropSetPatternsBySet: itemDTO.dropSetPatternsBySet ?? [],
                     setFeedbackBySet: itemDTO.setFeedbackBySet ?? [],
                                         pumpRatingsBySet: itemDTO.pumpRatingsBySet ?? [],
                     isCompleted: itemDTO.isCompleted,
@@ -404,7 +404,7 @@ enum BackupSnapshotImporter {
             sessionCount: snapshot.sessions.count,
             sessionHistoryCount: snapshot.sessionHistory.count,
             exerciseNoteCount: snapshot.exerciseNotes.count,
-            customExerciseCount: snapshot.customExercises.count
+            customExerciseCount: snapshot.customExercises?.count ?? 0
         )
     }
 

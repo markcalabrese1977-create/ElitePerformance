@@ -2495,90 +2495,7 @@ final class SessionScreenViewModel: ObservableObject {
             session.completedAt = nil
         }
 
-        let nextOrder = (session.items.map(\.order).max() ?? 0) + 1
-
-        // Defaults: simple + sane.
-        let defaultSets = 3
-        let defaultRIR = 2
-        let defaultReps = catalogExercise.isCompound ? 10 : 12
-        let defaultLoad = UserProfile.clampedLoad(
-            LoadProjectionService.lastKnownLoad(
-                for: catalogExercise.id,
-                currentSession: session,
-                context: context
-            ),
-            exerciseId: catalogExercise.id,
-            profile: try? context.fetch(FetchDescriptor<UserProfile>()).first
-        )
-
-        // Maintenance sessions need the deload-style prescription so the coaching
-        // engine recognizes the new item as a maintenance exercise (CoachingEngine
-        // gates its retention-message branch on waveRaw == "deload"). Without this,
-        // exercises added mid-block from the Today tab fall through to normal
-        // progression coaching instead of the maintenance retention message.
-        let isMaintenanceSession = session.meso?.isMaintenance == true
-
-        let newItem: SessionItem
-        if isMaintenanceSession {
-            let maintenanceSetCount = 2
-            newItem = SessionItem(
-                order: nextOrder,
-                exerciseId: catalogExercise.id,
-                exerciseNameSnapshot: catalogExercise.name,
-                targetReps: 10,
-                targetSets: maintenanceSetCount,
-                targetRIR: 3,
-                suggestedLoad: defaultLoad,
-                waveRaw: WaveType.deload.rawValue,
-                priorityRaw: ExercisePriority.standard.rawValue,
-                setMin: 2,
-                setMax: 3,
-                repMin: 8,
-                repMax: 12,
-                targetRIRMin: 3,
-                targetRIRMax: 4,
-                intensifierRaw: IntensifierType.none.rawValue,
-                intensifierNotes: nil,
-                prescriptionNotes: "Maintenance — hold loads, manage fatigue.",
-                plannedRepsBySet: Array(repeating: 10, count: maintenanceSetCount),
-                plannedLoadsBySet: Array(repeating: defaultLoad, count: maintenanceSetCount),
-                plannedRIRsBySet: Array(repeating: 3, count: maintenanceSetCount),
-                actualReps: Array(repeating: 0, count: maintenanceSetCount),
-                actualLoads: Array(repeating: 0.0, count: maintenanceSetCount),
-                actualRIRs: RIREntry.unsetArray(count: maintenanceSetCount)
-            )
-        } else {
-            newItem = SessionItem(
-                order: nextOrder,
-                exerciseId: catalogExercise.id,
-                exerciseNameSnapshot: catalogExercise.name,
-                targetReps: defaultReps,
-                targetSets: defaultSets,
-                targetRIR: defaultRIR,
-                suggestedLoad: defaultLoad,
-                plannedRepsBySet: Array(repeating: defaultReps, count: 4),
-                plannedLoadsBySet: Array(repeating: defaultLoad, count: 4),
-                plannedRIRsBySet: Array(repeating: defaultRIR, count: 4),
-                actualReps: Array(repeating: 0, count: 4),
-                actualLoads: Array(repeating: 0.0, count: 4),
-                actualRIRs: RIREntry.unsetArray(count: 4)
-            )
-        }
-
-        // A wave block: the slot's wave letter and prescription (same-letter template or previous exposure), not the
-        // waveless defaults.
-        if !isMaintenanceSession {
-            let allSessions = (try? context.fetch(FetchDescriptor<Session>())) ?? []
-            WaveSlotRestore.restore(newItem, in: session, allSessions: allSessions, entry: "Today")
-        }
-        newItem.storeRepBandIfNone()
-
-        // Attach to session + persist
-        session.items.append(newItem)
-        context.insert(newItem)
-
-        // The new item takes its load now by the startup rules (held, estimated, cross-day), not at the next launch.
-        if !isMaintenanceSession { PlaceholderRefresh.refreshNewItem(newItem, in: context) }
+        let newItem = SessionItemEditService.addExercise(catalogExercise, to: session, context: context, entry: "Today")
 
         do {
             try context.save()
@@ -2645,6 +2562,7 @@ final class SessionScreenViewModel: ObservableObject {
                 return session.meso == nil && other.meso == nil
             }
 
+            let customExercises = (try? context.fetch(FetchDescriptor<CustomExercise>())) ?? []
             for target in targets {
                 let alreadyExists = target.items.contains { $0.exerciseId == exerciseId }
                 if alreadyExists { continue }
@@ -2658,40 +2576,17 @@ final class SessionScreenViewModel: ObservableObject {
                     continue
                 }
 
-                let newItem = SessionItem(
-                    order: sourceOrder,
-                    exerciseId: sourceItem.exerciseId,
-                    exerciseNameSnapshot: sourceItem.exerciseNameSnapshot,
-                    targetReps: sourceItem.targetReps,
-                    targetSets: sourceItem.effectivePrescribedSets,
-                    targetRIR: sourceItem.targetRIR,
-                    suggestedLoad: sourceItem.suggestedLoad,
-
-                    waveRaw: sourceItem.waveRaw,
-                    priorityRaw: sourceItem.priorityRaw,
-                    setMin: sourceItem.setMin,
-                    setMax: sourceItem.setMax,
-                    repMin: sourceItem.repMin,
-                    repMax: sourceItem.repMax,
-                    targetRIRMin: sourceItem.targetRIRMin,
-                    targetRIRMax: sourceItem.targetRIRMax,
-                    intensifierRaw: sourceItem.intensifierRaw,
-                    intensifierNotes: sourceItem.intensifierNotes,
-                    prescriptionNotes: sourceItem.prescriptionNotes,
-
-                    plannedRepsBySet: sourceItem.plannedRepsBySet,
-                    plannedLoadsBySet: sourceItem.plannedLoadsBySet,
-                    plannedRIRsBySet: sourceItem.plannedRIRsBySet,
-                    actualReps: Array(repeating: 0, count: sourceItem.plannedRepsBySet.count),
-                    actualLoads: Array(repeating: 0, count: sourceItem.plannedLoadsBySet.count),
-                    actualRIRs: RIREntry.unsetArray(count: sourceItem.plannedRIRsBySet.count),
-                    usedRestPauseFlags: Array(repeating: false, count: sourceItem.plannedRepsBySet.count),
-                    restPausePatternsBySet: Array(repeating: "", count: sourceItem.plannedRepsBySet.count),
-                    isCompleted: false,
-                    isPR: false,
-                    coachNote: nil,
-                    nextSuggestedLoad: nil
-                )
+                let newItem = SessionItem(order: sourceOrder, exerciseId: sourceItem.exerciseId, exerciseNameSnapshot: sourceItem.exerciseNameSnapshot,
+                                          targetReps: sourceItem.targetReps, targetSets: sourceItem.effectivePrescribedSets,
+                                          targetRIR: sourceItem.targetRIR, suggestedLoad: sourceItem.suggestedLoad)
+                // Planned rows up to the prescribed count, with their RIRs, roles and top spec: no spare rows.
+                newItem.takePlan(from: sourceItem, bodyweight: ExerciseCatalog.isBodyweight(exerciseId: sourceItem.exerciseId, customExercises: customExercises))
+                let rowCount = newItem.plannedRepsBySet.count
+                newItem.actualReps = Array(repeating: 0, count: rowCount)
+                newItem.actualLoads = Array(repeating: 0.0, count: rowCount)
+                newItem.actualRIRs = RIREntry.unsetArray(count: rowCount)
+                newItem.usedRestPauseFlags = Array(repeating: false, count: rowCount)
+                newItem.restPausePatternsBySet = Array(repeating: "", count: rowCount)
 
                 for item in target.items where item.order >= sourceOrder {
                     item.order += 1

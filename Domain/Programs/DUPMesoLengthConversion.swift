@@ -719,37 +719,8 @@ enum DUPMesoLengthConversion {
     /// never copied; `planEdited` stays false. Bodyweight items keep load 0.
     private static func copyPrescription(from src: SessionItem, to dst: SessionItem, customExercises: [CustomExercise]) {
         let bodyweight = ExerciseCatalog.isBodyweight(exerciseId: src.exerciseId, customExercises: customExercises)
-        // The program's prescribed set count, not a session's in-session Add Set.
-        let n = max(0, src.effectivePrescribedSets)
         dst.order = src.order
-        dst.targetReps = src.targetReps
-        dst.targetSets = n
-        dst.prescribedSets = src.effectivePrescribedSets
-        dst.targetRIR = src.targetRIR
-        dst.suggestedLoad = bodyweight ? 0 : src.suggestedLoad
-        dst.waveRaw = src.waveRaw
-        dst.priorityRaw = src.priorityRaw
-        dst.setMin = src.setMin
-        dst.setMax = src.setMax
-        dst.repMin = src.repMin
-        dst.repMax = src.repMax
-        dst.targetRIRMin = src.targetRIRMin
-        dst.targetRIRMax = src.targetRIRMax
-        dst.intensifierRaw = src.intensifierRaw
-        dst.intensifierNotes = src.intensifierNotes
-        dst.prescriptionNotes = src.prescriptionNotes
-        // A top set rides along: back-off rows are resized to n, the top rows (and roles and spec) are copied.
-        let tops = src.topCount
-        dst.plannedRepsBySet = resized(src.backOffValues(src.plannedRepsBySet), to: n, fill: src.targetReps)
-            + src.topValues(src.plannedRepsBySet, fallback: src.topRepMin ?? src.targetReps)
-        dst.plannedRIRsBySet = resized(src.backOffValues(src.plannedRIRsBySet), to: n, fill: src.targetRIR)
-            + src.topValues(src.plannedRIRsBySet, fallback: src.topRIR ?? src.targetRIR)
-        dst.plannedLoadsBySet = bodyweight
-            ? Array(repeating: 0.0, count: n + tops)
-            : resized(src.backOffValues(src.plannedLoadsBySet), to: n, fill: src.suggestedLoad)
-                + src.topValues(src.plannedLoadsBySet, fallback: 0.0)
-        dst.setRolesBySet = tops > 0 ? SessionItem.roles(backOffs: n, tops: tops) : nil
-        dst.topRepMin = src.topRepMin; dst.topRepMax = src.topRepMax; dst.topRIR = src.topRIR
+        dst.takePlan(from: src, bodyweight: bodyweight)
         dst.planEdited = false
         dst.loadSizedAt = nil
         dst.actualReps = []
@@ -777,12 +748,5 @@ enum DUPMesoLengthConversion {
         )
         copyPrescription(from: src, to: item, customExercises: customExercises)
         return item
-    }
-
-    private static func resized<T>(_ array: [T], to count: Int, fill: T) -> [T] {
-        let n = max(0, count)
-        if array.count == n { return array }
-        if array.count > n { return Array(array.prefix(n)) }
-        return array + Array(repeating: array.last ?? fill, count: n - array.count)
     }
 }

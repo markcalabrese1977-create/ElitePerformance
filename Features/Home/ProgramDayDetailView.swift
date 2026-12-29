@@ -340,77 +340,7 @@ struct ProgramDayDetailView: View {
 
     /// Builds the added exercise and attaches it to the session; the caller propagates and saves.
     static func attachExercise(_ catalog: CatalogExercise, to session: Session, context modelContext: ModelContext) {
-        let nextOrder = (session.items.map { $0.order }.max() ?? 0) + 1
-
-        // Maintenance sessions need the deload-style prescription so the coaching
-        // engine recognizes the new item as a maintenance exercise (it gates on
-        // waveRaw == "deload"). Without this, exercises added mid-block fall
-        // through to normal progression coaching instead of the retention message.
-        let isMaintenanceSession = session.meso?.isMaintenance == true
-        print("🔍 addExercise debug — session.meso name: \(session.meso?.name ?? "nil"), isMaintenanceSession: \(isMaintenanceSession)")
-
-        // The lift's last load, as the session screen's "Add exercise" takes it; 0 (no history, bodyweight) leaves it unplanned.
-        let defaultLoad = UserProfile.clampedLoad(
-            LoadProjectionService.lastKnownLoad(for: catalog.id, currentSession: session, context: modelContext),
-            exerciseId: catalog.id,
-            profile: try? modelContext.fetch(FetchDescriptor<UserProfile>()).first
-        )
-
-        let newItem: SessionItem
-        let setCount: Int
-
-        if isMaintenanceSession {
-            setCount = 2
-            newItem = SessionItem(
-                order: nextOrder,
-                exerciseId: catalog.id,
-                exerciseNameSnapshot: catalog.name,
-                targetReps: 10,
-                targetSets: setCount,
-                targetRIR: 3,
-                suggestedLoad: defaultLoad,
-                waveRaw: WaveType.deload.rawValue,
-                priorityRaw: ExercisePriority.standard.rawValue,
-                setMin: 2,
-                setMax: 3,
-                repMin: 8,
-                repMax: 12,
-                targetRIRMin: 3,
-                targetRIRMax: 4,
-                intensifierRaw: IntensifierType.none.rawValue,
-                intensifierNotes: nil,
-                prescriptionNotes: "Maintenance — hold loads, manage fatigue."
-            )
-        } else {
-            setCount = 4
-            newItem = SessionItem(
-                order: nextOrder,
-                exerciseId: catalog.id,
-                exerciseNameSnapshot: catalog.name,
-                targetReps: 10,
-                targetSets: 3,
-                targetRIR: 2,
-                suggestedLoad: defaultLoad
-            )
-        }
-
-        newItem.plannedRepsBySet       = Array(repeating: newItem.targetReps, count: setCount)
-        newItem.plannedLoadsBySet      = Array(repeating: defaultLoad,       count: setCount)
-        newItem.plannedRIRsBySet       = Array(repeating: newItem.targetRIR, count: setCount)
-        newItem.actualReps             = Array(repeating: 0,                 count: setCount)
-        newItem.actualLoads            = Array(repeating: 0.0,               count: setCount)
-        newItem.actualRIRs             = RIREntry.unsetArray(count: setCount)
-        newItem.usedRestPauseFlags     = Array(repeating: false,             count: setCount)
-        newItem.restPausePatternsBySet = Array(repeating: "",                count: setCount)
-
-        if !isMaintenanceSession {
-            let all = (try? modelContext.fetch(FetchDescriptor<Session>())) ?? []
-            WaveSlotRestore.restore(newItem, in: session, allSessions: all, entry: "Program tab")
-        }
-        newItem.storeRepBandIfNone()
-        session.items.append(newItem)
-        // The new item takes its load now by the startup rules (held, estimated, cross-day), not at the next launch.
-        if !isMaintenanceSession { PlaceholderRefresh.refreshNewItem(newItem, in: modelContext) }
+        SessionItemEditService.addExercise(catalog, to: session, context: modelContext, entry: "Program tab")
     }
 
     private func addExercise(from catalog: CatalogExercise) {

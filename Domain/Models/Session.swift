@@ -693,6 +693,36 @@ extension SessionItem {
         pumpRatingsBySet = moved(pumpRatingsBySet, empty: 0)
     }
 
+    /// Takes `src`'s prescription and planned rows together: the set count, each row's reps, RIR and load, the set roles and the
+    /// top spec. Rows end at the prescribed count (plus the top rows): the source's spare rows do not come along. A bodyweight lift
+    /// takes no load. Nothing logged, noted on the day or rated is read or written. The one copy for Apply to block, apply forward and
+    /// a block-length change.
+    func takePlan(from src: SessionItem, bodyweight: Bool) {
+        targetReps = src.targetReps
+        setPrescribedSets(src.effectivePrescribedSets)
+        let n = max(0, targetSets)
+        let tops = src.topCount
+        setRoles(tops > 0 ? SessionItem.roles(backOffs: n, tops: tops) : nil)
+        targetRIR = src.targetRIR
+        suggestedLoad = bodyweight ? 0 : src.suggestedLoad
+        waveRaw = src.waveRaw; priorityRaw = src.priorityRaw
+        setMin = src.setMin; setMax = src.setMax; repMin = src.repMin; repMax = src.repMax
+        targetRIRMin = src.targetRIRMin; targetRIRMax = src.targetRIRMax
+        intensifierRaw = src.intensifierRaw; intensifierNotes = src.intensifierNotes
+        prescriptionNotes = src.prescriptionNotes
+        func rows<T>(_ a: [T], fill: T) -> [T] {
+            a.count >= n ? Array(a.prefix(n)) : a + Array(repeating: a.last ?? fill, count: n - a.count)
+        }
+        plannedRepsBySet = rows(src.backOffValues(src.plannedRepsBySet), fill: src.targetReps)
+            + src.topValues(src.plannedRepsBySet, fallback: src.topRepMin ?? src.targetReps)
+        plannedRIRsBySet = rows(src.backOffValues(src.plannedRIRsBySet), fill: src.targetRIR)
+            + src.topValues(src.plannedRIRsBySet, fallback: src.topRIR ?? src.targetRIR)
+        plannedLoadsBySet = bodyweight
+            ? Array(repeating: 0.0, count: n + tops)
+            : rows(src.backOffValues(src.plannedLoadsBySet), fill: src.suggestedLoad) + src.topValues(src.plannedLoadsBySet, fallback: 0.0)
+        topRepMin = src.topRepMin; topRepMax = src.topRepMax; topRIR = src.topRIR
+    }
+
     /// A set count that just grew from `oldCount` (an item with no top set): every new planned row copies the planned load, reps and RIR
     /// of the last row that existed before it. Arrays shorter than the new count are extended. Nothing changes when the count did not grow.
     func seedNewPlannedSets(from oldCount: Int) {

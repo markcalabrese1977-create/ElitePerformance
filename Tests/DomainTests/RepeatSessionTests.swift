@@ -54,7 +54,7 @@ final class RepeatSessionTests: SkipSessionTestCase {
         XCTAssertEqual(n.plannedRepsBySet, [8, 7, 6]); XCTAssertEqual(n.plannedRIRsBySet, [2, 2, 2])
         XCTAssertEqual(n.plannedLoadsBySet, [110, 110, 110], "last used on Upper B; the skipped Upper C's plan was never lifted")
         XCTAssertEqual(n.suggestedLoad, 110)
-        XCTAssertNil(n.coachNote); XCTAssertNil(n.sessionNote); XCTAssertNil(n.waveRaw)
+        XCTAssertNil(n.coachNote); XCTAssertEqual(n.sessionNote, "y", "the lift's note comes along"); XCTAssertNil(n.waveRaw)
     }
 
     func test_aTakenDayIsRefused_andASkippedSessionDoesNotHoldItsDay() throws {
@@ -128,7 +128,7 @@ final class RepeatSessionTests: SkipSessionTestCase {
         i.actualReps = [8, 8, 8, 4]; i.actualLoads = [100, 100, 100, 125]; try ctx.save()
         let option = try XCTUnwrap(AddedSessionRepeat.options(in: try ctx.fetch(FetchDescriptor<Session>())).first)
         let n = try AddedSessionRepeat.create(option, on: at(12, 20), week: 1, meso: b, in: ctx).items[0]
-        XCTAssertEqual(n.plannedLoadsBySet, [100, 100, 100, 125]); XCTAssertEqual(n.plannedRepsBySet, [8, 8, 8, 3])
+        XCTAssertEqual(n.plannedLoadsBySet, [102.5, 102.5, 102.5, 125], "the back-offs earned a step; the top set held"); XCTAssertEqual(n.plannedRepsBySet, [8, 8, 8, 3])
         XCTAssertEqual(n.setRolesBySet, i.setRolesBySet); XCTAssertEqual([n.topRepMin, n.topRepMax, n.topRIR], [3, 5, 1])
     }
 }
@@ -152,6 +152,8 @@ final class RepeatSessionRealBackupTests: SkipSessionTestCase {
     /// Dec 19's loads, by lift, as logged (0 = no load).
     func used(_ s: Session) -> [Double] { s.items.sorted { $0.order < $1.order }.map { $0.actualLoads.prefix($0.targetSets).last ?? 0 } }
     func planned(_ s: Session) -> [Double] { s.items.sorted { $0.order < $1.order }.map(\.suggestedLoad) }
+    /// Dec 19's loads with the two steps its coach notes earned: the kettle walk 25 -> 30, the hip band 17.5 -> 20.
+    let earnedAfterDec19: [Double] = [0, 0, 0, 0, 0, 30, 0, 20]
 
     func test_repeatOffersAthletic_andTheNewSessionMatchesDec19() throws {
         let ctx = try load(); pin(at(12, 26, 9))
@@ -164,8 +166,8 @@ final class RepeatSessionRealBackupTests: SkipSessionTestCase {
         XCTAssertThrowsError(try AddedSessionRepeat.create(options[0], on: at(12, 26, 9), week: 5, meso: block, in: ctx))
         _ = try SessionItemEditService.applySlide(SessionItemEditService.planRestToday(meso: block, context: ctx, now: at(12, 26, 9)), in: ctx)
         let s = try AddedSessionRepeat.create(options[0], on: at(12, 26, 9), week: 5, meso: block, in: ctx)
-        XCTAssertEqual(s.items.count, 8); XCTAssertEqual(shape(s), shape(dec19)); XCTAssertEqual(planned(s), used(dec19))
-        XCTAssertEqual(planned(s).filter { $0 > 0 }, [25, 17.5])
+        XCTAssertEqual(s.items.count, 8); XCTAssertEqual(shape(s), shape(dec19)); XCTAssertEqual(planned(s), earnedAfterDec19)
+        XCTAssertEqual(planned(s).filter { $0 > 0 }, [30, 20])
     }
 
     func test_itWorksInANewBlockMadeByStartNextMeso_andALaunchKeepsIt() throws {
@@ -178,10 +180,107 @@ final class RepeatSessionRealBackupTests: SkipSessionTestCase {
         XCTAssertEqual(options.map(\.name), ["Athletic"])
         let day = cal.date(from: DateComponents(year: 2027, month: 1, day: 2))!          // Saturday of its first week
         let s = try AddedSessionRepeat.create(options[0], on: day, week: 1, meso: block, in: ctx)
-        XCTAssertEqual(shape(s), shape(dec19)); XCTAssertEqual(planned(s), used(dec19)); XCTAssertTrue(s.meso === block)
+        XCTAssertEqual(shape(s), shape(dec19)); XCTAssertEqual(planned(s), earnedAfterDec19); XCTAssertTrue(s.meso === block)
         XCTAssertTrue(LastSameLetterPerformance.lastSession(for: s, allSessions: try all(ctx))?.session === dec19, "vs last time finds the one in the old block")
         StartupBackfills.run(using: keep.last!)
         let again = try XCTUnwrap(try all(ModelContext(keep.last!)).last { $0.dayLabel == "Athletic" })
-        XCTAssertEqual(again.id, s.id); XCTAssertEqual(planned(again), used(dec19), "the launch pass leaves the loads alone")
+        XCTAssertEqual(again.id, s.id); XCTAssertEqual(planned(again), earnedAfterDec19, "the launch pass leaves the loads alone")
+    }
+}
+
+// MARK: - Repeat: prescribed sets, notes, the coach's result
+
+@MainActor
+final class RepeatTakesThePlanOfTheSourceTests: SkipSessionTestCase {
+    private func programBlock(_ ctx: ModelContext) -> MesoBlock {
+        let b = block(ctx)
+        session(ctx, b, at(12, 11), item()).programIndex = 1
+        return b
+    }
+
+    /// A finished "Athletic" with three sets logged at 8 reps (the top of 6-8) on 100.
+    @discardableResult
+    private func athletic(_ ctx: ModelContext, _ b: MesoBlock, _ date: Date) -> Session {
+        let i = item(); done(i, reps: 8)
+        let s = session(ctx, b, date, label: "Athletic", i, status: .completed); s.completedAt = date
+        return s
+    }
+
+    private func repeated(_ ctx: ModelContext, _ b: MesoBlock) throws -> SessionItem {
+        try ctx.save(); pin(at(12, 20, 9))
+        let option = try XCTUnwrap(AddedSessionRepeat.options(in: try ctx.fetch(FetchDescriptor<Session>())).first)
+        return try AddedSessionRepeat.create(option, on: at(12, 20), week: 2, meso: b, in: ctx).items[0]
+    }
+
+    func test_theSetCountIsThePrescribedOne() throws {
+        let ctx = try context(), b = programBlock(ctx)
+        let i = athletic(ctx, b, at(12, 14, 9)).items[0]
+        i.targetSets = 2; i.prescribedSets = 3                         // as a session cut short leaves it
+        let n = try repeated(ctx, b)
+        XCTAssertEqual([n.targetSets, n.effectivePrescribedSets, n.plannedRepsBySet.count, n.plannedLoadsBySet.count], [3, 3, 3, 3])
+    }
+
+    func test_theNotesComeAlong_andTheVerdictDoesNot() throws {
+        let ctx = try context(), b = programBlock(ctx)
+        let i = athletic(ctx, b, at(12, 14, 9)).items[0]
+        i.sessionNote = "seat 4"; i.prescriptionNotes = "slow down"; i.intensifierNotes = "last set"; i.coachNote = "x"
+        let n = try repeated(ctx, b)
+        XCTAssertEqual([n.sessionNote, n.prescriptionNotes, n.intensifierNotes], ["seat 4", "slow down", "last set"])
+        XCTAssertNil(n.coachNote)
+    }
+
+    func test_theCopyTakesTheLoadTheCoachEarnedFromTheSource() throws {
+        let ctx = try context(), b = programBlock(ctx)
+        athletic(ctx, b, at(12, 14, 9))
+        let n = try repeated(ctx, b)
+        XCTAssertEqual(n.suggestedLoad, 102.5); XCTAssertEqual(n.plannedLoadsBySet, [102.5, 102.5, 102.5])
+        StartupBackfills.run(using: keep.last!)
+        let again = try XCTUnwrap(try ModelContext(keep.last!).fetch(FetchDescriptor<Session>()).first { $0.dayLabel == "Athletic" && $0.status == .planned })
+        XCTAssertEqual(again.items[0].suggestedLoad, 102.5, "the launch pass leaves it")
+    }
+
+    func test_aSourceWithPainKeepsTheLoadLastUsed() throws {
+        let ctx = try context(), b = programBlock(ctx)
+        athletic(ctx, b, at(12, 14, 9)).items[0].setFeedbackBySet = ["pain", "", ""]
+        XCTAssertEqual(try repeated(ctx, b).suggestedLoad, 100)
+    }
+}
+
+// MARK: - Repeat never steps a lift that is fixed-load or held
+
+@MainActor
+final class RepeatKeepsTheLoadUsedTests: SkipSessionTestCase {
+    /// "Athletic" logged 3 x `reps` at 100, then the same lift done later on a program day at 110. Repeat makes the next Athletic.
+    private func repeated(reps: Int, fixedLoad: Bool, maxLoad: Double? = nil, laterDay: Bool = true) throws -> SessionItem {
+        let ctx = try context(), b = block(ctx)
+        session(ctx, b, at(12, 11), item()).programIndex = 1
+        if fixedLoad || maxLoad != nil {
+            let p = UserProfile(); ctx.insert(p)
+            if fixedLoad { p.exemptExerciseIds = ["bench_press"] }
+            if let maxLoad { p.maxLoadByExercise = ["bench_press": maxLoad] }
+        }
+        for (date, label, load) in [(at(12, 14, 9), "Athletic", 100.0), (at(12, 16, 9), "Upper B", 110.0)] where laterDay || label == "Athletic" {
+            let i = item(load); done(i, reps: reps, load: load)
+            let s = session(ctx, b, date, label: label, i, status: .completed); s.completedAt = date
+            if label == "Upper B" { s.programIndex = 2 }
+        }
+        try ctx.save(); pin(at(12, 20, 9))
+        let option = try XCTUnwrap(AddedSessionRepeat.options(in: try ctx.fetch(FetchDescriptor<Session>())).first)
+        return try AddedSessionRepeat.create(option, on: at(12, 20), week: 2, meso: b, in: ctx).items[0]
+    }
+
+    func test_aFixedLoadLiftCopiesTheLoadUsed() throws {
+        let n = try repeated(reps: 8, fixedLoad: true)
+        XCTAssertEqual(n.suggestedLoad, 110); XCTAssertEqual(n.plannedLoadsBySet, [110, 110, 110])
+    }
+
+    func test_aCappedLiftCopiesTheLoadUsed_notThePartOfAStepUpToItsMax() throws {
+        let n = try repeated(reps: 8, fixedLoad: false, maxLoad: 101, laterDay: false)
+        XCTAssertEqual(n.suggestedLoad, 100); XCTAssertEqual(n.plannedLoadsBySet, [100, 100, 100])
+    }
+
+    func test_aHeldLiftCopiesTheLoadUsed() throws {
+        let n = try repeated(reps: 7, fixedLoad: false)
+        XCTAssertEqual(n.suggestedLoad, 110); XCTAssertEqual(n.plannedLoadsBySet, [110, 110, 110])
     }
 }
