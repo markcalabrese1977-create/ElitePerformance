@@ -218,6 +218,8 @@ nonisolated struct SessionBackupDTO: Codable {
     /// Optional so older backups decode with nil.
     var hkGraphComplete: Bool? = nil
     var hkRecoveryComplete: Bool? = nil
+    /// Optional so older backups decode with nil (never touched by hand); older builds ignore it.
+    var hkWorkoutSetByHand: Bool? = nil
 
     let items: [SessionItemBackupDTO]
 }
