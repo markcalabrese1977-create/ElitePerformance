@@ -1184,6 +1184,65 @@ final class AutoBackupTests: XCTestCase {
         XCTAssertFalse(service(status, now: later.addingTimeInterval(600)).foregrounded(container: c))
     }
 
+    /// A destination that cannot be written: a plain file stands where the folder should be.
+    private func blockedDestination() throws -> URL {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("ep_blocked_\(UUID().uuidString)")
+        try Data("not a folder".utf8).write(to: url)
+        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+        return url
+    }
+
+    @MainActor
+    private func waitUntil(_ what: String, timeout: TimeInterval = 10, _ done: () -> Bool) {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !done() && Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.02)) }
+        XCTAssertTrue(done(), "waited for \(what)")
+    }
+
+    @MainActor
+    func test_trigger3_aFailedDailyExport_isRetriedTheSameDay() throws {
+        let (c, _) = try populated()
+        let status = freshStatus()
+        let morning = t(0)
+        let failing = service(status, destination: .local(try blockedDestination()), now: morning)
+        XCTAssertTrue(failing.foregrounded(container: c))
+        waitUntil("the failure") { failing.lastError != nil && !failing.isRunning }
+        XCTAssertNil(status.lastSuccess)
+        XCTAssertNil(status.lastForegroundDay, "a failed export does not mark the day")
+        let next = service(status, now: morning.addingTimeInterval(600))
+        XCTAssertTrue(next.foregrounded(container: c), "tried again at the next foreground")
+        try waitForBackups(1)
+        waitUntil("the mark") { status.lastForegroundDay != nil }
+    }
+
+    @MainActor
+    func test_trigger3_aSuccessfulDailyExport_marksTheDayOnlyAfterward_andIsNotRepeated() throws {
+        let (c, _) = try populated()
+        let status = freshStatus()
+        let morning = t(0)
+        let svc = service(status, now: morning)
+        XCTAssertTrue(svc.foregrounded(container: c))
+        XCTAssertNil(status.lastForegroundDay, "nothing is written yet: an app cut off here tries again")
+        XCTAssertFalse(svc.foregrounded(container: c), "a second foreground while it is being written starts no other")
+        waitUntil("the mark") { status.lastForegroundDay == AutoBackupStatusStore.dayString(morning) }
+        XCTAssertEqual(status.lastSuccess, morning)
+        XCTAssertFalse(service(status, now: morning.addingTimeInterval(600)).foregrounded(container: c))
+        XCTAssertEqual(AutoBackupEngine.list(in: dir).count, 1)
+    }
+
+    /// Nothing was exported, so nothing is marked: once the last success passes 24h, later the same day, the backup is made.
+    @MainActor
+    func test_trigger3_aForegroundSkippedForARecentBackup_doesNotMarkTheDay() throws {
+        let (c, _) = try populated()
+        let status = freshStatus()
+        status.lastSuccess = t(0).addingTimeInterval(-23 * 3600)
+        XCTAssertFalse(service(status, now: t(0)).foregrounded(container: c))
+        XCTAssertNil(status.lastForegroundDay)
+        XCTAssertTrue(service(status, now: t(0).addingTimeInterval(2 * 3600)).foregrounded(container: c))
+        try waitForBackups(1)
+        waitUntil("the mark") { status.lastForegroundDay != nil }
+    }
+
     @MainActor
     private func spin(_ g: StartupGate, timeout: TimeInterval = 10) {
         let deadline = Date().addingTimeInterval(timeout)

@@ -412,18 +412,28 @@ final class AutoBackupService: ObservableObject {
     /// The lifter chose to go on after a failed build-change backup: record the build so the prompt does not repeat.
     func recordLaunchWithoutBackup() { status.lastLaunchCommit = currentCommit() }
 
-    /// (3) The app came to the foreground: the first time each day, back up if the last success is more than 24h old.
+    /// (3) The app came to the foreground: back up if the last success is more than 24h old, until one has succeeded that day.
+    /// The day is marked only after the export has been written and verified in place, so one that fails, or is cut off with the
+    /// app, is tried again at the next foreground.
     @discardableResult
     func foregrounded(container: ModelContainer) -> Bool {
-        guard !isRunning else { return false }                       // one backup per launch: another is in flight
+        guard !isRunning, !dailyInFlight else { return false }       // one backup per launch: another is in flight
         let today = AutoBackupStatusStore.dayString(now(), calendar: calendar)
         guard status.lastForegroundDay != today else { return false }
-        status.lastForegroundDay = today
         if let last = status.lastSuccess, now().timeIntervalSince(last) <= 24 * 3600 { return false }
         guard let pending = exportLoggingSkip(container: container, reason: .daily) else { return false }
-        finish(pending, reason: .daily, container: container)
+        dailyInFlight = true                   // set here: `isRunning` turns true only once the task below has started
+        Task { @MainActor in
+            defer { dailyInFlight = false }
+            do {
+                _ = try await place(pending, reason: .daily, launchCommit: nil)
+                status.lastForegroundDay = today
+            } catch { lastError = error.localizedDescription }
+        }
         return true
     }
+
+    private var dailyInFlight = false
 
     /// Settings → Back up now.
     func backUpNow(container: ModelContainer) async -> Result<AutoBackupFile, Error> {
