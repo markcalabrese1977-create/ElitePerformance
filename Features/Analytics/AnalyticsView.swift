@@ -73,7 +73,12 @@ struct AnalyticsView: View {
     }
 
     static func compute(in context: ModelContext, unit: LoadUnit, mesoCutoff: Date) -> AnalyticsData {
-        let sessions = (try? context.fetch(FetchDescriptor<Session>(sortBy: [SortDescriptor(\Session.date, order: .reverse)]))) ?? []
+        // Every item in one query, held while the numbers are computed: otherwise each session's items are queried on their own.
+        let everyItem = (try? context.fetch(FetchDescriptor<SessionItem>())) ?? []
+        defer { withExtendedLifetime(everyItem) {} }
+        var newestFirst = FetchDescriptor<Session>(sortBy: [SortDescriptor(\Session.date, order: .reverse)])
+        newestFirst.relationshipKeyPathsForPrefetching = [\Session.items]
+        let sessions = (try? context.fetch(newestFirst)) ?? []
         let profile = (try? context.fetch(FetchDescriptor<UserProfile>()))?.first
         let customs = (try? context.fetch(FetchDescriptor<CustomExercise>())) ?? []
         let engine = AnalyticsEngine(sessions: sessions, customExercises: customs, bodyWeight: profile?.bodyWeight)
