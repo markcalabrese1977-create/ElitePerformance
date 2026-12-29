@@ -284,6 +284,8 @@ private struct HistoryExerciseDetail: Identifiable {
 /// no workout behind its numbers, and nothing to link.
 enum WorkoutMetricsVisibility {
     static func shows(for session: Session) -> Bool { session.isPerformed }
+    /// A linked workout, or one removed by hand: removing it does not switch a day to another session.
+    static func hasWorkoutMark(_ session: Session) -> Bool { session.hkWorkoutUUID != nil || session.hkWorkoutSetByHand == true }
 }
 
 private struct HistoryDayDetailView: View {
@@ -619,20 +621,26 @@ private struct HistoryDayDetailView: View {
                     if let d = RecapDuration.line(healthLinked: false, healthSeconds: 0, appSeconds: s.appDuration) {
                         metricBlock(title: d.label, value: RecapDuration.text(d.seconds))
                     }
-                    Text("Not linked yet.").font(.caption).foregroundStyle(.secondary)
-                    Text("Finish your Apple Watch workout, then tap below to pull in Apple Health metrics.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                    if s.hkWorkoutSetByHand == true {
+                        Text("You removed this session's workout.").font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        Text("Not linked yet.").font(.caption).foregroundStyle(.secondary)
+                        Text("Finish your Apple Watch workout, then tap below to pull in Apple Health metrics.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
 
-                    Button {
-                        Task { @MainActor in
-                            await HealthKitWorkoutSummarySyncService.syncForCompletedSession(s, in: context)
-                            HealthKitWorkoutSummarySyncService.scheduleReread(of: s, in: context)
+                        Button {
+                            Task { @MainActor in
+                                await HealthKitWorkoutSummarySyncService.syncForCompletedSession(s, in: context)
+                                HealthKitWorkoutSummarySyncService.scheduleReread(of: s, in: context)
+                            }
+                        } label: {
+                            Label("Link Apple Health metrics", systemImage: "heart.text.square")
                         }
-                    } label: {
-                        Label("Link Apple Health metrics", systemImage: "heart.text.square")
+                        .buttonStyle(.bordered)
                     }
-                    .buttonStyle(.bordered)
+
+                    WorkoutByHandControls(session: s)
                 }
                 .padding()
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -678,6 +686,8 @@ private struct HistoryDayDetailView: View {
                         Spacer()
                         metricBlock(title: "Max HR", value: formatNumber(s.hkMaxHeartRate))
                     }
+
+                    WorkoutByHandControls(session: s)
                 }
                 .padding()
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -821,7 +831,7 @@ private struct HistoryDayDetailView: View {
             var x = 0
             if s.status == .completed { x += 100 }
             if hasAnyActuals(s) { x += 50 }
-            if s.hkWorkoutUUID != nil { x += 10 }
+            if WorkoutMetricsVisibility.hasWorkoutMark(s) { x += 10 }
             x += min(10, s.items.count)
 
             if let historyBlockId, s.meso?.id == historyBlockId {

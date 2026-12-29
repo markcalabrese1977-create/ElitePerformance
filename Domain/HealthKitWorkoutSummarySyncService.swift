@@ -157,15 +157,24 @@ enum HealthKitWorkoutSummarySyncService {
                 return
             }
 
+            // Removed by hand: nothing is searched for.
+            guard session.hkWorkoutSetByHand != true else {
+                print("ℹ️ HK sync: the workout was removed by hand; nothing is attached.")
+                return
+            }
+
             guard let window = WorkoutMatch.window(startedAt: session.startedAt, completedAt: session.completedAt) else {
                 print("ℹ️ HK sync: the session has no completion time; nothing is attached.")
                 return
             }
-            let list = try await source.workoutCandidates(from: window.start, to: window.end)
-            print("🔎 HK candidates = \(list.count)")
-            for wk in list {
+            let found = try await source.workoutCandidates(from: window.start, to: window.end)
+            print("🔎 HK candidates = \(found.count)")
+            for wk in found {
                 print("   • type=\(wk.workoutActivityType.rawValue) start=\(wk.startDate) end=\(wk.endDate) min=\(String(format: "%.1f", wk.duration / 60)) source=\(wk.sourceRevision.source.name)")
             }
+            // One workout, one session: one that another session holds is not offered to this one.
+            let taken = Set(linkedSessions(in: context, excluding: session).compactMap(\.hkWorkoutUUID))
+            let list = found.filter { !taken.contains($0.uuid.uuidString) }
             let candidates = list.map { WorkoutMatch.Candidate(start: $0.startDate, end: $0.endDate, strength: strength($0.workoutActivityType)) }
             guard let chosen = WorkoutMatch.best(candidates, startedAt: session.startedAt, completedAt: session.completedAt) else {
                 print("ℹ️ No matching workout found.")
@@ -175,41 +184,181 @@ enum HealthKitWorkoutSummarySyncService {
 
             print("✅ HK match: \(workout.workoutActivityType) start=\(workout.startDate) end=\(workout.endDate)")
 
-            let active = workout.totalEnergyBurned?.doubleValue(for: .kilocalorie()) ?? 0
+            let reading = try await read(workout, in: context, source: source, keepingWhatFails: true)
 
-            // v1: “Total Calories” approximation (active + basal in interval)
-            let basal = BasalEnergy.kilocalories(try await source.basalSamples(from: workout.startDate, to: workout.endDate),
-                                                 from: workout.startDate, to: workout.endDate)
-
-            // HR metrics
-            let (avgHR, maxHR) = try await source.heartRateStats(from: workout.startDate, to: workout.endDate)
-
-            // Core workout fields, written together: a linked session is never matched again, so none is left half-filled.
-            session.hkWorkoutUUID = workout.uuid.uuidString
-            session.hkWorkoutStart = workout.startDate
-            session.hkWorkoutEnd = workout.endDate
-            session.hkDuration = workout.duration
-            session.hkActiveCalories = active
-            session.hkTotalCalories = active + basal
-            session.hkAvgHeartRate = avgHR
-            session.hkMaxHeartRate = maxHR
-
-            // Zones + sparkline series + post-workout HR
-            let profileBirthDate = (try? context.fetch(FetchDescriptor<UserProfile>()))?.first?.birthDateOverride
-            await syncHeartRateUIFields(
-                into: session,
-                workoutStart: workout.startDate,
-                workoutEnd: workout.endDate,
-                maxHR: maxHR,
-                profileBirthDate: profileBirthDate,
-                source: source
-            )
+            // The lifter may have chosen or removed a workout while Health was being read.
+            guard session.hkWorkoutUUID == nil, session.hkWorkoutSetByHand != true else { return }
+            write(reading, of: workout, to: session)
 
             try context.save()
             print("✅ HK workout summary synced to Session")
         } catch {
             print("⚠️ HK sync failed: \(error)")
         }
+    }
+
+    // MARK: - Reading a workout
+
+    /// Everything stored from one workout. `graph`, `zones` and `recovery` are empty when Health has too few readings.
+    private struct Reading {
+        var active = 0.0, total = 0.0, avgHR = 0.0, maxHR = 0.0
+        var graph: HeartRateSeries?
+        var zones: (z1: Double, z2: Double, z3: Double, z4: Double, z5: Double)?
+        var recovery: HeartRateSeries?
+    }
+
+    /// Reads it all before anything is written. With `keepingWhatFails`, a failed heart-rate series read still gives the rest
+    /// (the automatic link); otherwise it throws, and nothing is changed (a choice by hand).
+    @MainActor
+    private static func read(_ workout: HKWorkout, in context: ModelContext, source: HealthKitDataSource,
+                             keepingWhatFails: Bool) async throws -> Reading {
+        let start = workout.startDate, end = workout.endDate
+        var reading = Reading()
+        reading.active = workout.totalEnergyBurned?.doubleValue(for: .kilocalorie()) ?? 0
+
+        // v1: “Total Calories” approximation (active + basal in interval)
+        reading.total = reading.active + BasalEnergy.kilocalories(try await source.basalSamples(from: start, to: end), from: start, to: end)
+        (reading.avgHR, reading.maxHR) = try await source.heartRateStats(from: start, to: end)
+
+        do {
+            let samples = try await source.heartRateSamples(from: start, to: end)
+            guard samples.count >= 2 else { return reading }
+            reading.graph = downsampleHRSeries(samples: samples, start: start, end: end, maxPoints: 140)
+            let birth = (try? context.fetch(FetchDescriptor<UserProfile>()))?.first?.birthDateOverride
+            reading.zones = try await zoneDurations(samples, workoutStart: start, maxHR: reading.maxHR, profileBirthDate: birth, source: source)
+            reading.recovery = try await recoverySeries(after: end, source: source)
+        } catch {
+            guard keepingWhatFails else { throw error }
+            print("⚠️ HK HR series/zones failed: \(error)")
+        }
+        return reading
+    }
+
+    /// The link and every value read with it, together: what the workout does not have is left empty.
+    @MainActor
+    private static func write(_ reading: Reading, of workout: HKWorkout, to session: Session) {
+        session.hkWorkoutUUID = workout.uuid.uuidString
+        session.hkWorkoutStart = workout.startDate
+        session.hkWorkoutEnd = workout.endDate
+        session.hkDuration = workout.duration
+        session.hkActiveCalories = reading.active
+        session.hkTotalCalories = reading.total
+        session.hkAvgHeartRate = reading.avgHR
+        session.hkMaxHeartRate = reading.maxHR
+        session.hkHeartRateSeriesBPM = reading.graph?.series ?? []
+        session.hkHeartRateSeriesStepSeconds = reading.graph?.step ?? 0
+        session.hkGraphComplete = reading.graph?.complete
+        session.hkZone1Seconds = reading.zones?.z1 ?? 0
+        session.hkZone2Seconds = reading.zones?.z2 ?? 0
+        session.hkZone3Seconds = reading.zones?.z3 ?? 0
+        session.hkZone4Seconds = reading.zones?.z4 ?? 0
+        session.hkZone5Seconds = reading.zones?.z5 ?? 0
+        session.hkPostWorkoutHeartRateBPM = reading.recovery?.series ?? []
+        session.hkPostWorkoutHeartRateStepSeconds = reading.recovery?.step ?? 0
+        session.hkRecoveryComplete = reading.recovery?.complete
+    }
+
+    private static func clearWorkout(of session: Session) {
+        session.hkWorkoutUUID = nil
+        session.hkWorkoutStart = nil
+        session.hkWorkoutEnd = nil
+        session.hkDuration = 0
+        session.hkActiveCalories = 0
+        session.hkTotalCalories = 0
+        session.hkAvgHeartRate = 0
+        session.hkMaxHeartRate = 0
+        session.hkHeartRateSeriesBPM = []
+        session.hkHeartRateSeriesStepSeconds = 0
+        session.hkGraphComplete = nil
+        session.hkZone1Seconds = 0
+        session.hkZone2Seconds = 0
+        session.hkZone3Seconds = 0
+        session.hkZone4Seconds = 0
+        session.hkZone5Seconds = 0
+        session.hkPostWorkoutHeartRateBPM = []
+        session.hkPostWorkoutHeartRateStepSeconds = 0
+        session.hkRecoveryComplete = nil
+    }
+
+    // MARK: - By hand
+
+    /// A workout the lifter can pick for a session.
+    struct WorkoutChoice: Identifiable {
+        let workout: HKWorkout
+        /// It happened during the session (the automatic match's window).
+        let overlaps: Bool
+        let isCurrent: Bool
+        /// Another session holding it.
+        let linkedElsewhere: Session?
+        var id: UUID { workout.uuid }
+    }
+
+    /// The workouts that started on the session's day or the day either side: those that happened during it first (the longest
+    /// overlap first), then the rest by start.
+    @MainActor
+    static func workoutChoices(for session: Session, in context: ModelContext, calendar: Calendar = .current,
+                               source: HealthKitDataSource = LiveDataSource()) async throws -> [WorkoutChoice] {
+        let day = calendar.startOfDay(for: session.startedAt ?? session.completedAt ?? session.date)
+        guard let from = calendar.date(byAdding: .day, value: -1, to: day),
+              let to = calendar.date(byAdding: .day, value: 2, to: day) else { return [] }
+        let found = try await source.workoutCandidates(from: from, to: to).filter { $0.startDate >= from && $0.startDate < to }
+        let window = WorkoutMatch.window(startedAt: session.startedAt, completedAt: session.completedAt)
+        func overlap(_ w: HKWorkout) -> TimeInterval {
+            guard let window else { return 0 }
+            return max(0, min(w.endDate, window.end).timeIntervalSince(max(w.startDate, window.start)))
+        }
+        let others = linkedSessions(in: context, excluding: session)
+        return found
+            .sorted { a, b in
+                let x = overlap(a), y = overlap(b)
+                return x != y ? x > y : a.startDate < b.startDate
+            }
+            .map { w in
+                let id = w.uuid.uuidString
+                return WorkoutChoice(workout: w, overlaps: overlap(w) > 0, isCurrent: session.hkWorkoutUUID == id,
+                                     linkedElsewhere: others.first { $0.hkWorkoutUUID == id })
+            }
+    }
+
+    enum LinkOutcome {
+        case linked
+        /// Another session holds it: nothing was changed. Ask, then link again with `moving`.
+        case heldBy(Session)
+    }
+
+    /// The lifter's choice: links the workout and reads every value from it again. A session that holds it loses it, only with
+    /// `moving`. When Health cannot be read, this throws and nothing is changed.
+    @MainActor
+    static func link(_ workout: HKWorkout, to session: Session, in context: ModelContext, moving: Bool = false,
+                     source: HealthKitDataSource = LiveDataSource()) async throws -> LinkOutcome {
+        let id = workout.uuid.uuidString
+        func holders() -> [Session] { linkedSessions(in: context, excluding: session).filter { $0.hkWorkoutUUID == id } }
+        if !moving, let other = holders().first { return .heldBy(other) }
+        let reading = try await read(workout, in: context, source: source, keepingWhatFails: false)
+        for other in holders() {
+            if !moving { return .heldBy(other) }
+            clearWorkout(of: other)
+            other.hkWorkoutSetByHand = true
+        }
+        write(reading, of: workout, to: session)
+        session.hkWorkoutSetByHand = true
+        try context.save()
+        return .linked
+    }
+
+    /// The lifter's removal: the link and its values go, and the automatic search stays away.
+    @MainActor
+    static func removeWorkout(from session: Session, in context: ModelContext) throws {
+        clearWorkout(of: session)
+        session.hkWorkoutSetByHand = true
+        try context.save()
+    }
+
+    @MainActor
+    private static func linkedSessions(in context: ModelContext, excluding session: Session) -> [Session] {
+        let linked = (try? context.fetch(FetchDescriptor<Session>(predicate: #Predicate { $0.hkWorkoutUUID != nil },
+                                                                  sortBy: [SortDescriptor(\Session.date)]))) ?? []
+        return linked.filter { $0.persistentModelID != session.persistentModelID }
     }
 
     // MARK: - Recovery
@@ -249,10 +398,13 @@ enum HealthKitWorkoutSummarySyncService {
             if needsSeries {
                 changed = try await fillSeries(session, from: workout, replacing: graphIncomplete, in: context, source: source)
             }
+            // The lifter may have changed or removed the workout while it was being read.
+            guard session.hkWorkoutUUID == id.uuidString else { return }
             // An empty series waits for the two minutes to be over; a partial one is read whenever asked.
             if needsRecovery,
                !session.hkPostWorkoutHeartRateBPM.isEmpty || now >= workout.endDate.addingTimeInterval(recoveryLength),
                let post = try await recoverySeries(after: workout.endDate, source: source),
+               session.hkWorkoutUUID == id.uuidString,
                // A re-read never shortens what is stored.
                post.series.count >= measuredCount(session.hkPostWorkoutHeartRateBPM, recorded: session.hkRecoveryComplete != nil) {
                 session.hkPostWorkoutHeartRateBPM = post.series
@@ -307,6 +459,9 @@ enum HealthKitWorkoutSummarySyncService {
                 zones = try await zoneDurations(samples, workoutStart: start, maxHR: maxHR, profileBirthDate: birth, source: source)
             }
         }
+
+        // The link may have changed during the reads above: nothing from this workout is written then.
+        guard session.hkWorkoutUUID == workout.uuid.uuidString else { return false }
 
         // A re-read never shortens: a poorer one only fills what is empty.
         let replacing = replacing && series.map {
@@ -514,58 +669,6 @@ enum HealthKitWorkoutSummarySyncService {
     }
 
     // MARK: - HR series + zones + post-workout HR
-
-    /// Writes UI-friendly HR fields onto Session.
-    /// Safe behavior: if we can’t get samples, we just leave series empty + zones at 0.
-    @MainActor
-    private static func syncHeartRateUIFields(into session: Session, workoutStart: Date, workoutEnd: Date, maxHR: Double, profileBirthDate: Date?, source: HealthKitDataSource) async {
-        do {
-            let samples = try await source.heartRateSamples(from: workoutStart, to: workoutEnd)
-            guard samples.count >= 2 else {
-                session.hkHeartRateSeriesBPM = []
-                session.hkHeartRateSeriesStepSeconds = 0
-                session.hkPostWorkoutHeartRateBPM = []
-                session.hkPostWorkoutHeartRateStepSeconds = 0
-                session.hkGraphComplete = nil
-                session.hkRecoveryComplete = nil
-
-                session.hkZone1Seconds = 0
-                session.hkZone2Seconds = 0
-                session.hkZone3Seconds = 0
-                session.hkZone4Seconds = 0
-                session.hkZone5Seconds = 0
-                return
-            }
-
-            let graph = downsampleHRSeries(samples: samples, start: workoutStart, end: workoutEnd, maxPoints: 140)
-            session.hkHeartRateSeriesBPM = graph.series
-            session.hkHeartRateSeriesStepSeconds = graph.step
-            session.hkGraphComplete = graph.complete
-
-            let zones = try await zoneDurations(samples, workoutStart: workoutStart,
-                                                maxHR: maxHR > 0 ? maxHR : session.hkMaxHeartRate,
-                                                profileBirthDate: profileBirthDate, source: source)
-            session.hkZone1Seconds = zones.z1
-            session.hkZone2Seconds = zones.z2
-            session.hkZone3Seconds = zones.z3
-            session.hkZone4Seconds = zones.z4
-            session.hkZone5Seconds = zones.z5
-
-            // Post-workout HR (first 2 minutes after end)
-            if let post = try await recoverySeries(after: workoutEnd, source: source) {
-                session.hkPostWorkoutHeartRateBPM = post.series
-                session.hkPostWorkoutHeartRateStepSeconds = post.step
-                session.hkRecoveryComplete = post.complete
-            } else {
-                session.hkPostWorkoutHeartRateBPM = []
-                session.hkPostWorkoutHeartRateStepSeconds = 0
-                session.hkRecoveryComplete = nil
-            }
-
-        } catch {
-            print("⚠️ HK HR series/zones failed: \(error)")
-        }
-    }
 
     /// ✅ v2 Zones: HRR (Karvonen) using 30-day resting HR average and an age from HealthKit (or the Settings birthdate).
     /// With no age there is no HRR model: the legacy %-of-max zones are used instead, never an assumed age.

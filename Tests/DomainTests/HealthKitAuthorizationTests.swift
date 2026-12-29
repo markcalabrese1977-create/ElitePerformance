@@ -45,11 +45,14 @@ private final class FakeSource: HealthKitDataSource {
     }
     func heartRateStats(from start: Date, to end: Date) async throws -> (avg: Double, max: Double) {
         calls.append("stats")
+        duringStats?()
         if statsFail { throw Boom() }
         return (130, 150)
     }
     func workout(id: UUID) async throws -> HKWorkout? { calls.append("byID"); return workouts.first { $0.uuid == id } }
     var statsFail = false
+    /// Runs while the sync is reading: what the lifter does in the meantime.
+    var duringStats: (() -> Void)?
     func heartRateSamples(from start: Date, to end: Date) async throws -> [HKQuantitySample] {
         calls.append("samples")
         return samples.filter { $0.startDate >= start && $0.startDate <= end }
@@ -801,5 +804,313 @@ final class HealthKitRereadScheduleTests: XCTestCase {
     func test_completionAndForegroundScheduleTheReread() throws {
         XCTAssertTrue(try HealthKitSource.text("Features/Session/SessionView.swift").contains("scheduleReread(of: session, in: context)"))
         XCTAssertTrue(try HealthKitSource.text("App/ContentView.swift").contains("scheduleRereads(in: modelContext)"))
+    }
+}
+
+// MARK: - Choosing and removing a session's workout by hand
+
+@MainActor
+final class WorkoutByHandTests: XCTestCase {
+
+    private var container: ModelContainer!
+    private var sandbox: DefaultsSandbox!
+    private var calendar = Calendar.current
+    /// Noon, so the days either side are unambiguous.
+    private lazy var end = calendar.date(bySettingHour: 12, minute: 0, second: 0, of: Date(timeIntervalSince1970: 1_790_000_000))!
+
+    override func setUp() {
+        super.setUp()
+        sandbox = DefaultsSandbox()
+    }
+
+    override func tearDown() {
+        sandbox.restore()
+        super.tearDown()
+    }
+
+    private func makeContext() throws -> ModelContext {
+        container = try BackupTestSupport.makeContainer()
+        return ModelContext(container)
+    }
+
+    /// Ends `after` seconds after the session's completion, with its own calories.
+    private func workout(endingAfter after: Double = 0, minutes: Double = 45, kcal: Double = 300) -> HKWorkout {
+        let stop = end.addingTimeInterval(after)
+        return HKWorkout(activityType: .traditionalStrengthTraining, start: stop.addingTimeInterval(-minutes * 60), end: stop,
+                         duration: minutes * 60, totalEnergyBurned: HKQuantity(unit: .kilocalorie(), doubleValue: kcal),
+                         totalDistance: nil, metadata: nil)
+    }
+
+    private func beats(through w: HKWorkout, bpm: Double) -> [HKQuantitySample] {
+        stride(from: w.startDate.timeIntervalSince1970, through: w.endDate.timeIntervalSince1970 + 120, by: 30).map {
+            let t = Date(timeIntervalSince1970: $0)
+            return HKQuantitySample(type: HKQuantityType(.heartRate),
+                                    quantity: HKQuantity(unit: HKUnit.count().unitDivided(by: .minute()), doubleValue: bpm), start: t, end: t)
+        }
+    }
+
+    private func session(_ ctx: ModelContext, completed: Date? = nil, label: String = "Push") -> Session {
+        let done = completed ?? end
+        let s = Session(date: done, status: .completed, weekIndex: 1, dayLabel: label, items: [])
+        s.startedAt = done.addingTimeInterval(-45 * 60); s.completedAt = done
+        ctx.insert(s)
+        return s
+    }
+
+    private func values(_ s: Session) -> [String] {
+        ["\(s.hkWorkoutUUID ?? "-")", "\(String(describing: s.hkWorkoutStart))", "\(String(describing: s.hkWorkoutEnd))",
+         "\(s.hkDuration)", "\(s.hkActiveCalories)", "\(s.hkTotalCalories)", "\(s.hkAvgHeartRate)", "\(s.hkMaxHeartRate)",
+         "\(s.hkZone1Seconds) \(s.hkZone2Seconds) \(s.hkZone3Seconds) \(s.hkZone4Seconds) \(s.hkZone5Seconds)",
+         "\(s.hkHeartRateSeriesBPM) \(s.hkHeartRateSeriesStepSeconds)",
+         "\(s.hkPostWorkoutHeartRateBPM) \(s.hkPostWorkoutHeartRateStepSeconds)",
+         "\(String(describing: s.hkGraphComplete)) \(String(describing: s.hkRecoveryComplete))"]
+    }
+
+    private func assertNoWorkout(_ s: Session, file: StaticString = #filePath, line: UInt = #line) {
+        let empty = Session(date: end, status: .completed, weekIndex: 1, dayLabel: "x", items: [])
+        XCTAssertEqual(values(s), values(empty), file: file, line: line)
+    }
+
+    private func link(_ w: HKWorkout, _ s: Session, _ ctx: ModelContext, _ source: FakeSource, moving: Bool = false) async throws -> String {
+        switch try await HealthKitWorkoutSummarySyncService.link(w, to: s, in: ctx, moving: moving, source: source) {
+        case .linked: return "linked"
+        case .heldBy(let other): return "held by \(other.dayLabel ?? "")"
+        }
+    }
+
+    func test_theList_isThatDayAndTheDayEitherSide_withTheOverlappingOnesFirst() async throws {
+        let ctx = try makeContext()
+        let s = session(ctx)
+        let during = workout(), partly = workout(endingAfter: -40 * 60, minutes: 20)
+        let dayBefore = workout(endingAfter: -86_400), dayAfter = workout(endingAfter: 86_400)
+        let sameDayLater = workout(endingAfter: 5 * 3600)
+        let twoBefore = workout(endingAfter: -2 * 86_400), twoAfter = workout(endingAfter: 2 * 86_400)
+        let other = session(ctx, completed: end.addingTimeInterval(86_400), label: "Pull")
+        other.hkWorkoutUUID = dayAfter.uuid.uuidString
+        s.hkWorkoutUUID = during.uuid.uuidString
+        let source = FakeSource(workouts: [twoAfter, dayAfter, sameDayLater, partly, dayBefore, twoBefore, during], samples: [])
+        let list = try await HealthKitWorkoutSummarySyncService.workoutChoices(for: s, in: ctx, source: source)
+        XCTAssertEqual(list.map(\.id), [during, partly, dayBefore, sameDayLater, dayAfter].map(\.uuid))
+        XCTAssertEqual(list.map(\.overlaps), [true, true, false, false, false])
+        XCTAssertEqual(list.map(\.isCurrent), [true, false, false, false, false])
+        XCTAssertEqual(list.map { $0.linkedElsewhere?.dayLabel }, [nil, nil, nil, nil, "Pull"])
+    }
+
+    func test_choosingAWorkout_replacesEveryValue_fromThatWorkout() async throws {
+        let ctx = try makeContext()
+        let s = session(ctx)
+        let first = workout(kcal: 300), second = workout(endingAfter: -86_400, minutes: 30, kcal: 111)
+        _ = try await link(first, s, ctx, FakeSource(workouts: [first], samples: beats(through: first, bpm: 140)))
+        XCTAssertFalse(s.hkPostWorkoutHeartRateBPM.isEmpty)
+        XCTAssertGreaterThan(s.hkZone1Seconds + s.hkZone2Seconds + s.hkZone3Seconds + s.hkZone4Seconds + s.hkZone5Seconds, 0)
+
+        let outcome = try await link(second, s, ctx, FakeSource(workouts: [second], samples: beats(through: second, bpm: 101)))
+        XCTAssertEqual(outcome, "linked")
+        XCTAssertEqual(s.hkWorkoutUUID, second.uuid.uuidString)
+        XCTAssertEqual([s.hkWorkoutStart, s.hkWorkoutEnd], [second.startDate, second.endDate])
+        XCTAssertEqual([s.hkDuration, s.hkActiveCalories, s.hkTotalCalories], [1800, 111, 231])
+        XCTAssertEqual(s.hkHeartRateSeriesBPM.first, 101)
+        XCTAssertEqual(s.hkPostWorkoutHeartRateBPM.first, 101)
+        XCTAssertEqual(s.hkWorkoutSetByHand, true)
+
+        // A workout with no heart rate leaves no graph, zones or recovery from the one before.
+        let bare = workout(endingAfter: 3600)
+        _ = try await link(bare, s, ctx, FakeSource(workouts: [bare], samples: []))
+        XCTAssertEqual(s.hkHeartRateSeriesBPM, [])
+        XCTAssertEqual(s.hkPostWorkoutHeartRateBPM, [])
+        XCTAssertEqual(s.hkZone1Seconds + s.hkZone2Seconds + s.hkZone3Seconds + s.hkZone4Seconds + s.hkZone5Seconds, 0)
+        XCTAssertNil(s.hkGraphComplete)
+        XCTAssertNil(s.hkRecoveryComplete)
+    }
+
+    func test_aWorkoutAnotherSessionHolds_isMovedOnlyWhenConfirmed() async throws {
+        let ctx = try makeContext()
+        let w = workout()
+        let holder = session(ctx, label: "Pull"), s = session(ctx)
+        let bystander = session(ctx, label: "Legs")
+        let source = FakeSource(workouts: [w], samples: beats(through: w, bpm: 130))
+        _ = try await link(w, holder, ctx, source)
+        let theirs = workout(endingAfter: 7200)
+        _ = try await link(theirs, bystander, ctx, FakeSource(workouts: [theirs], samples: []))
+        let before = [values(holder), values(s), values(bystander)]
+
+        let asked = try await link(w, s, ctx, source)
+        XCTAssertEqual(asked, "held by Pull")
+        XCTAssertEqual([values(holder), values(s), values(bystander)], before, "asking changes nothing")
+        XCTAssertNil(s.hkWorkoutSetByHand)
+
+        let moved = try await link(w, s, ctx, source, moving: true)
+        XCTAssertEqual(moved, "linked")
+        XCTAssertEqual(s.hkWorkoutUUID, w.uuid.uuidString)
+        assertNoWorkout(holder)
+        XCTAssertEqual(holder.hkWorkoutSetByHand, true, "or the search would give it another one")
+        XCTAssertEqual(values(bystander), before[2])
+        XCTAssertFalse(ctx.hasChanges, "saved")
+    }
+
+    func test_removingAWorkout_clearsTheLinkAndEveryValue() async throws {
+        let ctx = try makeContext()
+        let s = session(ctx)
+        let w = workout()
+        _ = try await link(w, s, ctx, FakeSource(workouts: [w], samples: beats(through: w, bpm: 130)))
+        try HealthKitWorkoutSummarySyncService.removeWorkout(from: s, in: ctx)
+        assertNoWorkout(s)
+        XCTAssertEqual(s.hkWorkoutSetByHand, true)
+        XCTAssertFalse(ctx.hasChanges, "saved")
+    }
+
+    func test_afterARemoval_nothingLinksAWorkoutAgain() async throws {
+        let ctx = try makeContext()
+        let done = Date().addingTimeInterval(-3600)
+        let s = session(ctx, completed: done)
+        let w = HKWorkout(activityType: .traditionalStrengthTraining, start: done.addingTimeInterval(-2700), end: done)
+        try HealthKitWorkoutSummarySyncService.removeWorkout(from: s, in: ctx)
+        let source = FakeSource(workouts: [w], samples: [])
+        await HealthKitWorkoutSummarySyncService.syncForCompletedSession(s, in: ctx, source: source)   // Complete, or the auto-finish
+        await HealthKitWorkoutSummarySyncService.retryRecentUnlinked(in: ctx, source: source)
+        await HealthKitWorkoutSummarySyncService.refreshRecentLinked(in: ctx, source: source)
+        assertNoWorkout(s)
+        XCTAssertEqual(source.calls, [], "Health is not asked")
+    }
+
+    func test_afterAChoice_theMatchRetryAndRefreshKeepIt() async throws {
+        let ctx = try makeContext()
+        let done = Date().addingTimeInterval(-3600)
+        let s = session(ctx, completed: done)
+        let chosen = HKWorkout(activityType: .walking, start: done.addingTimeInterval(-86_400), end: done.addingTimeInterval(-84_000))
+        let better = HKWorkout(activityType: .traditionalStrengthTraining, start: done.addingTimeInterval(-2700), end: done)
+        let source = FakeSource(workouts: [better, chosen], samples: [])
+        _ = try await link(chosen, s, ctx, source)
+        await HealthKitWorkoutSummarySyncService.syncForCompletedSession(s, in: ctx, source: source)
+        await HealthKitWorkoutSummarySyncService.retryRecentUnlinked(in: ctx, source: source)
+        await HealthKitWorkoutSummarySyncService.refreshRecentLinked(in: ctx, source: source)
+        XCTAssertEqual(s.hkWorkoutUUID, chosen.uuid.uuidString)
+        XCTAssertFalse(source.calls.contains("workouts"))
+    }
+
+    func test_theAutomaticMatch_leavesAWorkoutThatAnotherSessionHolds() async throws {
+        let ctx = try makeContext()
+        let w = workout()
+        let holder = session(ctx, label: "Pull")
+        holder.hkWorkoutUUID = w.uuid.uuidString
+        let s = session(ctx)
+        await HealthKitWorkoutSummarySyncService.syncForCompletedSession(s, in: ctx, source: FakeSource(workouts: [w], samples: []))
+        XCTAssertNil(s.hkWorkoutUUID)
+        XCTAssertEqual(holder.hkWorkoutUUID, w.uuid.uuidString)
+        let free = workout(minutes: 20)
+        await HealthKitWorkoutSummarySyncService.syncForCompletedSession(s, in: ctx, source: FakeSource(workouts: [w, free], samples: []))
+        XCTAssertEqual(s.hkWorkoutUUID, free.uuid.uuidString, "the next best one is still taken")
+    }
+
+    func test_aRemovalOrChoiceMadeWhileTheSearchIsReading_stands() async throws {
+        let ctx = try makeContext()
+        let w = workout()
+        let removed = session(ctx)
+        let source = FakeSource(workouts: [w], samples: beats(through: w, bpm: 130))
+        source.duringStats = { MainActor.assumeIsolated { try? HealthKitWorkoutSummarySyncService.removeWorkout(from: removed, in: ctx) } }
+        await HealthKitWorkoutSummarySyncService.syncForCompletedSession(removed, in: ctx, source: source)
+        assertNoWorkout(removed)
+
+        let chosen = session(ctx, label: "Pull")
+        let mine = UUID().uuidString
+        let again = FakeSource(workouts: [w], samples: beats(through: w, bpm: 130))
+        again.duringStats = { MainActor.assumeIsolated { chosen.hkWorkoutUUID = mine; chosen.hkWorkoutSetByHand = true } }
+        await HealthKitWorkoutSummarySyncService.syncForCompletedSession(chosen, in: ctx, source: again)
+        XCTAssertEqual(chosen.hkWorkoutUUID, mine)
+        XCTAssertEqual(chosen.hkHeartRateSeriesBPM, [])
+    }
+
+    func test_aChangeMadeWhileARefreshIsReading_getsNothingFromTheOldWorkout() async throws {
+        let ctx = try makeContext()
+        let done = Date().addingTimeInterval(-3600)
+        let w = HKWorkout(activityType: .traditionalStrengthTraining, start: done.addingTimeInterval(-2700), end: done)
+        let s = session(ctx, completed: done)
+        s.hkWorkoutUUID = w.uuid.uuidString
+        let source = FakeSource(workouts: [w], samples: beats(through: w, bpm: 130))
+        source.duringStats = { MainActor.assumeIsolated { try? HealthKitWorkoutSummarySyncService.removeWorkout(from: s, in: ctx) } }
+        await HealthKitWorkoutSummarySyncService.refreshLinked(s, in: ctx, source: source)
+        assertNoWorkout(s)
+    }
+
+    func test_aChoiceThatCannotBeRead_changesNothing() async throws {
+        let ctx = try makeContext()
+        let old = workout(), new = workout(endingAfter: 3600)
+        let holder = session(ctx, label: "Pull"), s = session(ctx)
+        _ = try await link(old, s, ctx, FakeSource(workouts: [old], samples: beats(through: old, bpm: 130)))
+        _ = try await link(new, holder, ctx, FakeSource(workouts: [new], samples: []))
+        let before = [values(s), values(holder)]
+        let source = FakeSource(workouts: [new], samples: [])
+        source.statsFail = true
+        do {
+            _ = try await link(new, s, ctx, source, moving: true)
+            XCTFail("the read failed")
+        } catch {}
+        XCTAssertEqual([values(s), values(holder)], before)
+    }
+
+    func test_aRemovedWorkout_stillCountsForWhichSessionADayShows() {
+        let s = Session(date: end, status: .completed, weekIndex: 1, dayLabel: "Push", items: [])
+        XCTAssertFalse(WorkoutMetricsVisibility.hasWorkoutMark(s))
+        s.hkWorkoutSetByHand = true
+        XCTAssertTrue(WorkoutMetricsVisibility.hasWorkoutMark(s))
+    }
+
+    // MARK: Backups
+
+    private func storeWithEveryState() throws -> ModelContext {
+        let ctx = try makeContext()
+        try PopulatedStoreBuilder.build(in: ctx)
+        let sessions = try ctx.fetch(FetchDescriptor<Session>(sortBy: [SortDescriptor(\.date)]))
+        XCTAssertGreaterThanOrEqual(sessions.count, 3)
+        for s in sessions { s.hkWorkoutSetByHand = nil }
+        sessions[0].hkWorkoutSetByHand = true                                  // chosen
+        sessions[1].hkWorkoutSetByHand = true; sessions[1].hkWorkoutUUID = nil // removed
+        try ctx.save()
+        return ctx
+    }
+
+    private func states(_ ctx: ModelContext) throws -> [String] {
+        try ctx.fetch(FetchDescriptor<Session>(sortBy: [SortDescriptor(\.date)]))
+            .map { "\(String(describing: $0.hkWorkoutSetByHand)) \($0.hkWorkoutUUID ?? "-")" }
+    }
+
+    private func object(_ url: URL) throws -> [String: Any] {
+        var root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        root["exportedAt"] = nil
+        root["metadata"] = nil
+        return root
+    }
+
+    private func export(_ ctx: ModelContext) throws -> URL {
+        let url = try BackupSnapshotExporter.exportFullBackupJSON(modelContext: ctx, fileName: "byhand-\(UUID().uuidString).json").url
+        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+        return url
+    }
+
+    func test_theManualChoice_survivesExportRestoreExport() throws {
+        let source = try storeWithEveryState()
+        let first = try export(source)
+        let fresh = try BackupTestSupport.makeContainer()
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: first, modelContainer: fresh, applyingDeviceSideEffects: false)
+        let second = try export(ModelContext(fresh))
+        XCTAssertEqual(try states(ModelContext(fresh)), try states(source))
+        let a = try XCTUnwrap(try object(first)["sessions"] as? [[String: Any]])
+        let b = try XCTUnwrap(try object(second)["sessions"] as? [[String: Any]])
+        XCTAssertEqual(a.compactMap { $0["hkWorkoutSetByHand"] as? Bool }, [true, true])
+        XCTAssertEqual(NSArray(array: a.sorted { "\($0["id"] ?? "")" < "\($1["id"] ?? "")" }),
+                       NSArray(array: b.sorted { "\($0["id"] ?? "")" < "\($1["id"] ?? "")" }))
+    }
+
+    func test_aBackupWithoutTheKey_restoresAsNeverTouched() throws {
+        let source = try storeWithEveryState()
+        let url = try export(source)
+        var root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        root["sessions"] = try XCTUnwrap(root["sessions"] as? [[String: Any]]).map { session in
+            var s = session; s["hkWorkoutSetByHand"] = nil; return s
+        }
+        try JSONSerialization.data(withJSONObject: root).write(to: url)
+        let fresh = try BackupTestSupport.makeContainer()
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: url, modelContainer: fresh, applyingDeviceSideEffects: false)
+        XCTAssertTrue(try ModelContext(fresh).fetch(FetchDescriptor<Session>()).allSatisfy { $0.hkWorkoutSetByHand == nil })
     }
 }
