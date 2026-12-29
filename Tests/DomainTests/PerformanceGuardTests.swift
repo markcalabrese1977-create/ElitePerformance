@@ -128,6 +128,18 @@ final class PerformanceGuardTests: XCTestCase {
         XCTAssertEqual(heard, 2, "another context of this store, removing its last row")
     }
 
+    /// A new unit is computed with the new unit: the screen's `compute` reads the unit it was built with, so the change has to run the
+    /// one from the view as it is now.
+    func test_aChangedUnit_isComputedWithTheNewUnit() async throws {
+        let ctx = try store(sessions: 6)
+        let unit = UnitSwitch(), data = TabData<String>()
+        try await show(UnitHost(unit: unit, data: data), ctx)
+        XCTAssertEqual(data.value, "lb")
+        unit.value = "kg"
+        try await wait()
+        XCTAssertEqual(data.value, "kg")
+    }
+
     // MARK: The gate's guard: typing on a long history
 
     private func until(_ what: String, _ done: () -> Bool) async throws {
@@ -242,4 +254,17 @@ private struct SessionOverTabs: View {
             if over.open { NavigationStack { SessionView(viewModel: session) } }
         }
     }
+}
+
+private final class UnitSwitch: ObservableObject { @Published var value = "lb" }
+/// As the screens are built: the unit is a value of the view, read by the closure that computes.
+private struct UnitScreen: View {
+    let unit: String
+    @ObservedObject var data: TabData<String>
+    var body: some View { Text(data.value ?? "").computes(data, inputs: unit) { unit } }
+}
+private struct UnitHost: View {
+    @ObservedObject var unit: UnitSwitch
+    let data: TabData<String>
+    var body: some View { UnitScreen(unit: unit.value, data: data) }
 }
