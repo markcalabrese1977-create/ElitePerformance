@@ -10,6 +10,7 @@ final class DataChanges {
 
     let changed = PassthroughSubject<Void, Never>()
     private var pending = false
+    private var isQuiet = false
     private var observer: NSObjectProtocol?
 
     private init() {
@@ -18,7 +19,15 @@ final class DataChanges {
         }
     }
 
+    /// A save, made on the main thread inside `body`, that no other screen needs to hear of.
+    func quietly(_ body: () throws -> Void) rethrows {
+        isQuiet = true
+        defer { isQuiet = false }
+        try body()
+    }
+
     private func schedule() {
+        if Thread.isMainThread && isQuiet { return }
         DispatchQueue.main.async { [self] in
             guard !pending else { return }
             pending = true

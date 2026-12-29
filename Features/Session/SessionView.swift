@@ -339,6 +339,9 @@ struct SessionView: View {
             lastLetterCaptions = viewModel.lastLetterCaptions(context: modelContext)
         }
         .onDisappear(perform: restoreIdleTimerIfNeeded)
+        .onDisappear { viewModel.flushDrafts() }
+        // Leaving a field (any field on the screen) stores what was typed in it.
+        .onReceive(NotificationCenter.default.publisher(for: UITextField.textDidEndEditingNotification)) { _ in viewModel.flushDrafts() }
         // An exercise that stops being finished (a set was added) opens again, and stays open until it is collapsed by hand.
         .onChange(of: viewModel.exercises.filter(\.isCollapsible).map(\.id)) { ids in
             collapsedDone = DoneCollapse.pruned(finished: Set(ids), collapsed: collapsedDone)
@@ -350,7 +353,7 @@ struct SessionView: View {
             if newPhase == .active {
                 viewModel.refreshFromSession()
             } else {
-                viewModel.commitTypedNotes(context: modelContext)
+                viewModel.leaveForeground(context: modelContext)
             }
         }
         // A unit switch (Settings) re-reads the screen: every load text is shown in the new unit.
@@ -1898,6 +1901,7 @@ final class SessionScreenViewModel: ObservableObject {
 
     func refreshFromSession() {
         guard session.isLive else { return }
+        flushDrafts()          // the screen is about to be read back from the store
         let refreshed = SessionScreenViewModel(session: session)
         self.title = refreshed.title
         self.subtitle = refreshed.subtitle
@@ -1921,6 +1925,7 @@ final class SessionScreenViewModel: ObservableObject {
 
     /// The question to ask before this set is logged; nil when there is none, or when the row has no reps to log.
     func startQuestion(exerciseID: UUID, setIndex: Int, context: ModelContext) -> String? {
+        flushDrafts()          // Log was tapped
         guard let set = exercises.first(where: { $0.id == exerciseID })?.sets.first(where: { $0.index == setIndex }),
               refusal(for: set) == nil else { return nil }
         return BlockReschedule.startQuestion(for: session, context: context, now: Self.clock())
@@ -1963,6 +1968,7 @@ final class SessionScreenViewModel: ObservableObject {
         let parsedReps = Int(set.actualRepsText.trimmingCharacters(in: .whitespacesAndNewlines))
 
         if let reason = refusal(for: set) {
+            flushDrafts()
             logRefusal = reason
             return
         }
@@ -2214,6 +2220,7 @@ final class SessionScreenViewModel: ObservableObject {
     func addSet(toExerciseID exerciseID: UUID, context: ModelContext) {
         guard let exerciseIdx = exercises.firstIndex(where: { $0.id == exerciseID }) else { return }
 
+        flushDrafts()
         var exercise = exercises[exerciseIdx]
         guard exercise.targetSets < 6 else { return }
 
@@ -2611,8 +2618,42 @@ final class SessionScreenViewModel: ObservableObject {
         if item.setDrafts != data { item.setDrafts = data }
     }
 
-    /// One edit of an input or switch. On an unlogged set it is noted as a draft and stored at once, so it survives a restart;
-    /// nothing else in the store changes.
+    /// How long typing has to pause before the drafts are stored.
+    static let draftPause: TimeInterval = 0.7
+
+    /// Rows typed into since the last save, by exercise row, and the pause being waited out.
+    private var unsavedDrafts: Set<UUID> = []
+    private var draftSave: DispatchWorkItem?
+
+    /// Stores what has been typed, now: the pause has passed, the field was left, or the screen is being left.
+    func flushDrafts() {
+        draftSave?.cancel()
+        draftSave = nil
+        let pending = unsavedDrafts
+        unsavedDrafts = []
+        guard !pending.isEmpty, session.isLive, let context = session.modelContext else { return }
+        for exercise in exercises where pending.contains(exercise.id) {
+            if let item = Self.sessionItem(for: exercise, in: session) { storeDrafts(of: exercise, on: item) }
+        }
+        guard context.hasChanges else { return }
+        // Only this screen reads a draft: a save of drafts alone changes nothing another screen shows.
+        let draftsAlone = context.insertedModelsArray.isEmpty && context.deletedModelsArray.isEmpty
+            && context.changedModelsArray.allSatisfy { $0 is SessionItem }
+        do {
+            if draftsAlone { try DataChanges.shared.quietly { try context.save() } } else { try context.save() }
+        } catch {
+            print("⚠️ Failed to save drafts: \(error)")
+        }
+    }
+
+    /// The app is leaving the foreground: everything typed is stored, as if the fields had been left.
+    func leaveForeground(context: ModelContext) {
+        flushDrafts()
+        commitTypedNotes(context: context)
+    }
+
+    /// One edit of an input or switch. On an unlogged set it is noted as a draft and stored after a pause in typing, so it survives a
+    /// restart; nothing else in the store changes.
     private func editInput(_ exerciseID: UUID, _ setIndex: Int, _ edit: (inout UISessionSet) -> Void) {
         guard let exerciseIdx = exercises.firstIndex(where: { $0.id == exerciseID }),
               let setIdx = exercises[exerciseIdx].sets.firstIndex(where: { $0.index == setIndex }) else { return }
@@ -2620,15 +2661,20 @@ final class SessionScreenViewModel: ObservableObject {
         edit(&set)
         if set.isOpen && !set.draft.isEmpty { set.draft.unit = loadUnit.rawValue }
         exercises[exerciseIdx].sets[setIdx] = set
-        guard set.isOpen, let item = Self.sessionItem(for: exercises[exerciseIdx], in: session) else { return }
-        storeDrafts(of: exercises[exerciseIdx], on: item)
-        try? session.modelContext?.save()
+        guard set.isOpen, Self.sessionItem(for: exercises[exerciseIdx], in: session) != nil else { return }
+        unsavedDrafts.insert(exerciseID)
+        draftSave?.cancel()
+        let save = DispatchWorkItem { [self] in flushDrafts() }
+        draftSave = save
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.draftPause, execute: save)
     }
 
     // MARK: - Persist UI → SwiftData
 
     /// Push current UI state into the underlying `Session` / `SessionItem`s.
     func persist(using context: ModelContext) {
+        // This save stores every row's drafts.
+        draftSave?.cancel(); draftSave = nil; unsavedDrafts = []
         for uiExercise in exercises {
                     guard let item = Self.sessionItem(for: uiExercise, in: session)
                     ?? session.items.first(where: { $0.exerciseId == uiExercise.exerciseId }) else {
@@ -3002,6 +3048,7 @@ final class SessionScreenViewModel: ObservableObject {
     func finish(using context: ModelContext, recap shownRecap: SessionRecap? = nil) throws {
         // Every planned row logged or skipped: the Complete button's own condition.
         guard isSessionComplete else { return }
+        flushDrafts()          // stored before anything below clears drafts, so no later pause writes one back
 
         // Nothing logged: not a completed session. No status, history row, carry-forward, backup trigger or Health link; it is skipped.
         if finishWouldSkip(using: context) {

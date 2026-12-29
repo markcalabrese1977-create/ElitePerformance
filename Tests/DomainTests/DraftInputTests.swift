@@ -1,5 +1,6 @@
 import XCTest
 import SwiftData
+import CoreData
 import SwiftUI
 @testable import ElitePerformance
 
@@ -58,6 +59,7 @@ final class DraftInputTests: XCTestCase {
         vm.updateDropSetToggle(exerciseID: id, setIndex: n, isOn: true)
         vm.updateDropSetLoad(exerciseID: id, setIndex: n, dropIndex: 0, text: "95")
         vm.updateDropSetReps(exerciseID: id, setIndex: n, dropIndex: 0, text: "12")
+        vm.flushDrafts()          // the pause in typing
     }
 
     private func log(_ vm: SessionScreenViewModel, _ e: Int, set n: Int, _ ctx: ModelContext) {
@@ -206,6 +208,7 @@ final class DraftInputTests: XCTestCase {
         let w = try make()
         let vm = SessionScreenViewModel(session: w.today)
         vm.updateActualReps(exerciseID: vm.exercises[0].id, setIndex: 1, text: "9")
+        vm.flushDrafts()          // the pause in typing
         w.bench.plannedLoadsBySet = [110, 110, 110]; w.bench.suggestedLoad = 110
         let again = SessionScreenViewModel(session: w.today)
         XCTAssertEqual(again.exercises[0].sets[0].actualRepsText, "9")
@@ -216,6 +219,7 @@ final class DraftInputTests: XCTestCase {
         let w = try make()
         let vm = SessionScreenViewModel(session: w.today)
         vm.updateActualLoad(exerciseID: vm.exercises[0].id, setIndex: 1, text: "")
+        vm.flushDrafts()          // the pause in typing
         XCTAssertEqual(SessionScreenViewModel(session: w.today).exercises[0].sets[0].actualLoadText, "")
     }
 
@@ -524,6 +528,74 @@ final class DraftInputTests: XCTestCase {
         XCTAssertEqual(w.curl.sessionNote, "Knee felt off")
         assertNotLogged(w.bench, set: 1)
     }
+
+    // MARK: Storing after a pause
+
+    private func waitPastThePause() async throws { try await Task.sleep(nanoseconds: 1_300_000_000) }
+
+    /// Saves of this container's context, counted from now on.
+    private func countSaves(_ body: () async throws -> Void) async rethrows -> Int {
+        let saves = SaveCount()
+        let observer = NotificationCenter.default.addObserver(forName: .NSManagedObjectContextDidSave, object: nil, queue: nil) { _ in saves.n += 1 }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        try await body()
+        return saves.n
+    }
+
+    func test_pause_typingSavesNothingUntilItPauses_thenOnce() async throws {
+        let w = try make()
+        let vm = SessionScreenViewModel(session: w.today)
+        let id = vm.exercises[0].id
+        let saves = try await countSaves {
+            for text in ["1", "14", "142", "142.", "142.5"] { vm.updateActualLoad(exerciseID: id, setIndex: 1, text: text) }
+            XCTAssertNil(w.bench.setDrafts, "nothing while typing")
+            try await waitPastThePause()
+        }
+        XCTAssertEqual(saves, 1)
+        XCTAssertEqual(SetDraft.decode(w.bench.setDrafts)[1]?.loadText, "142.5")
+    }
+
+    func test_pause_addSetStoresAtOnce() throws {
+        let w = try make()
+        let vm = SessionScreenViewModel(session: w.today)
+        vm.updateActualReps(exerciseID: vm.exercises[0].id, setIndex: 1, text: "9")
+        vm.addSet(toExerciseID: vm.exercises[1].id, context: w.ctx)
+        XCTAssertEqual(SetDraft.decode(w.bench.setDrafts)[1]?.repsText, "9")
+    }
+
+    func test_pause_logOfAnotherSetStoresAtOnce_andARefusedLogToo() throws {
+        let w = try make()
+        let vm = SessionScreenViewModel(session: w.today)
+        let id = vm.exercises[0].id
+        vm.updateActualReps(exerciseID: id, setIndex: 2, text: "9")
+        log(vm, 0, set: 1, w.ctx)
+        XCTAssertEqual(SetDraft.decode(w.bench.setDrafts)[2]?.repsText, "9")
+
+        vm.updateActualReps(exerciseID: id, setIndex: 2, text: "")
+        vm.updateActualLoad(exerciseID: id, setIndex: 2, text: "120")
+        vm.handleSetLogged(exerciseID: id, setIndex: 2, context: w.ctx)
+        XCTAssertEqual(vm.logRefusal, LogRefusalText.noReps)
+        XCTAssertEqual(SetDraft.decode(w.bench.setDrafts)[2]?.loadText, "120")
+    }
+
+    func test_pause_leavingTheForegroundStoresAtOnce() throws {
+        let w = try make()
+        let vm = SessionScreenViewModel(session: w.today)
+        type(vm, 0, set: 2)
+        vm.updateActualLoad(exerciseID: vm.exercises[0].id, setIndex: 2, text: "150")
+        XCTAssertEqual(SetDraft.decode(w.bench.setDrafts)[2]?.loadText, "142.5", "still the value before the last keystroke")
+        vm.leaveForeground(context: w.ctx)
+        XCTAssertEqual(SetDraft.decode(w.bench.setDrafts)[2]?.loadText, "150")
+        assertNotLogged(w.bench, set: 2)
+    }
+
+    func test_pause_aReloadInsideThePauseKeepsWhatWasTyped() throws {
+        let w = try make()
+        let vm = SessionScreenViewModel(session: w.today)
+        vm.updateActualLoad(exerciseID: vm.exercises[0].id, setIndex: 2, text: "142.5")
+        vm.refreshFromSession()
+        XCTAssertEqual(vm.exercises[0].sets[1].actualLoadText, "142.5")
+    }
 }
 
 // MARK: - Tapping a filled Load or Reps field selects its text
@@ -599,4 +671,23 @@ final class SelectOnFocusTests: BlockRescheduleTestCase {
             field.resignFirstResponder(); try await Task.sleep(nanoseconds: 200_000_000)
         }
     }
+
+    func test_pause_leavingAFieldStoresAtOnce() async throws {
+        let window = try screen()
+        defer { window.isHidden = true }
+        try await Task.sleep(nanoseconds: 700_000_000)
+        let container = try XCTUnwrap(keep.last)
+        /// As the store holds it, read afresh: the screen saves through its own context.
+        func stored() throws -> Data? { try XCTUnwrap(ModelContext(container).fetch(FetchDescriptor<SessionItem>()).first).setDrafts }
+        let field = try XCTUnwrap(fields(window).first { $0.keyboardType == .numberPad })
+        try await focus(field)
+        field.insertText("7")
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertNil(try stored(), "inside the pause")
+        field.resignFirstResponder()
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertNotNil(try stored())
+    }
 }
+
+private final class SaveCount { var n = 0 }
