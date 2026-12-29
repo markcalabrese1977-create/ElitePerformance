@@ -34,3 +34,111 @@ final class CatalogCacheTests: XCTestCase {
         XCTAssertFalse(ExerciseCatalog.isBodyweight(exerciseId: "cache_test_lift"))
     }
 }
+
+// MARK: - The coach line's history inputs
+
+/// What a Log's coach line reads from history is read once per screen, is the same as reading everything, and is read again after a
+/// save the screen did not make.
+@MainActor
+final class CoachInputsTests: XCTestCase {
+    private var keep: [ModelContainer] = []
+    private var sandbox: DefaultsSandbox!
+
+    override func setUp() async throws { sandbox = DefaultsSandbox(); EffortTracking.mode = .detailed }
+    override func tearDown() async throws { sandbox.restore() }
+
+    private let lifts = ["bench_press", "barbell_curl", "lat_pulldown"]
+    private func day(_ n: Int) -> Date { Calendar.current.date(byAdding: .day, value: n, to: Date())! }
+
+    /// Thirty completed sessions of a three-lift rotation (two lifts each, waves A and B), then today's, with bench and curl.
+    private func world() throws -> (ModelContext, Session, SessionScreenViewModel) {
+        let c = try ModelContainer(for: AppSchema.makeSchema(), configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none))
+        keep.append(c)
+        let ctx = c.mainContext
+        let block = MesoBlock(name: "Synthetic", startDate: day(-40), status: .active)
+        ctx.insert(block)
+        func item(_ id: String, _ order: Int, wave: String) -> SessionItem {
+            let i = SessionItem(order: order, exerciseId: id, targetReps: 8, targetSets: 3, targetRIR: 2, suggestedLoad: 100, repMin: 6, repMax: 10)
+            i.plannedRepsBySet = [8, 8, 8]; i.plannedLoadsBySet = [100, 100, 100]; i.plannedRIRsBySet = [2, 2, 2]
+            i.waveRaw = wave
+            return i
+        }
+        for n in 0..<31 {
+            let done = n < 30
+            let wave = (n / 3) % 2 == 0 ? "a" : "b"
+            let ids = done ? [lifts[n % 3], lifts[(n + 1) % 3]] : [lifts[0], lifts[1]]
+            let items = ids.enumerated().map { item($1, $0 + 1, wave: wave) }
+            if done {
+                for i in items {
+                    i.actualReps = [8, 8, n % 5 == 0 ? 4 : 8]; i.actualLoads = [95 + Double(n), 95 + Double(n), 95 + Double(n)]
+                    i.actualRIRs = [2, 2, 2]; i.isCompleted = true
+                }
+            }
+            let s = Session(date: day(n - 30), status: done ? .completed : .planned, weekIndex: n / 3 + 1, dayLabel: "Day \(n % 3 + 1)", items: items)
+            s.meso = block; s.programIndex = n + 1
+            ctx.insert(s)
+        }
+        try ctx.save()
+        let today = try XCTUnwrap(ctx.fetch(FetchDescriptor<Session>()).first { $0.status == .planned })
+        return (ctx, today, SessionScreenViewModel(session: today))
+    }
+
+    private func log(_ vm: SessionScreenViewModel, _ row: Int, _ set: Int, _ ctx: ModelContext) {
+        let id = vm.exercises[row].id
+        vm.updateActualLoad(exerciseID: id, setIndex: set, text: "125")
+        vm.updateActualReps(exerciseID: id, setIndex: set, text: "8")
+        vm.updateActualRIR(exerciseID: id, setIndex: set, text: "2")
+        vm.handleSetLogged(exerciseID: id, setIndex: set, context: ctx)
+    }
+
+    private func fresh(_ vm: SessionScreenViewModel, _ row: Int, _ today: Session, _ ctx: ModelContext) throws -> String {
+        let item = try XCTUnwrap(SessionScreenViewModel.sessionItem(for: vm.exercises[row], in: today))
+        return SessionScreenViewModel.coachLine(for: item, in: today, context: ctx)
+    }
+
+    func test_severalLogs_fetchAndIndexTheHistoryOnce() throws {
+        let (ctx, _, vm) = try world()
+        for (row, set) in [(0, 1), (0, 2), (0, 3), (1, 1), (1, 2)] { log(vm, row, set, ctx) }
+        XCTAssertEqual(vm.coachHistory.fetches, 1)
+        XCTAssertEqual(vm.coachHistory.indexings, 1)
+    }
+
+    /// The per-lift list gives a projection and a clean count exactly what every session gives them.
+    func test_oneLiftsPastSessions_giveWhatEverySessionGives() throws {
+        let (ctx, today, _) = try world()
+        let all = try ctx.fetch(FetchDescriptor<Session>())
+        let history = CoachHistory()
+        let active = LoadProjectionService.activeMesoSessionIDs(from: ctx)
+        let now = Date()      // the decay weighting reads it: both sides must read the same moment
+        for lift in lifts {
+            let past = history.past(lift, for: today, allSessions: all, now: now)
+            XCTAssertLessThan(past.count, all.count)
+            for wave in ["a", "b", nil] as [String?] {
+                func project(_ sessions: [Session]) -> String {
+                    String(describing: LoadProjectionService.project(exerciseId: lift, targetReps: 8, targetRIR: 2, repMin: 6, repMax: 10, currentWaveRaw: wave,
+                                                                     allSessions: sessions, activeMesoSessionIDs: active, referenceDate: now))
+                }
+                XCTAssertEqual(project(past), project(all), "\(lift) \(wave ?? "-")")
+                XCTAssertEqual(LoadProjectionService.consecutiveCleanCount(exerciseId: lift, waveRaw: wave, repMin: 6, allSessions: past),
+                               LoadProjectionService.consecutiveCleanCount(exerciseId: lift, waveRaw: wave, repMin: 6, allSessions: all), "\(lift) \(wave ?? "-")")
+            }
+        }
+    }
+
+    /// A past session corrected elsewhere and saved: the next Log's line is the one computed with nothing kept.
+    func test_aSaveFromElsewhere_isReadAgain() throws {
+        let (ctx, today, vm) = try world()
+        log(vm, 0, 1, ctx)
+        let bench = try XCTUnwrap(today.items.first { $0.order == 1 })
+        let kept = vm.coachHistory.cleanCount(for: bench, in: today, allSessions: vm.coachHistory.sessions(in: ctx), now: Date(), ratingsUninformative: false)
+        for s in try ctx.fetch(FetchDescriptor<Session>()) where s.status == .completed {
+            for i in s.items where i.exerciseId == "bench_press" { i.actualReps = i.actualReps.map { _ in kept > 0 ? 3 : 8 } }
+        }
+        try ctx.save()
+        let after = vm.coachHistory.cleanCount(for: bench, in: today, allSessions: vm.coachHistory.sessions(in: ctx), now: Date(), ratingsUninformative: false)
+        XCTAssertNotEqual(after, kept, "the correction changes the count")
+        log(vm, 0, 2, ctx)
+        XCTAssertEqual(vm.exercises[0].coachMessage, try fresh(vm, 0, today, ctx))
+        XCTAssertEqual(vm.coachHistory.fetches, 2)
+    }
+}

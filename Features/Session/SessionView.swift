@@ -7,6 +7,7 @@ import SwiftUI
 import SwiftData
 import UIKit
 import Combine
+import CoreData
 
 // MARK: - Root Session Screen
 
@@ -1717,21 +1718,62 @@ enum NothingLoggedText {
 
 // MARK: - View Model
 
-/// What a coach line reads from the whole history, computed once per screen instead of on every Log. Neither result can be changed by
-/// what is logged here: the clean count reads days before today, and the ratings mark reads this session afresh each time. A session
-/// dated before today is part of its own history, so nothing of its clean count is kept. Forgotten when the screen reads itself back.
+/// What a coach line reads from the whole history, read once per screen instead of on every Log: the sessions, each lift's sessions
+/// before today, its clean count and the ratings mark. Nothing logged here can change what is kept about the days before today, and
+/// the ratings mark reads this session afresh each time. A session dated before today is part of its own history, so for it nothing
+/// per lift is kept. Everything is forgotten after a save the screen did not make, and when the screen reads itself back.
 final class CoachHistory {
     private struct CleanKey: Hashable { let exercise: String; let wave: String?; let repMin: Int; let day: Date; let uninformative: Bool }
     private var cleanCounts: [CleanKey: Int] = [:]
     private var earlier: (upTo: Date, sessions: [Session])?
+    private var all: [Session]?
+    private var perLift: (day: Date, sessions: [String: [Session]])?
+    private let otherSaves = OtherSaves()
 
     /// How often the history was walked.
     private(set) var cleanWalks = 0
     private(set) var ratingWalks = 0
+    private(set) var fetches = 0
+    private(set) var indexings = 0
 
-    func forget() { cleanCounts = [:]; earlier = nil }
+    func forget() { cleanCounts = [:]; earlier = nil; all = nil; perLift = nil }
+
+    /// A save of this screen's own rows: nothing kept here depends on them.
+    func ownSave(_ save: () throws -> Void) rethrows { try otherSaves.ignoring(save) }
+
+    private func forgetAfterAnotherSave() { if otherSaves.take() { forget() } }
+
+    /// Every session, fetched once.
+    func sessions(in context: ModelContext) -> [Session] {
+        forgetAfterAnotherSave()
+        if let all, all.allSatisfy(\.isLive) { return all }
+        fetches += 1
+        let fetched = (try? context.fetch(FetchDescriptor<Session>())) ?? []
+        all = fetched
+        perLift = nil
+        return fetched
+    }
+
+    /// All a load projection or a clean count can read for `exerciseId`: the sessions dated before today that hold the lift, in
+    /// history order. For a session dated before today, every session, as it stands.
+    func past(_ exerciseId: String, for session: Session, allSessions: [Session], now: Date) -> [Session] {
+        forgetAfterAnotherSave()
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: now)
+        guard calendar.startOfDay(for: session.date) >= today else { return allSessions }
+        if perLift?.day != today {
+            indexings += 1
+            var byLift: [String: [Session]] = [:]
+            for s in LoadProjectionService.inHistoryOrder(allSessions) where calendar.startOfDay(for: s.date) < today {
+                for lift in Set(s.items.map { ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) }) { byLift[lift, default: []].append(s) }
+            }
+            perLift = (today, byLift)
+        }
+        return perLift?.sessions[ExerciseCatalog.canonicalExerciseId(for: exerciseId)] ?? []
+    }
 
     func ratingsUninformative(asOf session: Session, allSessions: [Session]) -> Bool {
+        forgetAfterAnotherSave()
         if earlier?.upTo != session.date || earlier?.sessions.allSatisfy(\.isLive) == false {
             ratingWalks += 1
             earlier = (session.date, CoachingEngine.performedBefore(session, in: allSessions))
@@ -1740,6 +1782,7 @@ final class CoachHistory {
     }
 
     func cleanCount(for item: SessionItem, in session: Session, allSessions: [Session], now: Date, ratingsUninformative: Bool) -> Int {
+        forgetAfterAnotherSave()
         let today = Calendar.current.startOfDay(for: now)
         let key = CleanKey(exercise: ExerciseCatalog.canonicalExerciseId(for: item.exerciseId), wave: item.waveRaw?.lowercased(),
                            repMin: item.repMin ?? item.targetReps, day: today, uninformative: ratingsUninformative)
@@ -1747,10 +1790,42 @@ final class CoachHistory {
         if keeps, let count = cleanCounts[key] { return count }
         cleanWalks += 1
         let count = LoadProjectionService.consecutiveCleanCount(exerciseId: item.exerciseId, waveRaw: item.waveRaw, repMin: key.repMin,
-                                                                allSessions: allSessions, referenceDate: now,
-                                                                ratingsUninformative: ratingsUninformative)
+                                                                allSessions: past(item.exerciseId, for: session, allSessions: allSessions, now: now),
+                                                                referenceDate: now, ratingsUninformative: ratingsUninformative)
         if keeps { cleanCounts[key] = count }
         return count
+    }
+}
+
+/// Whether anything was saved other than by the screen that asks.
+private final class OtherSaves: @unchecked Sendable {
+    private let lock = NSLock()
+    private var seen = false
+    private var ignored = 0
+    private var observer: NSObjectProtocol?
+
+    init() {
+        observer = NotificationCenter.default.addObserver(forName: .NSManagedObjectContextDidSave, object: nil, queue: nil) { [weak self] _ in
+            self?.saved()
+        }
+    }
+    deinit { if let observer { NotificationCenter.default.removeObserver(observer) } }
+
+    private func saved() {
+        lock.lock(); defer { lock.unlock() }
+        if !(Thread.isMainThread && ignored > 0) { seen = true }
+    }
+
+    func ignoring(_ body: () throws -> Void) rethrows {
+        ignored += 1
+        defer { ignored -= 1 }
+        try body()
+    }
+
+    func take() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        defer { seen = false }
+        return seen
     }
 }
 
@@ -2336,13 +2411,13 @@ final class SessionScreenViewModel: ObservableObject {
         // this call omitted minLoadIncrement (falling to a base-scaled +5)
         // and the project() data, while the write-back passed the profile's
         // step (e.g. 2.5) + e1rm floor — two paths, two numbers.
-        let allSessionsForRec = (try? context.fetch(FetchDescriptor<Session>())) ?? []
+        let history = history ?? CoachHistory()
+        let allSessionsForRec = history.sessions(in: context)
         let recProfile = try? context.fetch(FetchDescriptor<UserProfile>()).first
         let recUnit = recProfile?.loadUnit ?? .lb
         let recLoadIncrement = UserProfile.loadStep(for: matchingItem.exerciseId, profile: recProfile, unit: recUnit)
         let recCustomExercises = (try? context.fetch(FetchDescriptor<CustomExercise>())) ?? []
         // The lifter-level "ratings not informative" mark, the same one the write-back reads, so the line and the plan agree.
-        let history = history ?? CoachHistory()
         let recRatingsUninformative = history.ratingsUninformative(asOf: session, allSessions: allSessionsForRec)
         let cleanCount = history.cleanCount(for: matchingItem, in: session, allSessions: allSessionsForRec,
                                             now: Self.clock(), ratingsUninformative: recRatingsUninformative)
@@ -2380,7 +2455,7 @@ final class SessionScreenViewModel: ObservableObject {
             repMin: recTargetItem.repMin ?? recTargetItem.targetReps,
             repMax: recTargetItem.repMax ?? recTargetItem.targetReps,
             currentWaveRaw: recTargetItem.waveRaw,
-            allSessions: allSessionsForRec,
+            allSessions: history.past(recTargetItem.exerciseId, for: session, allSessions: allSessionsForRec, now: Self.clock()),
             activeMesoSessionIDs: LoadProjectionService.activeMesoSessionIDs(from: context, now: Self.clock()),
             loadIncrement: recLoadIncrement,
             unit: recUnit,
@@ -2676,7 +2751,7 @@ final class SessionScreenViewModel: ObservableObject {
         let draftsAlone = context.insertedModelsArray.isEmpty && context.deletedModelsArray.isEmpty
             && context.changedModelsArray.allSatisfy { $0 is SessionItem }
         do {
-            if draftsAlone { try DataChanges.shared.quietly { try context.save() } } else { try context.save() }
+            try coachHistory.ownSave { if draftsAlone { try DataChanges.shared.quietly { try context.save() } } else { try context.save() } }
         } catch {
             print("⚠️ Failed to save drafts: \(error)")
         }
@@ -2848,7 +2923,7 @@ final class SessionScreenViewModel: ObservableObject {
         }
 
         do {
-            try context.save()
+            try coachHistory.ownSave { try context.save() }
         } catch {
             print("⚠️ Failed to save session: \(error)")
         }
