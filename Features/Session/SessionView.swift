@@ -339,6 +339,9 @@ struct SessionView: View {
             lastLetterCaptions = viewModel.lastLetterCaptions(context: modelContext)
         }
         .onDisappear(perform: restoreIdleTimerIfNeeded)
+        .onDisappear { viewModel.flushDrafts() }
+        // Leaving a field (any field on the screen) stores what was typed in it.
+        .onReceive(NotificationCenter.default.publisher(for: UITextField.textDidEndEditingNotification)) { _ in viewModel.flushDrafts() }
         // An exercise that stops being finished (a set was added) opens again, and stays open until it is collapsed by hand.
         .onChange(of: viewModel.exercises.filter(\.isCollapsible).map(\.id)) { ids in
             collapsedDone = DoneCollapse.pruned(finished: Set(ids), collapsed: collapsedDone)
@@ -350,7 +353,7 @@ struct SessionView: View {
             if newPhase == .active {
                 viewModel.refreshFromSession()
             } else {
-                viewModel.commitTypedNotes(context: modelContext)
+                viewModel.leaveForeground(context: modelContext)
             }
         }
         // A unit switch (Settings) re-reads the screen: every load text is shown in the new unit.
@@ -1714,6 +1717,43 @@ enum NothingLoggedText {
 
 // MARK: - View Model
 
+/// What a coach line reads from the whole history, computed once per screen instead of on every Log. Neither result can be changed by
+/// what is logged here: the clean count reads days before today, and the ratings mark reads this session afresh each time. A session
+/// dated before today is part of its own history, so nothing of its clean count is kept. Forgotten when the screen reads itself back.
+final class CoachHistory {
+    private struct CleanKey: Hashable { let exercise: String; let wave: String?; let repMin: Int; let day: Date; let uninformative: Bool }
+    private var cleanCounts: [CleanKey: Int] = [:]
+    private var earlier: (upTo: Date, sessions: [Session])?
+
+    /// How often the history was walked.
+    private(set) var cleanWalks = 0
+    private(set) var ratingWalks = 0
+
+    func forget() { cleanCounts = [:]; earlier = nil }
+
+    func ratingsUninformative(asOf session: Session, allSessions: [Session]) -> Bool {
+        if earlier?.upTo != session.date || earlier?.sessions.allSatisfy(\.isLive) == false {
+            ratingWalks += 1
+            earlier = (session.date, CoachingEngine.performedBefore(session, in: allSessions))
+        }
+        return CoachingEngine.lifterRatingsUninformative(asOf: session, earlier: earlier?.sessions ?? [], policy: .shipped)
+    }
+
+    func cleanCount(for item: SessionItem, in session: Session, allSessions: [Session], now: Date, ratingsUninformative: Bool) -> Int {
+        let today = Calendar.current.startOfDay(for: now)
+        let key = CleanKey(exercise: ExerciseCatalog.canonicalExerciseId(for: item.exerciseId), wave: item.waveRaw?.lowercased(),
+                           repMin: item.repMin ?? item.targetReps, day: today, uninformative: ratingsUninformative)
+        let keeps = Calendar.current.startOfDay(for: session.date) >= today
+        if keeps, let count = cleanCounts[key] { return count }
+        cleanWalks += 1
+        let count = LoadProjectionService.consecutiveCleanCount(exerciseId: item.exerciseId, waveRaw: item.waveRaw, repMin: key.repMin,
+                                                                allSessions: allSessions, referenceDate: now,
+                                                                ratingsUninformative: ratingsUninformative)
+        if keeps { cleanCounts[key] = count }
+        return count
+    }
+}
+
 final class SessionScreenViewModel: ObservableObject {
     /// The moment a finished session is stamped as performed (its `date` and `completedAt`). Tests pin it; the app always uses the real time.
     nonisolated(unsafe) static var clock: () -> Date = { Date() }
@@ -1896,8 +1936,13 @@ final class SessionScreenViewModel: ObservableObject {
         persist(using: context)
     }
 
+    /// The two walks over the whole history that a coach line needs, kept while the screen is open (see `CoachHistory`).
+    let coachHistory = CoachHistory()
+
     func refreshFromSession() {
         guard session.isLive else { return }
+        coachHistory.forget()  // other screens may have saved since
+        flushDrafts()          // the screen is about to be read back from the store
         let refreshed = SessionScreenViewModel(session: session)
         self.title = refreshed.title
         self.subtitle = refreshed.subtitle
@@ -1921,6 +1966,7 @@ final class SessionScreenViewModel: ObservableObject {
 
     /// The question to ask before this set is logged; nil when there is none, or when the row has no reps to log.
     func startQuestion(exerciseID: UUID, setIndex: Int, context: ModelContext) -> String? {
+        flushDrafts()          // Log was tapped
         guard let set = exercises.first(where: { $0.id == exerciseID })?.sets.first(where: { $0.index == setIndex }),
               refusal(for: set) == nil else { return nil }
         return BlockReschedule.startQuestion(for: session, context: context, now: Self.clock())
@@ -1963,6 +2009,7 @@ final class SessionScreenViewModel: ObservableObject {
         let parsedReps = Int(set.actualRepsText.trimmingCharacters(in: .whitespacesAndNewlines))
 
         if let reason = refusal(for: set) {
+            flushDrafts()
             logRefusal = reason
             return
         }
@@ -2013,7 +2060,7 @@ final class SessionScreenViewModel: ObservableObject {
                                                          over: SessionItem.row(matchingItem.dropSetPatternsBySet, idx, ""), unit: loadUnit),
                                     at: idx, in: &matchingItem.dropSetPatternsBySet, blank: "")
 
-                    exercise.coachMessage = Self.coachLine(for: matchingItem, in: session, context: context)
+                    exercise.coachMessage = Self.coachLine(for: matchingItem, in: session, context: context, history: coachHistory)
 
                 }
             }
@@ -2214,6 +2261,7 @@ final class SessionScreenViewModel: ObservableObject {
     func addSet(toExerciseID exerciseID: UUID, context: ModelContext) {
         guard let exerciseIdx = exercises.firstIndex(where: { $0.id == exerciseID }) else { return }
 
+        flushDrafts()
         var exercise = exercises[exerciseIdx]
         guard exercise.targetSets < 6 else { return }
 
@@ -2281,7 +2329,7 @@ final class SessionScreenViewModel: ObservableObject {
     // MARK: - Swap Logic
 
     /// The coach's line for one exercise as its item stands: what logging a set shows, and what a change of its set count recomputes.
-    static func coachLine(for matchingItem: SessionItem, in session: Session, context: ModelContext) -> String {
+    static func coachLine(for matchingItem: SessionItem, in session: Session, context: ModelContext, history: CoachHistory? = nil) -> String {
         // Size the bump with the SAME inputs the write-back path
         // (PlanMemoryEngine) uses, so the "increase earned → X" message
         // equals the value written to the next session's plan. Previously
@@ -2294,15 +2342,10 @@ final class SessionScreenViewModel: ObservableObject {
         let recLoadIncrement = UserProfile.loadStep(for: matchingItem.exerciseId, profile: recProfile, unit: recUnit)
         let recCustomExercises = (try? context.fetch(FetchDescriptor<CustomExercise>())) ?? []
         // The lifter-level "ratings not informative" mark, the same one the write-back reads, so the line and the plan agree.
-        let recRatingsUninformative = CoachingEngine.lifterRatingsUninformative(asOf: session, allSessions: allSessionsForRec, policy: .shipped)
-        let cleanCount = LoadProjectionService.consecutiveCleanCount(
-            exerciseId: matchingItem.exerciseId,
-            waveRaw: matchingItem.waveRaw,
-            repMin: matchingItem.repMin ?? matchingItem.targetReps,
-            allSessions: allSessionsForRec,
-            referenceDate: Self.clock(),
-            ratingsUninformative: recRatingsUninformative
-        )
+        let history = history ?? CoachHistory()
+        let recRatingsUninformative = history.ratingsUninformative(asOf: session, allSessions: allSessionsForRec)
+        let cleanCount = history.cleanCount(for: matchingItem, in: session, allSessions: allSessionsForRec,
+                                            now: Self.clock(), ratingsUninformative: recRatingsUninformative)
         // Project the SAME next session the write-back writes to, so the
         // message's peak/lastKnownLoad come from the TARGET wave —
         // identical to PlanMemoryEngine's write. Falls back to the current
@@ -2611,8 +2654,42 @@ final class SessionScreenViewModel: ObservableObject {
         if item.setDrafts != data { item.setDrafts = data }
     }
 
-    /// One edit of an input or switch. On an unlogged set it is noted as a draft and stored at once, so it survives a restart;
-    /// nothing else in the store changes.
+    /// How long typing has to pause before the drafts are stored.
+    static var draftPause: TimeInterval = 0.7     // a test lengthens it, so only an action can store what was typed
+
+    /// Rows typed into since the last save, by exercise row, and the pause being waited out.
+    private var unsavedDrafts: Set<UUID> = []
+    private var draftSave: DispatchWorkItem?
+
+    /// Stores what has been typed, now: the pause has passed, the field was left, or the screen is being left.
+    func flushDrafts() {
+        draftSave?.cancel()
+        draftSave = nil
+        let pending = unsavedDrafts
+        unsavedDrafts = []
+        guard !pending.isEmpty, session.isLive, let context = session.modelContext else { return }
+        for exercise in exercises where pending.contains(exercise.id) {
+            if let item = Self.sessionItem(for: exercise, in: session) { storeDrafts(of: exercise, on: item) }
+        }
+        guard context.hasChanges else { return }
+        // Only this screen reads a draft: a save of drafts alone changes nothing another screen shows.
+        let draftsAlone = context.insertedModelsArray.isEmpty && context.deletedModelsArray.isEmpty
+            && context.changedModelsArray.allSatisfy { $0 is SessionItem }
+        do {
+            if draftsAlone { try DataChanges.shared.quietly { try context.save() } } else { try context.save() }
+        } catch {
+            print("⚠️ Failed to save drafts: \(error)")
+        }
+    }
+
+    /// The app is leaving the foreground: everything typed is stored, as if the fields had been left.
+    func leaveForeground(context: ModelContext) {
+        flushDrafts()
+        commitTypedNotes(context: context)
+    }
+
+    /// One edit of an input or switch. On an unlogged set it is noted as a draft and stored after a pause in typing, so it survives a
+    /// restart; nothing else in the store changes.
     private func editInput(_ exerciseID: UUID, _ setIndex: Int, _ edit: (inout UISessionSet) -> Void) {
         guard let exerciseIdx = exercises.firstIndex(where: { $0.id == exerciseID }),
               let setIdx = exercises[exerciseIdx].sets.firstIndex(where: { $0.index == setIndex }) else { return }
@@ -2620,15 +2697,20 @@ final class SessionScreenViewModel: ObservableObject {
         edit(&set)
         if set.isOpen && !set.draft.isEmpty { set.draft.unit = loadUnit.rawValue }
         exercises[exerciseIdx].sets[setIdx] = set
-        guard set.isOpen, let item = Self.sessionItem(for: exercises[exerciseIdx], in: session) else { return }
-        storeDrafts(of: exercises[exerciseIdx], on: item)
-        try? session.modelContext?.save()
+        guard set.isOpen, Self.sessionItem(for: exercises[exerciseIdx], in: session) != nil else { return }
+        unsavedDrafts.insert(exerciseID)
+        draftSave?.cancel()
+        let save = DispatchWorkItem { [self] in flushDrafts() }
+        draftSave = save
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.draftPause, execute: save)
     }
 
     // MARK: - Persist UI → SwiftData
 
     /// Push current UI state into the underlying `Session` / `SessionItem`s.
     func persist(using context: ModelContext) {
+        // This save stores every row's drafts.
+        draftSave?.cancel(); draftSave = nil; unsavedDrafts = []
         for uiExercise in exercises {
                     guard let item = Self.sessionItem(for: uiExercise, in: session)
                     ?? session.items.first(where: { $0.exerciseId == uiExercise.exerciseId }) else {
@@ -3002,6 +3084,7 @@ final class SessionScreenViewModel: ObservableObject {
     func finish(using context: ModelContext, recap shownRecap: SessionRecap? = nil) throws {
         // Every planned row logged or skipped: the Complete button's own condition.
         guard isSessionComplete else { return }
+        flushDrafts()          // stored before anything below clears drafts, so no later pause writes one back
 
         // Nothing logged: not a completed session. No status, history row, carry-forward, backup trigger or Health link; it is skipped.
         if finishWouldSkip(using: context) {

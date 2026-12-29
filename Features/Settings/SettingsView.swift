@@ -7,7 +7,8 @@ struct SettingsView: View {
     @Environment(\.modelContext) private var context
 
 
-        @Query(sort: \Session.date, order: .forward) private var sessions: [Session]
+        /// Only whether there is any session: counted when this tab shows and after a save while it shows.
+        @StateObject private var sessionCount = TabData<Int>()
         @Query private var profiles: [UserProfile]
 
     // MARK: - Export state
@@ -171,6 +172,7 @@ struct SettingsView: View {
     private var settingsForm: some View {
         settingsFormBody
             .navigationDestination(isPresented: $showRestoreScreen) { restoreScreen }
+            .computes(sessionCount) { (try? context.fetchCount(FetchDescriptor<Session>())) ?? 0 }
             .onAppear { openRestoreIfRequested() }
             .onChange(of: route.restoreRequested) { _, _ in openRestoreIfRequested() }
     }
@@ -434,7 +436,7 @@ struct SettingsView: View {
 
     /// Restore and Move data are never gated on this device's data or on a backup existing (a new phone has neither).
     private var rowAvailability: BackupRowAvailability {
-        BackupRowAvailability.of(backupCount: backupFiles.count, storeHasData: !sessions.isEmpty || !profiles.isEmpty, busy: backupBusy)
+        BackupRowAvailability.of(backupCount: backupFiles.count, storeHasData: (sessionCount.value ?? 0) > 0 || !profiles.isEmpty, busy: backupBusy)
     }
 
     private func refreshBackups() async {

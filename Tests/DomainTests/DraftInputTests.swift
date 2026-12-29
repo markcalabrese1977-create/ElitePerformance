@@ -1,5 +1,7 @@
 import XCTest
 import SwiftData
+import CoreData
+import Combine
 import SwiftUI
 @testable import ElitePerformance
 
@@ -58,6 +60,7 @@ final class DraftInputTests: XCTestCase {
         vm.updateDropSetToggle(exerciseID: id, setIndex: n, isOn: true)
         vm.updateDropSetLoad(exerciseID: id, setIndex: n, dropIndex: 0, text: "95")
         vm.updateDropSetReps(exerciseID: id, setIndex: n, dropIndex: 0, text: "12")
+        vm.flushDrafts()          // the pause in typing
     }
 
     private func log(_ vm: SessionScreenViewModel, _ e: Int, set n: Int, _ ctx: ModelContext) {
@@ -206,6 +209,7 @@ final class DraftInputTests: XCTestCase {
         let w = try make()
         let vm = SessionScreenViewModel(session: w.today)
         vm.updateActualReps(exerciseID: vm.exercises[0].id, setIndex: 1, text: "9")
+        vm.flushDrafts()          // the pause in typing
         w.bench.plannedLoadsBySet = [110, 110, 110]; w.bench.suggestedLoad = 110
         let again = SessionScreenViewModel(session: w.today)
         XCTAssertEqual(again.exercises[0].sets[0].actualRepsText, "9")
@@ -216,6 +220,7 @@ final class DraftInputTests: XCTestCase {
         let w = try make()
         let vm = SessionScreenViewModel(session: w.today)
         vm.updateActualLoad(exerciseID: vm.exercises[0].id, setIndex: 1, text: "")
+        vm.flushDrafts()          // the pause in typing
         XCTAssertEqual(SessionScreenViewModel(session: w.today).exercises[0].sets[0].actualLoadText, "")
     }
 
@@ -524,6 +529,74 @@ final class DraftInputTests: XCTestCase {
         XCTAssertEqual(w.curl.sessionNote, "Knee felt off")
         assertNotLogged(w.bench, set: 1)
     }
+
+    // MARK: Storing after a pause
+
+    private func waitPastThePause() async throws { try await Task.sleep(nanoseconds: 1_300_000_000) }
+
+    /// Saves of this container's context, counted from now on.
+    private func countSaves(_ body: () async throws -> Void) async rethrows -> Int {
+        let saves = SaveCount()
+        let observer = NotificationCenter.default.addObserver(forName: .NSManagedObjectContextDidSave, object: nil, queue: nil) { _ in saves.n += 1 }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        try await body()
+        return saves.n
+    }
+
+    func test_pause_typingSavesNothingUntilItPauses_thenOnce() async throws {
+        let w = try make()
+        let vm = SessionScreenViewModel(session: w.today)
+        let id = vm.exercises[0].id
+        let saves = try await countSaves {
+            for text in ["1", "14", "142", "142.", "142.5"] { vm.updateActualLoad(exerciseID: id, setIndex: 1, text: text) }
+            XCTAssertNil(w.bench.setDrafts, "nothing while typing")
+            try await waitPastThePause()
+        }
+        XCTAssertEqual(saves, 1)
+        XCTAssertEqual(SetDraft.decode(w.bench.setDrafts)[1]?.loadText, "142.5")
+    }
+
+    func test_pause_addSetStoresAtOnce() throws {
+        let w = try make()
+        let vm = SessionScreenViewModel(session: w.today)
+        vm.updateActualReps(exerciseID: vm.exercises[0].id, setIndex: 1, text: "9")
+        vm.addSet(toExerciseID: vm.exercises[1].id, context: w.ctx)
+        XCTAssertEqual(SetDraft.decode(w.bench.setDrafts)[1]?.repsText, "9")
+    }
+
+    func test_pause_logOfAnotherSetStoresAtOnce_andARefusedLogToo() throws {
+        let w = try make()
+        let vm = SessionScreenViewModel(session: w.today)
+        let id = vm.exercises[0].id
+        vm.updateActualReps(exerciseID: id, setIndex: 2, text: "9")
+        log(vm, 0, set: 1, w.ctx)
+        XCTAssertEqual(SetDraft.decode(w.bench.setDrafts)[2]?.repsText, "9")
+
+        vm.updateActualReps(exerciseID: id, setIndex: 2, text: "")
+        vm.updateActualLoad(exerciseID: id, setIndex: 2, text: "120")
+        vm.handleSetLogged(exerciseID: id, setIndex: 2, context: w.ctx)
+        XCTAssertEqual(vm.logRefusal, LogRefusalText.noReps)
+        XCTAssertEqual(SetDraft.decode(w.bench.setDrafts)[2]?.loadText, "120")
+    }
+
+    func test_pause_leavingTheForegroundStoresAtOnce() throws {
+        let w = try make()
+        let vm = SessionScreenViewModel(session: w.today)
+        type(vm, 0, set: 2)
+        vm.updateActualLoad(exerciseID: vm.exercises[0].id, setIndex: 2, text: "150")
+        XCTAssertEqual(SetDraft.decode(w.bench.setDrafts)[2]?.loadText, "142.5", "still the value before the last keystroke")
+        vm.leaveForeground(context: w.ctx)
+        XCTAssertEqual(SetDraft.decode(w.bench.setDrafts)[2]?.loadText, "150")
+        assertNotLogged(w.bench, set: 2)
+    }
+
+    func test_pause_aReloadInsideThePauseKeepsWhatWasTyped() throws {
+        let w = try make()
+        let vm = SessionScreenViewModel(session: w.today)
+        vm.updateActualLoad(exerciseID: vm.exercises[0].id, setIndex: 2, text: "142.5")
+        vm.refreshFromSession()
+        XCTAssertEqual(vm.exercises[0].sets[1].actualLoadText, "142.5")
+    }
 }
 
 // MARK: - Tapping a filled Load or Reps field selects its text
@@ -599,4 +672,240 @@ final class SelectOnFocusTests: BlockRescheduleTestCase {
             field.resignFirstResponder(); try await Task.sleep(nanoseconds: 200_000_000)
         }
     }
+
+    func test_pause_leavingAFieldStoresAtOnce() async throws {
+        let window = try screen()
+        defer { window.isHidden = true }
+        try await Task.sleep(nanoseconds: 700_000_000)
+        let container = try XCTUnwrap(keep.last)
+        /// As the store holds it, read afresh: the screen saves through its own context.
+        func stored() throws -> Data? { try XCTUnwrap(ModelContext(container).fetch(FetchDescriptor<SessionItem>()).first).setDrafts }
+        let field = try XCTUnwrap(fields(window).first { $0.keyboardType == .numberPad })
+        try await focus(field)
+        field.insertText("7")
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertNil(try stored(), "inside the pause")
+        field.resignFirstResponder()
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertNotNil(try stored())
+    }
 }
+
+// MARK: - Typing, then at once something else
+
+/// What is typed and then followed at once by an action, inside the pause. No test here waits the pause out or asks for a flush: the
+/// pause is a minute long, so what reaches the store got there because of the action.
+@MainActor
+final class DraftFlushTests: BlockRescheduleTestCase {
+    private var pause: TimeInterval = 0
+    private var window: UIWindow?
+
+    override func setUp() async throws {
+        try await super.setUp()
+        pause = SessionScreenViewModel.draftPause
+        SessionScreenViewModel.draftPause = 60
+    }
+    override func tearDown() async throws {
+        window?.isHidden = true
+        window?.rootViewController = nil
+        window = nil
+        SessionScreenViewModel.draftPause = pause
+        try await super.tearDown()
+    }
+
+    private struct World {
+        let ctx: ModelContext
+        let session: Session
+        let next: Session
+        var bench: SessionItem { session.items.first { $0.order == 1 }! }
+        var curl: SessionItem { session.items.first { $0.order == 2 }! }
+    }
+
+    private func world() throws -> World {
+        let ctx = try context()
+        func items() -> [SessionItem] {
+            [("bench_press", 100.0), ("barbell_curl", 50.0)].enumerated().map { order, lift in
+                let i = SessionItem(order: order + 1, exerciseId: lift.0, targetReps: 8, targetSets: 3, targetRIR: 2, suggestedLoad: lift.1, repMin: 6, repMax: 10)
+                i.plannedRepsBySet = [8, 8, 8]; i.plannedLoadsBySet = [lift.1, lift.1, lift.1]; i.plannedRIRsBySet = [2, 2, 2]
+                return i
+            }
+        }
+        let session = Session(date: Date(), status: .planned, weekIndex: 1, dayLabel: "Upper A", items: items())
+        let next = Session(date: Calendar.current.date(byAdding: .day, value: 7, to: Date())!, status: .planned, weekIndex: 2, dayLabel: "Upper A", items: items())
+        ctx.insert(session); ctx.insert(next)
+        try ctx.save()
+        return World(ctx: ctx, session: session, next: next)
+    }
+
+    /// Load, reps and RIR into one row, as the fields write them.
+    private func type(_ vm: SessionScreenViewModel, _ e: Int, set n: Int, load: String = "142.5", reps: String = "9") {
+        let id = vm.exercises[e].id
+        vm.updateActualLoad(exerciseID: id, setIndex: n, text: load)
+        vm.updateActualReps(exerciseID: id, setIndex: n, text: reps)
+        vm.updateActualRIR(exerciseID: id, setIndex: n, text: "1")
+    }
+
+    /// The row's draft as the store holds it.
+    private func draft(_ item: SessionItem, _ n: Int) -> SetDraft? { SetDraft.decode(item.setDrafts)[n] }
+
+    private func assertKept(_ item: SessionItem, set n: Int, load: String = "142.5", file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertEqual(draft(item, n)?.loadText, load, "stored load", file: file, line: line)
+        XCTAssertEqual(draft(item, n)?.repsText, "9", "stored reps", file: file, line: line)
+        assertNotLogged(item, set: n, file: file, line: line)
+    }
+
+    private func assertNotLogged(_ item: SessionItem, set n: Int, file: StaticString = #filePath, line: UInt = #line) {
+        let i = n - 1
+        XCTAssertEqual(i < item.actualReps.count ? item.actualReps[i] : 0, 0, "not logged: reps", file: file, line: line)
+        XCTAssertEqual(i < item.actualLoads.count ? item.actualLoads[i] : 0, 0, "not logged: load", file: file, line: line)
+        XCTAssertNil(RIREntry.recorded(item, at: i), "not logged: RIR", file: file, line: line)
+    }
+
+    private func wait(_ seconds: Double) async throws { try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000)) }
+
+    private func host(_ view: some View) throws {
+        let w = try show(view)
+        w.makeKey()
+        window = w
+    }
+
+    func test_flush_a_backgrounding() async throws {
+        let w = try world()
+        let vm = SessionScreenViewModel(session: w.session)
+        let phase = PhaseSwitch()
+        try host(PhasedSession(phase: phase, vm: vm).modelContext(w.ctx))
+        try await wait(1)                        // the screen has appeared and read itself
+        type(vm, 0, set: 2)
+        XCTAssertNil(w.bench.setDrafts, "inside the pause")
+        phase.value = .background
+        try await until("the draft") { w.bench.setDrafts != nil }
+        assertKept(w.bench, set: 2)
+    }
+
+    func test_flush_b_leavingTheField() async throws {
+        let w = try world()
+        try host(SessionView(viewModel: SessionScreenViewModel(session: w.session)).modelContext(w.ctx))
+        func fields(_ v: UIView) -> [UITextField] { ((v as? UITextField).map { [$0] } ?? []) + v.subviews.flatMap(fields) }
+        try await until("the set rows") { fields(self.window!).contains { $0.keyboardType == .decimalPad } }
+        try await wait(0.7)
+        let field = try XCTUnwrap(fields(window!).first { $0.keyboardType == .decimalPad })
+        XCTAssertTrue(field.becomeFirstResponder())
+        try await wait(0.3)                      // the field selects its text
+        field.insertText("142.5")
+        try await wait(0.1)
+        XCTAssertNil(w.bench.setDrafts, "inside the pause")
+        field.resignFirstResponder()
+        try await until("the draft") { w.bench.setDrafts != nil }
+        XCTAssertEqual(draft(w.bench, 1)?.loadText, "142.5")
+        assertNotLogged(w.bench, set: 1)
+    }
+
+    func test_flush_c_log() throws {
+        let w = try world()
+        let vm = SessionScreenViewModel(session: w.session)
+        type(vm, 0, set: 1)
+        type(vm, 0, set: 2, load: "150")
+        let id = vm.exercises[0].id
+        XCTAssertNil(vm.startQuestion(exerciseID: id, setIndex: 1, context: w.ctx))       // the Log button asks this first
+        vm.handleSetLogged(exerciseID: id, setIndex: 1, context: w.ctx)
+        XCTAssertEqual(w.bench.actualReps.first, 9)
+        XCTAssertEqual(w.bench.actualLoads.first, 142.5)
+        XCTAssertNil(draft(w.bench, 1))
+        assertKept(w.bench, set: 2, load: "150")
+    }
+
+    func test_flush_d_addSet() throws {
+        let w = try world()
+        let vm = SessionScreenViewModel(session: w.session)
+        type(vm, 0, set: 2)
+        vm.addSet(toExerciseID: vm.exercises[0].id, context: w.ctx)
+        XCTAssertEqual(vm.exercises[0].targetSets, 4)
+        assertKept(w.bench, set: 2)
+        XCTAssertNil(draft(w.bench, 4), "the new row is empty")
+    }
+
+    func test_flush_e_navigatingBack() async throws {
+        let w = try world()
+        let vm = SessionScreenViewModel(session: w.session)
+        let nav = PathSwitch()
+        try host(PushedSession(nav: nav, vm: vm).modelContext(w.ctx))
+        try await wait(0.7)
+        nav.path = [1]
+        try await wait(1.2)
+        type(vm, 0, set: 2)
+        XCTAssertNil(w.bench.setDrafts, "inside the pause")
+        nav.path = []
+        try await until("the draft") { w.bench.setDrafts != nil }
+        assertKept(w.bench, set: 2)
+    }
+
+    /// Finish needs every planned row logged or skipped, so what can still be typed is the extra row: dropped, as before, never logged,
+    /// never carried forward, and no pause that ends later writes it back.
+    func test_flush_f_finish() async throws {
+        SessionScreenViewModel.draftPause = 0.3
+        let w = try world()
+        let vm = SessionScreenViewModel(session: w.session)
+        for e in 0..<2 { for n in 1...3 { vm.handleSetLogged(exerciseID: vm.exercises[e].id, setIndex: n, context: w.ctx) } }
+        type(vm, 0, set: 4, load: "300")
+        try vm.finish(using: w.ctx)
+        XCTAssertEqual(w.session.status, .completed)
+        XCTAssertNil(w.bench.setDrafts)
+        try await wait(0.8)
+        XCTAssertNil(w.bench.setDrafts, "nothing written back")
+        assertNotLogged(w.bench, set: 4)
+        XCTAssertEqual(w.bench.actualReps.filter { $0 > 0 }.count, 3)
+        let nextBench = try XCTUnwrap(w.next.items.first { $0.order == 1 })
+        XCTAssertFalse(nextBench.plannedLoadsBySet.contains(300))
+        XCTAssertNotEqual(nextBench.suggestedLoad, 300)
+    }
+
+    func test_flush_g_skip() throws {
+        let w = try world()
+        let vm = SessionScreenViewModel(session: w.session)
+        type(vm, 0, set: 1)
+        type(vm, 0, set: 2, load: "150")
+        vm.skipSet(exerciseID: vm.exercises[0].id, setIndex: 1, context: w.ctx)
+        XCTAssertNil(draft(w.bench, 1), "a skipped set holds no draft, as before")
+        assertNotLogged(w.bench, set: 1)
+        assertKept(w.bench, set: 2, load: "150")
+    }
+
+    func test_flush_h_swap() throws {
+        let w = try world()
+        let vm = SessionScreenViewModel(session: w.session)
+        type(vm, 0, set: 2)
+        type(vm, 1, set: 2, load: "55")
+        let other = try XCTUnwrap(ExerciseCatalog.all.first { $0.id == "incline_db_curl" } ?? ExerciseCatalog.all.first { $0.id != "barbell_curl" && $0.id != "bench_press" })
+        vm.swapExercise(at: 1, with: other, context: w.ctx)
+        vm.persist(using: w.ctx)                 // as the screen's swap does
+        XCTAssertNil(w.curl.setDrafts, "the old lift's typing goes with it, as before")
+        assertNotLogged(w.curl, set: 2)
+        assertKept(w.bench, set: 2)
+    }
+
+    func test_flush_i_reducedToggle() throws {
+        let w = try world()
+        let vm = SessionScreenViewModel(session: w.session)
+        type(vm, 0, set: 2)
+        vm.setReduced(true, using: w.ctx)
+        XCTAssertEqual(w.session.isReduced, true)
+        assertKept(w.bench, set: 2)
+    }
+}
+
+private final class PhaseSwitch: ObservableObject { @Published var value: ScenePhase = .active }
+private struct PhasedSession: View {
+    @ObservedObject var phase: PhaseSwitch
+    let vm: SessionScreenViewModel
+    var body: some View { SessionView(viewModel: vm).environment(\.scenePhase, phase.value) }
+}
+private final class PathSwitch: ObservableObject { @Published var path: [Int] = [] }
+private struct PushedSession: View {
+    @ObservedObject var nav: PathSwitch
+    let vm: SessionScreenViewModel
+    var body: some View {
+        NavigationStack(path: $nav.path) { Color.clear.navigationDestination(for: Int.self) { _ in SessionView(viewModel: vm) } }
+    }
+}
+
+private final class SaveCount { var n = 0 }

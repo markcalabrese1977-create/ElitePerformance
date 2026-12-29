@@ -5,8 +5,8 @@ import SwiftData
 /// Change-program actions are owned by `HomeView`.
 struct ProgramPlanView: View {
     @Environment(\.modelContext) private var modelContext
-    @Query(sort: \Session.date, order: .forward)
-    private var sessions: [Session]
+    /// Read and derived when this list shows and the data has changed (see `TabData`), never in the body.
+    @StateObject private var data = TabData<ProgramData>()
     
     var onViewMesoSummary: (() -> Void)? = nil
     /// Opens the Change Program wizard (owned by `HomeView`).
@@ -42,28 +42,57 @@ struct ProgramPlanView: View {
 
     // MARK: - Body
 
-    private var activeBlockFutureSessions: [Session] { ProgramListSessions.activeBlockFuture(sessions) }
-
-    /// Sessions of the active block from the scheduled start on that the scheduled block replaces (hidden above, counted here).
-    private var replacedCount: Int { ProgramListSessions.replacedCount(sessions) }
-
-    private var legacyFutureSessions: [Session] {
-        let today0 = Calendar.current.startOfDay(for: Date())
-
-        return sessions.filter { session in
-            session.status != .completed && session.skippedAt == nil &&
-            session.date >= today0
-        }
+    private struct ProgramData {
+        let sessions: [Session]
+        let visible: [Session]
+        let meso: MesoBlock?
+        let replacedCount: Int
+        let scheduledStart: Date?
+        let countText: String
+        let olderMissed: [Session]
+        let skipped: [Session]
+        let weeks: [WeekGroup]
+        let dayNumbers: [PersistentIdentifier: Int]
+        let sameWeekOffered: Bool
+        let sameWeekUndoOffered: Bool
     }
 
-    private var visibleSessions: [Session] {
-        if !activeBlockFutureSessions.isEmpty {
-            return activeBlockFutureSessions
+    private func read() -> ProgramData {
+        RecomputeCounter.count("program", modelContext)
+        let sessions = (try? modelContext.fetch(FetchDescriptor<Session>(sortBy: [SortDescriptor(\Session.date)]))) ?? []
+        let meso = sessions.first(where: { $0.meso?.status == .active })?.meso
+        var visible = ProgramListSessions.activeBlockFuture(sessions)
+        if visible.isEmpty {
+            let today0 = Calendar.current.startOfDay(for: Date())
+            visible = sessions.filter { $0.status != .completed && $0.skippedAt == nil && $0.date >= today0 }
         }
-        return legacyFutureSessions
+        let grouped = Dictionary(grouping: visible) { $0.weekIndex }
+        let weeks = grouped.keys.sorted().map { week in
+            let rows = ProgramWeekOrder.rows(grouped[week] ?? [])
+            return WeekGroup(weekIndex: week, sessions: rows, title: weekTitle(week: week, sessions: rows, activeMeso: meso))
+        }
+        RecomputeCounter.count("olderMissed", modelContext)
+        return ProgramData(
+            sessions: sessions, visible: visible, meso: meso,
+            replacedCount: ProgramListSessions.replacedCount(sessions),
+            scheduledStart: ScheduledBlockService.scheduledStart(in: sessions),
+            countText: ProgramListSessions.countText(meso, upcoming: visible.count),
+            olderMissed: SessionItemEditService.olderMissed(in: sessions),
+            skipped: ProgramListSessions.skipped(sessions),
+            weeks: weeks,
+            dayNumbers: Dictionary(visible.map { ($0.persistentModelID, $0.dayNumberInWeek) }, uniquingKeysWith: { first, _ in first }),
+            sameWeekOffered: meso.map { SessionItemEditService.sameWeekTypes(in: $0).contains { $0.remaining > 0 } } ?? false,
+            sameWeekUndoOffered: meso.map { SessionItemEditService.sameWeekUndoRecord(for: $0) != nil } ?? false
+        )
     }
-    
-    
+
+    // A session deleted since the last read is left out, never touched.
+    private var sessions: [Session] { data.value?.sessions.filter(\.isLive) ?? [] }
+    private var visibleSessions: [Session] { data.value?.visible.filter(\.isLive) ?? [] }
+    private var activeMesoBlock: MesoBlock? { data.value?.meso.flatMap { $0.isDeleted || $0.modelContext == nil ? nil : $0 } }
+    private var replacedCount: Int { data.value?.replacedCount ?? 0 }
+    private var olderMissed: [Session] { data.value?.olderMissed.filter(\.isLive) ?? [] }
+    private var skippedSessions: [Session] { data.value?.skipped.filter(\.isLive) ?? [] }
 
     private var activeBlockName: String? {
         activeMesoBlock?.name
@@ -73,10 +102,6 @@ struct ProgramPlanView: View {
         activeMesoBlock?.startDate
     }
 
-    private var activeBlockSessionCount: Int {
-        visibleSessions.count
-    }
-    
     var body: some View {
         content
     }
@@ -97,10 +122,10 @@ struct ProgramPlanView: View {
                                 if RestoreRestDaysText.isOffered(for: activeMesoBlock) {
                                     Button { showRestoreRestDays = true } label: { Label(RestoreRestDaysText.title, systemImage: "calendar.badge.clock") }
                                 }
-                                if let block = activeMesoBlock, SessionItemEditService.sameWeekTypes(in: block).contains(where: { $0.remaining > 0 }) {
+                                if data.value?.sameWeekOffered == true {
                                     Button { showSameEveryWeek = true } label: { Label(SameWeekText.menuTitle, systemImage: "equal.circle") }
                                 }
-                                if let block = activeMesoBlock, SessionItemEditService.sameWeekUndoRecord(for: block) != nil {
+                                if data.value?.sameWeekUndoOffered == true {
                                     Button { showUndoSameWeek = true } label: { Label(SameWeekText.undoTitle, systemImage: "arrow.uturn.backward") }
                                 }
                             }
@@ -117,10 +142,10 @@ struct ProgramPlanView: View {
                             .foregroundStyle(.secondary)
                     }
 
-                    Text(ProgramListSessions.countText(activeMesoBlock, upcoming: activeBlockSessionCount))
+                    Text(data.value?.countText ?? "")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    if replacedCount > 0, let start = ScheduledBlockService.scheduledStart(in: sessions) {
+                    if replacedCount > 0, let start = data.value?.scheduledStart {
                         Text("\(replacedCount) more from \(start.formatted(.dateTime.month(.abbreviated).day())) on are replaced by the scheduled block.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -154,10 +179,6 @@ struct ProgramPlanView: View {
             }
         }
     
-    private var olderMissed: [Session] { SessionItemEditService.olderMissed(in: sessions) }
-
-    private var skippedSessions: [Session] { ProgramListSessions.skipped(sessions) }
-
     /// One row at the top, closed until tapped.
     private var skippedSection: some View {
         Section {
@@ -196,17 +217,17 @@ struct ProgramPlanView: View {
                 }
             }
 
-            if visibleSessions.isEmpty {
+            if data.value != nil && visibleSessions.isEmpty {
                 emptyStateSection
             } else {
-                ForEach(weekGroups) { weekGroup in
+                ForEach(data.value?.weeks ?? []) { weekGroup in
                     Section(
                         header: VStack(alignment: .leading, spacing: 2) {
-                            Text(weekTitle(for: weekGroup))
+                            Text(weekGroup.title)
                                 .font(.headline)
 
                             InsertedDeloadHeader(
-                                isInserted: weekGroup.sessions.contains(where: { $0.insertedDeload == true }),
+                                isInserted: weekGroup.sessions.contains(where: { $0.isLive && $0.insertedDeload == true }),
                                 onRemove: {
                                     removeDeloadWeek = weekGroup.weekIndex
                                     showRemoveDeload = true
@@ -218,14 +239,14 @@ struct ProgramPlanView: View {
                                 .foregroundStyle(.secondary)
                         }
                     ) {
-                        ForEach(Array(weekGroup.sessions.enumerated()), id: \.element.id) { index, session in
+                        ForEach(Array(weekGroup.sessions.filter(\.isLive).enumerated()), id: \.element.id) { index, session in
                             NavigationLink {
                                 ProgramDayDetailView(session: session)
                             } label: {
                                 programRow(
                                                                     for: session,
                                                                     computedWeek: weekGroup.weekIndex,
-                                                                    computedDay: session.dayNumberInWeek
+                                                                    computedDay: data.value?.dayNumbers[session.persistentModelID] ?? 1
                                 )
                             }
                             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
@@ -244,6 +265,7 @@ struct ProgramPlanView: View {
             }
 
         }
+        .computes(data) { read() }
         .alert(unskipping.map(UndoSkipText.title) ?? "", isPresented: Binding(get: { unskipping != nil }, set: { if !$0 { unskipping = nil } }),
                presenting: unskipping) { plan in
             if plan.blockedByNextStart == nil {
@@ -587,38 +609,25 @@ struct ProgramPlanView: View {
         }
     }
 
-    // MARK: - Grouping (computed)
-
-    private var weekGroups: [WeekGroup] {
-        let grouped = Dictionary(grouping: visibleSessions) { $0.weekIndex }
-
-        return grouped.keys.sorted().map { week in
-            let daySessions = ProgramWeekOrder.rows(grouped[week] ?? [])
-
-            return WeekGroup(
-                weekIndex: week,
-
-                sessions: daySessions
-            )
-        }
-    }
+    // MARK: - Grouping
 
     /// "Week 8 · Moderate (B)"; a deload week reads "Week 10 · Deload"; a block without waves reads "Week 8".
-    private func weekTitle(for group: WeekGroup) -> String {
+    private func weekTitle(week: Int, sessions: [Session], activeMeso: MesoBlock?) -> String {
         // Program order, not the row order: the header reads the same however the rows are sorted.
-        let programOrder = ProgramWeekOrder.program(group.sessions)
-        let meso = programOrder.first?.meso ?? activeMesoBlock
+        let programOrder = ProgramWeekOrder.program(sessions)
+        let meso = programOrder.first?.meso ?? activeMeso
         let labels = WaveLabels.labels(meso: meso)
         var shown: [String] = []
         for raw in programOrder.flatMap({ $0.items.compactMap(\.waveRaw) }) {
             if let text = WaveLabels.display(forRaw: raw, labels: labels, mesoName: meso?.name, isMaintenance: meso?.isMaintenance == true), !shown.contains(text) { shown.append(text) }
         }
-        return shown.isEmpty ? "Week \(group.weekIndex)" : "Week \(group.weekIndex) · " + shown.joined(separator: ", ")
+        return shown.isEmpty ? "Week \(week)" : "Week \(week) · " + shown.joined(separator: ", ")
     }
 
     private struct WeekGroup: Identifiable {
         let weekIndex: Int
         let sessions: [Session]
+        let title: String
 
         var id: Int { weekIndex }
 
@@ -688,10 +697,6 @@ struct ProgramPlanView: View {
         }
 
         return 1
-    }
-    
-    private var activeMesoBlock: MesoBlock? {
-        sessions.first(where: { $0.meso?.status == .active })?.meso
     }
     
     private func dayName(for date: Date) -> String {

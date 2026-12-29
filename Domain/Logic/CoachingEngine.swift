@@ -310,9 +310,20 @@ struct CoachingEngine {
     /// ratings (so a non-zero one clears it at once); false when effort tracking is Off (nothing to ignore).
     static func lifterRatingsUninformative(asOf session: Session?, allSessions: [Session], policy: CoachingPolicy) -> Bool {
         guard policy.uninformativeRule == .lifterLevel, EffortTracking.mode != .off, let session else { return false }
-        let recent = allSessions
-            .filter { $0.hasLoggedSet && ($0 === session || ($0.isPerformed && $0.countsAsPerformance)) && $0.date <= session.date }
-            .sorted { $0.date > $1.date }.prefix(2)
+        return lifterRatingsUninformative(asOf: session, earlier: performedBefore(session, in: allSessions), policy: policy)
+    }
+
+    /// The two latest performed sessions other than `session`, up to its date: all of the history the mark can read.
+    static func performedBefore(_ session: Session, in allSessions: [Session]) -> [Session] {
+        Array(allSessions
+            .filter { $0 !== session && $0.hasLoggedSet && $0.isPerformed && $0.countsAsPerformance && $0.date <= session.date }
+            .sorted { $0.date > $1.date }.prefix(2))
+    }
+
+    /// The same mark from `performedBefore`, reading `session` as it stands now.
+    static func lifterRatingsUninformative(asOf session: Session, earlier: [Session], policy: CoachingPolicy) -> Bool {
+        guard policy.uninformativeRule == .lifterLevel, EffortTracking.mode != .off else { return false }
+        let recent = ((session.hasLoggedSet ? [session] : []) + earlier).sorted { $0.date > $1.date }.prefix(2)
         var rated = 0
         for s in recent {
             for item in s.items where RIREntry.isCompound(item.exerciseId) && item.waveRaw?.lowercased() != "deload" {

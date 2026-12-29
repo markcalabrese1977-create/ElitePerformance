@@ -4,27 +4,39 @@ import SwiftData
 // MARK: - History List
 
 struct HistoryView: View {
-    @Query(sort: \SessionHistory.date, order: .reverse)
-    private var sessions: [SessionHistory]
-    @Query private var blocks: [MesoBlock]
-    @State private var showBlockRecap = false
     @Environment(\.modelContext) private var modelContext
+    @State private var showBlockRecap = false
+    /// Read and built when this tab shows and the data has changed (see `TabData`): the rows and their texts once, not per body.
+    @StateObject private var data = TabData<HistoryData>()
 
-    /// The block the recap opens: the active regular block (a maintenance block is a recap target too when it is the active one).
-    private var activeMeso: MesoBlock? {
-        blocks.filter { $0.status == .active }.max { $0.startDate < $1.startDate }
+    private struct Row {
+        let history: SessionHistory
+        let text: (title: String, subtitle: String)
     }
 
-    /// Group by day for headers like "December 9, 2025"
-    private var groupedSessions: [(date: Date, sessions: [SessionHistory])] {
-        let calendar = Calendar.current
-        let groups = Dictionary(grouping: sessions) { s in
-            calendar.startOfDay(for: s.date)
-        }
+    private struct HistoryData {
+        let groups: [(date: Date, rows: [Row])]
+        let activeMeso: MesoBlock?
+    }
 
-        return groups
-            .map { (date: $0.key, sessions: $0.value.sorted { $0.date > $1.date }) }
+    /// The block the recap opens: the active regular block (a maintenance block is a recap target too when it is the active one).
+    private var activeMeso: MesoBlock? { data.value?.activeMeso.flatMap { $0.isDeleted || $0.modelContext == nil ? nil : $0 } }
+
+    /// Grouped by day for headers like "December 9, 2025".
+    private func read() -> HistoryData {
+        RecomputeCounter.count("history", modelContext)
+        let history = (try? modelContext.fetch(FetchDescriptor<SessionHistory>(sortBy: [SortDescriptor(\SessionHistory.date, order: .reverse)]))) ?? []
+        let sources = (try? modelContext.fetch(FetchDescriptor<Session>())) ?? []
+        let byID = Dictionary(sources.compactMap { s in s.id.map { ($0, s) } }, uniquingKeysWith: { first, _ in first })
+        let blocks = (try? modelContext.fetch(FetchDescriptor<MesoBlock>())) ?? []
+        let calendar = Calendar.current
+        let groups = Dictionary(grouping: history) { calendar.startOfDay(for: $0.date) }
+            .map { day, entries in
+                (date: day, rows: entries.sorted { $0.date > $1.date }
+                    .map { Row(history: $0, text: HistoryRowText.make(history: $0, session: $0.sessionId.flatMap { byID[$0] })) })
+            }
             .sorted { $0.date > $1.date }
+        return HistoryData(groups: groups, activeMeso: blocks.filter { $0.status == .active }.max { $0.startDate < $1.startDate })
     }
 
     var body: some View {
@@ -53,27 +65,29 @@ struct HistoryView: View {
                         .accessibilityIdentifier("blockRecapCard")
                     }
 
-                    if sessions.isEmpty {
-                        Text("No history yet.")
-                            .font(.headline)
-                            .padding(.top, 12)
+                    if let groups = data.value?.groups {
+                        if groups.isEmpty {
+                            Text("No history yet.")
+                                .font(.headline)
+                                .padding(.top, 12)
 
-                        Text("Complete a session from the Today tab and it will appear here.")
-                            .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(groupedSessions, id: \.date) { group in
-                            VStack(alignment: .leading, spacing: 12) {
-                                Text(group.date, format: .dateTime.month(.wide).day().year())
-                                    .font(.headline)
-                                    .foregroundStyle(.secondary)
+                            Text("Complete a session from the Today tab and it will appear here.")
+                                .foregroundStyle(.secondary)
+                        } else {
+                            ForEach(groups, id: \.date) { group in
+                                VStack(alignment: .leading, spacing: 12) {
+                                    Text(group.date, format: .dateTime.month(.wide).day().year())
+                                        .font(.headline)
+                                        .foregroundStyle(.secondary)
 
-                                ForEach(group.sessions) { history in
-                                    NavigationLink {
-                                        HistoryDayDetailView(history: history)
-                                    } label: {
-                                        HistoryRow(history: history)
+                                    ForEach(group.rows.filter { !$0.history.isDeleted && $0.history.modelContext != nil }, id: \.history.persistentModelID) { row in
+                                        NavigationLink {
+                                            HistoryDayDetailView(history: row.history)
+                                        } label: {
+                                            HistoryRow(history: row.history, text: row.text)
+                                        }
+                                        .buttonStyle(.plain)
                                     }
-                                    .buttonStyle(.plain)
                                 }
                             }
                         }
@@ -85,6 +99,7 @@ struct HistoryView: View {
             }
             .clearsFloatingTabBar()
             .navigationTitle("History")
+            .computes(data) { read() }
             .task { await HealthKitWorkoutSummarySyncService.refreshRecentLinked(in: modelContext) }
             .sheet(isPresented: $showBlockRecap) {
                 if let meso = activeMeso {
@@ -128,18 +143,10 @@ enum HistoryRowText {
 private struct HistoryRow: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.loadUnit) private var unit
-    @Environment(\.modelContext) private var context
     let history: SessionHistory
-
-    private var sourceSession: Session? {
-        guard let id = history.sessionId else { return nil }
-        var d = FetchDescriptor<Session>(predicate: #Predicate<Session> { $0.id == id })
-        d.fetchLimit = 1
-        return (try? context.fetch(d))?.first
-    }
+    let text: (title: String, subtitle: String)
 
     var body: some View {
-        let text = HistoryRowText.make(history: history, session: sourceSession)
         return VStack(alignment: .leading, spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(text.title)
