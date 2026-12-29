@@ -19,7 +19,9 @@ final class PerformanceGuardTests: XCTestCase {
         sandbox = DefaultsSandbox()
         AppRoute.shared.selectedTab = AppRoute.Tab.today.rawValue
         // The test process runs the app too. Its tabs follow the same selection and would be counted with ours: blank them.
-        hostRoots = (scene?.windows ?? []).map { ($0, $0.rootViewController) }
+        // Plain windows only. The system's (the keyboard's, once any test has focused a field) are subclasses, and replacing their
+        // root view controller aborts the test process.
+        hostRoots = (scene?.windows ?? []).filter { type(of: $0) == UIWindow.self }.map { ($0, $0.rootViewController) }
         for (w, _) in hostRoots { w.rootViewController = UIViewController() }
         try await wait()
     }
@@ -170,9 +172,9 @@ final class PerformanceGuardTests: XCTestCase {
         try await wait()
 
         RecomputeCounter.reset()
-        final class Saves { var n = 0 }
+        final class Saves { var stores: [Set<String>] = [] }
         let saves = Saves()
-        let observer = NotificationCenter.default.addObserver(forName: .NSManagedObjectContextDidSave, object: nil, queue: nil) { _ in saves.n += 1 }
+        let observer = NotificationCenter.default.addObserver(forName: .NSManagedObjectContextDidSave, object: nil, queue: nil) { note in saves.stores.append(DataChanges.stores(savedBy: note)) }
         defer { NotificationCenter.default.removeObserver(observer) }
         let before = field.text ?? ""
         // Back to back, with no turn of the run loop between them: however slow the machine, no pause falls inside.
@@ -184,7 +186,8 @@ final class PerformanceGuardTests: XCTestCase {
         for name in ["analytics", "history", "program", "olderMissed", "recentlyMissed", "today"] {
             XCTAssertEqual(count(name), 0, name)
         }
-        XCTAssertLessThanOrEqual(saves.n, 1)
+        let container = try XCTUnwrap(keep.last)
+        XCTAssertLessThanOrEqual(saves.stores.filter { StoreIdentity.saved($0, includes: container) }.count, 1)     // this store's only
     }
 
     // MARK: The coach line's history walks

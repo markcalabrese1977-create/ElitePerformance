@@ -18,9 +18,14 @@ final class DataChanges {
 
     private init() {
         observer = NotificationCenter.default.addObserver(forName: .NSManagedObjectContextDidSave, object: nil, queue: nil) { [weak self] note in
-            let stores = (note.object as? NSManagedObjectContext)?.persistentStoreCoordinator?.persistentStores
-            self?.schedule(Set((stores ?? []).compactMap(\.identifier)))
+            self?.schedule(Self.stores(savedBy: note))
         }
+    }
+
+    /// The stores a did-save notification wrote to.
+    static func stores(savedBy note: Notification) -> Set<String> {
+        let stores = (note.object as? NSManagedObjectContext)?.persistentStoreCoordinator?.persistentStores
+        return Set((stores ?? []).compactMap(\.identifier))
     }
 
     /// A save, made on the main thread inside `body`, that no other screen needs to hear of.
