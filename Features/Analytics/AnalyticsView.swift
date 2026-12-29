@@ -1,17 +1,27 @@
 import SwiftUI
 import SwiftData
+import Combine
 
 struct AnalyticsView: View {
     @Environment(\.loadUnit) private var unit
-    @Query(sort: \Session.date, order: .reverse) private var sessions: [Session]
-    @Query private var profiles: [UserProfile]
-    @Query private var customExercises: [CustomExercise]
+    @Environment(\.modelContext) private var context
 
+    /// Read and built when this tab shows and the data has changed (see `TabData`); the body only lays it out.
+    @StateObject private var data = TabData<AnalyticsData>()
     @State private var selectedExerciseId: String? = nil
-    @State private var volume: MuscleVolumeSummary? = nil
     @State private var showUnmapped = false
     @State private var showCustomMuscles = false
-    @State private var volumeRefresh = UUID()
+
+    private struct AnalyticsData {
+        let total: Int
+        let completed: Int
+        let loggedEntries: Int
+        let completed7: Int
+        let completed30: Int
+        let top: [TopExerciseRow]
+        let all: [TopExerciseRow]
+        let volume: MuscleVolumeSummary?
+    }
 
     private var mesoCutoff: Date {
         Calendar.current.startOfDay(for: MesoLifecycle.activeStartDate)
@@ -21,19 +31,19 @@ struct AnalyticsView: View {
         NavigationStack {
             List {
                 summarySection
-                MuscleVolumeSection(summary: volume, showUnmapped: $showUnmapped, showCustomMuscles: $showCustomMuscles)
+                MuscleVolumeSection(summary: data.value?.volume, showUnmapped: $showUnmapped, showCustomMuscles: $showCustomMuscles)
                 activitySection
                 topExercisesSection
                 allExercisesSection
             }
             .clearsFloatingTabBar()
             .navigationTitle("Analytics")
-            .task(id: "\(sessions.count)-\(customExercises.count)-\(volumeRefresh)-\(profiles.first?.muscleSetRangesStored?.count ?? 0)") { refreshVolume() }
-            .sheet(isPresented: $showCustomMuscles, onDismiss: { volumeRefresh = UUID() }) {
+            .computes(data, inputs: [AnyHashable(unit), AnyHashable(mesoCutoff)]) { read() }
+            .sheet(isPresented: $showCustomMuscles, onDismiss: { DataChanges.shared.changed.send() }) {
                 CustomExerciseMusclesSheet()
             }
-            .sheet(isPresented: $showUnmapped, onDismiss: { volumeRefresh = UUID() }) {
-                UnmappedExercisesSheet(items: volume?.unmapped ?? [])
+            .sheet(isPresented: $showUnmapped, onDismiss: { DataChanges.shared.changed.send() }) {
+                UnmappedExercisesSheet(items: data.value?.volume?.unmapped ?? [])
             }
             .sheet(item: sheetItemBinding) { item in
                 ExerciseHistorySheet(
@@ -48,36 +58,51 @@ struct AnalyticsView: View {
         }
     }
 
-    private func refreshVolume() {
-        let profile = profiles.first
-        let engine = AnalyticsEngine(sessions: sessions, customExercises: customExercises, bodyWeight: profile?.bodyWeight)
-        volume = engine.muscleVolume(customs: customExercises, profile: profile)
+    private func read() -> AnalyticsData {
+        RecomputeCounter.count("analytics")
+        let sessions = (try? context.fetch(FetchDescriptor<Session>(sortBy: [SortDescriptor(\Session.date, order: .reverse)]))) ?? []
+        let profile = (try? context.fetch(FetchDescriptor<UserProfile>()))?.first
+        let customs = (try? context.fetch(FetchDescriptor<CustomExercise>())) ?? []
+        let engine = AnalyticsEngine(sessions: sessions, customExercises: customs, bodyWeight: profile?.bodyWeight)
+        let mesoSessions = sessions.filter { $0.date >= mesoCutoff }
+        let recent = sessions.filter { $0.isPerformed && $0.date >= cutoff(lastDays: 30) }
+        return AnalyticsData(total: mesoSessions.count,
+                             completed: Self.performedCount(sessions, since: mesoCutoff),
+                             loggedEntries: computeLoggedExerciseEntryCount(from: mesoSessions),
+                             completed7: Self.performedCount(sessions, since: cutoff(lastDays: 7)),
+                             completed30: Self.performedCount(sessions, since: cutoff(lastDays: 30)),
+                             top: buildRows(from: recent, limit: 12, bodyWeight: profile?.bodyWeight),
+                             all: buildRows(from: sessions.filter(\.isPerformed), limit: 200, bodyWeight: profile?.bodyWeight),
+                             volume: engine.muscleVolume(customs: customs, profile: profile))
+    }
+
+    private func cutoff(lastDays days: Int) -> Date {
+        let cal = Calendar.current
+        let daysCutoff = cal.date(byAdding: .day, value: -days, to: Date()) ?? Date()
+        return max(cal.startOfDay(for: daysCutoff), mesoCutoff)
     }
 
     // MARK: - Sections
 
     private var summarySection: some View {
         Section("Summary (this meso)") {
-            let mesoSessions = sessions.filter { $0.date >= mesoCutoff }
-            let completed = Self.performedCount(sessions, since: mesoCutoff)
-
             row("Active since", mesoCutoff.formatted(date: .abbreviated, time: .omitted))
-            row("Total sessions", "\(mesoSessions.count)")
-            row("Completed sessions", "\(completed)")
-            row("Logged exercise entries", "\(computeLoggedExerciseEntryCount(from: mesoSessions))")
+            row("Total sessions", "\(data.value?.total ?? 0)")
+            row("Completed sessions", "\(data.value?.completed ?? 0)")
+            row("Logged exercise entries", "\(data.value?.loggedEntries ?? 0)")
         }
     }
 
     private var activitySection: some View {
         Section("Activity (this meso)") {
-            row("Completed (7 days)", "\(completedSessions(inLastDays: 7))")
-            row("Completed (30 days)", "\(completedSessions(inLastDays: 30))")
+            row("Completed (7 days)", "\(data.value?.completed7 ?? 0)")
+            row("Completed (30 days)", "\(data.value?.completed30 ?? 0)")
         }
     }
 
     private var topExercisesSection: some View {
         Section("Top exercises (last 30 days, this meso)") {
-            let rows = topExercises(lastDays: 30, limit: 12)
+            let rows = data.value?.top ?? []
             if rows.isEmpty {
                 Text("No exercise data found.")
                     .foregroundStyle(.secondary)
@@ -91,7 +116,7 @@ struct AnalyticsView: View {
 
     private var allExercisesSection: some View {
         Section("All exercises") {
-            let all = allExercises(limit: 200)
+            let all = data.value?.all ?? []
             if all.isEmpty {
                 Text("No exercise data found.")
                     .foregroundStyle(.secondary)
@@ -133,13 +158,6 @@ struct AnalyticsView: View {
         }
     }
 
-    private func completedSessions(inLastDays days: Int) -> Int {
-        let cal = Calendar.current
-        let daysCutoff = cal.date(byAdding: .day, value: -days, to: Date()) ?? Date()
-        let cutoff = max(cal.startOfDay(for: daysCutoff), mesoCutoff)
-        return Self.performedCount(sessions, since: cutoff)
-    }
-
     /// Sessions completed with at least one logged set, dated `cutoff` or later: every "Completed" count on this screen.
     static func performedCount(_ sessions: [Session], since cutoff: Date) -> Int {
         sessions.filter { $0.isPerformed && $0.date >= cutoff }.count
@@ -157,20 +175,7 @@ struct AnalyticsView: View {
         return count
     }
 
-    private func topExercises(lastDays days: Int, limit: Int) -> [TopExerciseRow] {
-        let cal = Calendar.current
-        let daysCutoff = cal.date(byAdding: .day, value: -days, to: Date()) ?? Date()
-        let cutoff = max(cal.startOfDay(for: daysCutoff), mesoCutoff)
-        let recent = sessions.filter { $0.isPerformed && $0.date >= cutoff }
-        return buildRows(from: recent, limit: limit)
-    }
-
-    private func allExercises(limit: Int) -> [TopExerciseRow] {
-        let completed = sessions.filter(\.isPerformed)
-        return buildRows(from: completed, limit: limit)
-    }
-
-    private func buildRows(from sessions: [Session], limit: Int) -> [TopExerciseRow] {
+    private func buildRows(from sessions: [Session], limit: Int, bodyWeight: Double?) -> [TopExerciseRow] {
         var map: [String: Accum] = [:]
 
         for s in sessions {
@@ -179,7 +184,7 @@ struct AnalyticsView: View {
                 let name = map[exId]?.exerciseName ?? ExerciseCatalog.displayName(for: exId)
 
                 // Hard-set volume at the effective load (Domain/Analytics): warm-ups and skipped rows out, bodyweight sets in.
-                let volume = AnalyticsEngine.ItemStats.of(item, bodyWeight: profiles.first?.bodyWeight).volume
+                let volume = AnalyticsEngine.ItemStats.of(item, bodyWeight: bodyWeight).volume
 
                 let loads = item.actualLoads
                 let reps = item.actualReps

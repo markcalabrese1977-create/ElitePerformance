@@ -58,7 +58,8 @@ struct MainTabView: View {
 
 struct TodayTabView: View {
     @Environment(\.modelContext) private var context
-    @Query(sort: \Session.date, order: .forward) private var sessions: [Session]
+    /// Read when this tab shows and the data has changed, never on every save while another tab or the session screen covers it.
+    @StateObject private var data = TabData<TodayData>()
 
     @State private var showRestToday = false
     // A session missed in the last two days: Do today / Move / Skip.
@@ -78,18 +79,35 @@ struct TodayTabView: View {
 
     private var showBackupBanner: Bool {
         _ = bannerTick; _ = autoBackup.statusRevision
-        return autoBackup.status.shouldShowBanner(now: Date(), hasData: sessions.contains { $0.status == .completed })
+        return autoBackup.status.shouldShowBanner(now: Date(), hasData: data.value?.hasCompleted == true)
     }
 
-    private var activeBlockSessions: [Session] { TodaySessions.activeBlockSessions(sessions) }
+    private struct TodayData {
+        let sessions: [Session]
+        let hasCompleted: Bool
+        let upcoming: [Session]
+        let today: Session?
+        let missed: [Session]
+        let scheduledLine: String?
+        let next: Session?
+    }
 
-    private var visibleSessions: [Session] { TodaySessions.visible(sessions) }
+    private func read() -> TodayData {
+        RecomputeCounter.count("today")
+        let sessions = (try? context.fetch(FetchDescriptor<Session>(sortBy: [SortDescriptor(\Session.date)]))) ?? []
+        RecomputeCounter.count("recentlyMissed")
+        return TodayData(sessions: sessions, hasCompleted: sessions.contains { $0.status == .completed },
+                         upcoming: TodaySessions.upcoming(sessions), today: TodaySessions.today(sessions),
+                         missed: SessionItemEditService.recentlyMissed(in: sessions),
+                         scheduledLine: ScheduledBlockService.todayLine(in: sessions), next: TodaySessions.next(sessions))
+    }
 
-    private var upcomingSessions: [Session] { TodaySessions.upcoming(sessions) }
-
-    private var todaySession: Session? { TodaySessions.today(sessions) }
-
-    private var recentlyMissed: [Session] { SessionItemEditService.recentlyMissed(in: sessions) }
+    // A session deleted since the last read is left out, never touched.
+    private var sessions: [Session] { data.value?.sessions.filter(\.isLive) ?? [] }
+    private var upcomingSessions: [Session] { data.value?.upcoming.filter(\.isLive) ?? [] }
+    private var todaySession: Session? { data.value?.today.flatMap { $0.isLive ? $0 : nil } }
+    private var recentlyMissed: [Session] { data.value?.missed.filter(\.isLive) ?? [] }
+    private var nextSession: Session? { data.value?.next.flatMap { $0.isLive ? $0 : nil } }
 
     /// True when today has a planned (not started) session that can be pushed.
     private var canRestToday: Bool {
@@ -124,7 +142,7 @@ struct TodayTabView: View {
                 }
 
                 // Closing the welcome sheet (or a failed setup) leaves no program: Today offers the way back in.
-                if sessions.isEmpty {
+                if data.value != nil && sessions.isEmpty {
                     Section {
                         VStack(alignment: .leading, spacing: 8) {
                             Text("No program yet")
@@ -147,7 +165,7 @@ struct TodayTabView: View {
                     }
                 }
 
-                if let line = ScheduledBlockService.todayLine(in: sessions) {
+                if let line = data.value?.scheduledLine {
                     Section {
                         Text(line).font(.footnote).foregroundStyle(.orange)
                     }
@@ -171,6 +189,7 @@ struct TodayTabView: View {
             }
             .listStyle(.insetGrouped)
             .clearsFloatingTabBar()
+            .computes(data) { read() }
             .task { await autoBackup.refreshICloudAvailability() }   // so the iCloud reason shows on a fresh launch
             .task { await presentEffortPromptWhenIdle() }
             .alert("How do you want to track effort?", isPresented: $showEffortPrompt) {
@@ -299,7 +318,7 @@ struct TodayTabView: View {
 
             if let session = todaySession {
                 TodaySessionCard(session: session)
-            } else if let next = TodaySessions.next(sessions) {
+            } else if let next = nextSession {
                 Text(TodaySessions.nextLine(next))
                     .font(.subheadline)
                     .fontWeight(.semibold)

@@ -1,12 +1,14 @@
 import SwiftUI
 import SwiftData
+import Combine
 
 /// Root router for the app.
 /// MainTabView is always the root.
 /// If no sessions exist yet, we automatically show onboarding as a sheet.
 struct ContentView: View {
     @Environment(\.modelContext) private var modelContext
-    @Query(sort: \Session.date, order: .forward) private var sessions: [Session]
+    /// Only whether there is any session: counted, not fetched, on appear and after a save.
+    @State private var hasNoSessions = false
     @Environment(\.scenePhase) private var scenePhase
     @State private var showFirstRunOnboarding = false
     @StateObject private var seedGuard = SeedBackupGuard()
@@ -54,7 +56,8 @@ struct ContentView: View {
                 ScheduledBlockService.activateIfDue(context: modelContext)
 
                 // First launch behavior: if there are no sessions yet, show onboarding
-                if sessions.isEmpty && !RestoreActivity.inProgress {
+                countSessions()
+                if hasNoSessions && !RestoreActivity.inProgress {
                     showFirstRunOnboarding = true
                 }
 
@@ -72,7 +75,8 @@ struct ContentView: View {
             }
             // Data arriving (a restore on a new phone rebuilds this view while the store is still empty) ends first-run:
             // the welcome sheet must not sit on top of the restored program.
-            .onChange(of: sessions.isEmpty) { empty in
+            .onReceive(DataChanges.shared.changed) { countSessions() }
+            .onChange(of: hasNoSessions) { empty in
                 if !empty { showFirstRunOnboarding = false }
             }
             // "Set up your program" on Today (no program exists) brings the sheet back.
@@ -80,6 +84,13 @@ struct ContentView: View {
             .onChange(of: showFirstRunOnboarding) { showing in
                 if !showing { requestHealthKitAccessIfNeeded() }
             }
+    }
+
+    private func sessionCount() -> Int { (try? modelContext.fetchCount(FetchDescriptor<Session>())) ?? 0 }
+
+    private func countSessions() {
+        let empty = sessionCount() == 0
+        if hasNoSessions != empty { hasNoSessions = empty }
     }
 
     /// App open: what Health did not have yet when a recent session was completed.
@@ -99,7 +110,7 @@ struct ContentView: View {
             // Let sheet transitions settle before probing for presented controllers.
             try? await Task.sleep(nanoseconds: 700_000_000)
             await HealthKitAuthorizationCoordinator.shared.attemptIfNeeded(
-                onboardingComplete: !showFirstRunOnboarding && !sessions.isEmpty,
+                onboardingComplete: !showFirstRunOnboarding && sessionCount() > 0,
                 isNothingPresented: { PresentationProbe.nothingPresented() }
             )
         }
