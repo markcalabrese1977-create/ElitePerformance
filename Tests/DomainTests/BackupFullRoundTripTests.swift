@@ -8403,3 +8403,140 @@ final class BackfillCleanFlagTests: XCTestCase {
         XCTAssertEqual(BackfillCleanFlags().loadEverWritten, BackfillCleanFlags().build)
     }
 }
+
+/// Round 3: the automatic backup is exported off the main thread, with background time asked for.
+@MainActor
+final class BackgroundBackupTests: XCTestCase {
+    private var sandbox: DefaultsSandbox!
+    private var dir: URL!
+
+    override func setUp() {
+        super.setUp()
+        sandbox = DefaultsSandbox()
+        DataSentinelStore.overrideDefaults = UserDefaults(suiteName: "ep.sentinel.suite.\(UUID().uuidString)")
+        dir = FileManager.default.temporaryDirectory.appendingPathComponent("ep_bg_\(UUID().uuidString)", isDirectory: true)
+    }
+    override func tearDown() {
+        DataSentinelStore.overrideDefaults = nil
+        try? FileManager.default.removeItem(at: dir)
+        sandbox.restore()
+        super.tearDown()
+    }
+
+    private final class Seen: @unchecked Sendable {
+        private let lock = NSLock()
+        private var list: [String] = []
+        func add(_ s: String) { lock.lock(); list.append(s); lock.unlock() }
+        var all: [String] { lock.lock(); defer { lock.unlock() }; return list }
+    }
+    private let morning = Date(timeIntervalSince1970: 1_800_000_000)
+    private func freshStatus() -> AutoBackupStatusStore {
+        AutoBackupStatusStore(defaults: UserDefaults(suiteName: "ep.bg.test.\(UUID().uuidString)")!)
+    }
+    /// A store in a FILE, as the app's is: the export reads a copy of the file.
+    private func populated() throws -> ModelContainer {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ep_bgstore_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        let c = try ModelContainer(for: AppSchema.makeSchema(),
+            configurations: ModelConfiguration(url: folder.appendingPathComponent("s.store"), cloudKitDatabase: .none))
+        try PopulatedStoreBuilder.build(in: ModelContext(c))
+        return c
+    }
+    private func service(_ status: AutoBackupStatusStore, seen: Seen) -> AutoBackupService {
+        let d = dir!, at = morning
+        return AutoBackupService(status: status, resolveDestination: { .local(d) }, now: { at }, currentCommit: { "abc" }, log: { _ in },
+            beginBackgroundTime: {
+                seen.add("begin")
+                return { seen.add("end with \(AutoBackupEngine.list(in: d).count) file(s)") }
+            },
+            exporter: { container in
+                seen.add(Thread.isMainThread ? "export on main" : "export off main")
+                return try AutoBackupService.makeExport(container: container)
+            })
+    }
+    private func waitUntil(_ what: String, _ done: () -> Bool) {
+        let deadline = Date().addingTimeInterval(10)
+        while !done() && Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.02)) }
+        XCTAssertTrue(done(), "waited for \(what)")
+    }
+
+    func test_finishingASession_returnsBeforeTheExport_whichRunsOffTheMainThread_insideBackgroundTime() throws {
+        let c = try populated()
+        let seen = Seen()
+        let svc = service(freshStatus(), seen: seen)
+        svc.sessionCompleted(container: c)
+        XCTAssertEqual(seen.all, ["begin"], "time is asked for at once; nothing has been exported yet")
+        waitUntil("the end") { seen.all.count == 3 }
+        XCTAssertEqual(seen.all, ["begin", "export off main", "end with 1 file(s)"])
+    }
+
+    func test_everyTrigger_exportsOffTheMainThread_andGivesTheTimeBack() async throws {
+        let c = try populated()
+        for name in ["manual", "beforeMesoSeed", "buildChanged"] {
+            let seen = Seen()
+            let svc = service(freshStatus(), seen: seen)
+            switch name {
+            case "manual": _ = try await svc.backUpNow(container: c).get()
+            case "beforeMesoSeed": _ = try await svc.backUpBeforeMesoSeed(container: c).get()
+            default: _ = try await svc.backUpIfBuildChanged(container: c).get()
+            }
+            XCTAssertEqual(Array(seen.all.prefix(2)), ["begin", "export off main"], name)
+            XCTAssertEqual(seen.all.count, 3, name)
+            XCTAssertTrue(seen.all.last?.hasPrefix("end") == true, name)
+        }
+    }
+
+    /// Data deleted while the backup is being made: the backup holds the store as it was, and nothing crashes.
+    func test_deletingWhileTheExportRuns_leavesTheBackupWhole() async throws {
+        let c = try populated()
+        let ctx = c.mainContext
+        for i in 0..<300 {
+            let item = SessionItem(order: 1, exerciseId: "bench_press", targetReps: 8, targetSets: 3, targetRIR: 2, suggestedLoad: 100)
+            ctx.insert(Session(date: morning.addingTimeInterval(Double(i) * 86_400), status: .planned, weekIndex: 1, dayLabel: "D\(i)", items: [item]))
+        }
+        try ctx.save()
+        let before = try ctx.fetchCount(FetchDescriptor<Session>())
+        let svc = service(freshStatus(), seen: Seen())
+        let backup = Task { @MainActor in await svc.backUpNow(container: c) }
+        var finished = false
+        Task { @MainActor in _ = await backup.value; finished = true }
+        try await Task.sleep(nanoseconds: 30_000_000)
+        while !finished {
+            if let s = try ctx.fetch(FetchDescriptor<Session>(sortBy: [SortDescriptor(\.date, order: .reverse)])).first { ctx.delete(s); try ctx.save() }
+            try await Task.sleep(nanoseconds: 2_000_000)
+        }
+        let file = try await backup.value.get()
+        let held = try BackupContentSummary.of(file: file.url).sessions
+        XCTAssertLessThanOrEqual(held, before)
+        XCTAssertGreaterThan(held, 0)
+        XCTAssertLessThan(try ctx.fetchCount(FetchDescriptor<Session>()), before, "data really was deleted meanwhile")
+    }
+
+    func test_theSnapshot_holdsWhatIsSaved_andLeavesNoCopyBehind() throws {
+        let c = try populated()
+        func scratch() -> Set<String> {
+            let tmp = FileManager.default.temporaryDirectory
+            return Set((try? FileManager.default.contentsOfDirectory(atPath: tmp.path))?.filter { $0.hasPrefix("ep_auto_") } ?? [])
+        }
+        let before = scratch()
+        let pending = try AutoBackupService.makeExport(container: c)
+        let made = try XCTUnwrap(pending.directory)
+        XCTAssertEqual(scratch().subtracting(before), [made.lastPathComponent], "only the export's own folder is left")
+        XCTAssertEqual(pending.live.verifiedCounts, try BackupContentSummary.of(store: ModelContext(c)).verifiedCounts)
+        try FileManager.default.removeItem(at: made)
+    }
+
+    func test_theBackgroundExport_isByteForByteTheForegroundOne() async throws {
+        let c = try populated()
+        let metadata = BackupMetadataDTO.current()
+        let onMain = try BackupSnapshotExporter.exportInternal(modelContext: ModelContext(c), purpose: "bytes", metadata: metadata)
+        defer { onMain.remove() }
+        let file = try await service(freshStatus(), seen: Seen()).backUpNow(container: c).get()
+        func lines(_ url: URL) throws -> [String] {
+            try String(contentsOf: url, encoding: .utf8).components(separatedBy: "\n").filter { !$0.contains("\"exportedAt\"") }
+        }
+        XCTAssertEqual(try lines(file.url), try lines(onMain.url))
+        XCTAssertGreaterThan(try lines(onMain.url).count, 100)
+    }
+}

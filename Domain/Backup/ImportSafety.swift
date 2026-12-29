@@ -4,7 +4,7 @@ import Combine
 import CryptoKit
 
 /// What a backup (a file, or the live store) holds, for the import confirmation and for verifying a pre-import snapshot.
-struct BackupContentSummary: Equatable {
+nonisolated struct BackupContentSummary: Equatable {
     var exportedAt: Date?
     var sessions: Int
     var completedSessions: Int
@@ -41,9 +41,9 @@ struct BackupContentSummary: Equatable {
         let completed = snap.sessions.filter { $0.statusRaw == SessionStatus.completed.rawValue }
         return BackupContentSummary(
             exportedAt: snap.exportedAt, sessions: snap.sessions.count, completedSessions: completed.count,
-            lastCompletedDate: completed.filter(\.isPerformed).map(\.date).max(), sessionHistory: snap.sessionHistory.count,
+            lastCompletedDate: completed.filter { $0.isPerformed }.map(\.date).max(), sessionHistory: snap.sessionHistory.count,
             customExercises: snap.customExercises?.count ?? 0, mesoBlocks: snap.mesoBlocks.count,
-            lastCompletedSessionId: completed.filter(\.isPerformed).max(by: { $0.date < $1.date })?.id,
+            lastCompletedSessionId: completed.filter { $0.isPerformed }.max(by: { $0.date < $1.date })?.id,
             completedSessionIds: Set(completed.compactMap(\.id)),
             buildIdentity: snap.metadata?.summaryText,
             fileSchemaVersion: snap.metadata?.schemaVersion ?? (snap.version > 1 ? snap.version : nil))
@@ -54,17 +54,17 @@ struct BackupContentSummary: Equatable {
         let completed = sessions.filter { $0.status == .completed }
         return BackupContentSummary(
             exportedAt: nil, sessions: sessions.count, completedSessions: completed.count,
-            lastCompletedDate: completed.filter(\.isPerformed).map(\.date).max(),
+            lastCompletedDate: completed.filter { $0.isPerformed }.map(\.date).max(),
             sessionHistory: try context.fetchCount(FetchDescriptor<SessionHistory>()),
             customExercises: try context.fetchCount(FetchDescriptor<CustomExercise>()),
             mesoBlocks: try context.fetchCount(FetchDescriptor<MesoBlock>()),
-            lastCompletedSessionId: completed.filter(\.isPerformed).max(by: { $0.date < $1.date })?.id)
+            lastCompletedSessionId: completed.filter { $0.isPerformed }.max(by: { $0.date < $1.date })?.id)
     }
 }
 
 extension SessionBackupDTO {
     /// The same test as `Session.isPerformed`, on a backup file's session.
-    var isPerformed: Bool { statusRaw == SessionStatus.completed.rawValue && items.contains { $0.actualReps.contains { $0 > 0 } } }
+    nonisolated var isPerformed: Bool { statusRaw == SessionStatus.completed.rawValue && items.contains { $0.actualReps.contains { $0 > 0 } } }
 }
 
 struct PreImportSnapshot: Equatable {

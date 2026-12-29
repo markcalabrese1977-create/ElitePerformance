@@ -173,7 +173,7 @@ final class Session {
     /// Completed with at least one logged set: the ONE test for counting sessions and for comparing with an earlier one. A session
     /// completed with every set skipped (stored by earlier versions; Finish skips it now) is history, not a workout.
     /// `SessionRecord.isPerformed` (analytics) and `SessionBackupDTO.isPerformed` (a backup file) are the same test.
-    var isPerformed: Bool { status == .completed && hasLoggedSet }
+    nonisolated var isPerformed: Bool { status == .completed && hasLoggedSet }
 
     /// The reasons as the enum, in stored order. An unknown raw value (a reason written by a newer build) is ignored here and kept in `readinessReasonsRaw`,
     /// so it never crashes a read, fails a restore, or is lost on the next export.
