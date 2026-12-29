@@ -12,7 +12,7 @@ struct AnalyticsView: View {
     @State private var showUnmapped = false
     @State private var showCustomMuscles = false
 
-    private struct AnalyticsData {
+    struct AnalyticsData {
         let total: Int
         let completed: Int
         let loggedEntries: Int
@@ -58,25 +58,43 @@ struct AnalyticsView: View {
         }
     }
 
-    private func read() -> AnalyticsData {
-        RecomputeCounter.count("analytics", context)
-        let sessions = (try? context.fetch(FetchDescriptor<Session>(sortBy: [SortDescriptor(\Session.date, order: .reverse)]))) ?? []
+    private func read() -> AnalyticsData { Self.current(in: context, unit: unit, mesoCutoff: mesoCutoff) }
+
+    /// The computed rows and volume, kept for the store between appearances of this screen and computed again only when something
+    /// they are computed from has changed.
+    static func current(in context: ModelContext, unit: LoadUnit, mesoCutoff: Date) -> AnalyticsData {
+        _ = ExerciseCatalog.all      // notices a change to the custom exercises, which `mergeCount` then shows
+        let key = AnalyticsCache.Key(generation: DataChanges.shared.generation, unit: unit, mesoCutoff: mesoCutoff,
+                                     day: Calendar.current.startOfDay(for: Date()), catalog: ExerciseCatalog.mergeCount)
+        return AnalyticsCache.value(for: context.container, key: key) {
+            RecomputeCounter.count("analytics", context)
+            return compute(in: context, unit: unit, mesoCutoff: mesoCutoff)
+        }
+    }
+
+    static func compute(in context: ModelContext, unit: LoadUnit, mesoCutoff: Date) -> AnalyticsData {
+        // Every item in one query, held while the numbers are computed: otherwise each session's items are queried on their own.
+        let everyItem = (try? context.fetch(FetchDescriptor<SessionItem>())) ?? []
+        defer { withExtendedLifetime(everyItem) {} }
+        var newestFirst = FetchDescriptor<Session>(sortBy: [SortDescriptor(\Session.date, order: .reverse)])
+        newestFirst.relationshipKeyPathsForPrefetching = [\Session.items]
+        let sessions = (try? context.fetch(newestFirst)) ?? []
         let profile = (try? context.fetch(FetchDescriptor<UserProfile>()))?.first
         let customs = (try? context.fetch(FetchDescriptor<CustomExercise>())) ?? []
         let engine = AnalyticsEngine(sessions: sessions, customExercises: customs, bodyWeight: profile?.bodyWeight)
         let mesoSessions = sessions.filter { $0.date >= mesoCutoff }
-        let recent = sessions.filter { $0.isPerformed && $0.date >= cutoff(lastDays: 30) }
+        let recent = sessions.filter { $0.isPerformed && $0.date >= cutoff(lastDays: 30, mesoCutoff: mesoCutoff) }
         return AnalyticsData(total: mesoSessions.count,
-                             completed: Self.performedCount(sessions, since: mesoCutoff),
+                             completed: performedCount(sessions, since: mesoCutoff),
                              loggedEntries: computeLoggedExerciseEntryCount(from: mesoSessions),
-                             completed7: Self.performedCount(sessions, since: cutoff(lastDays: 7)),
-                             completed30: Self.performedCount(sessions, since: cutoff(lastDays: 30)),
-                             top: buildRows(from: recent, limit: 12, bodyWeight: profile?.bodyWeight),
-                             all: buildRows(from: sessions.filter(\.isPerformed), limit: 200, bodyWeight: profile?.bodyWeight),
+                             completed7: performedCount(sessions, since: cutoff(lastDays: 7, mesoCutoff: mesoCutoff)),
+                             completed30: performedCount(sessions, since: cutoff(lastDays: 30, mesoCutoff: mesoCutoff)),
+                             top: buildRows(from: recent, limit: 12, bodyWeight: profile?.bodyWeight, unit: unit),
+                             all: buildRows(from: sessions.filter(\.isPerformed), limit: 200, bodyWeight: profile?.bodyWeight, unit: unit),
                              volume: engine.muscleVolume(customs: customs, profile: profile))
     }
 
-    private func cutoff(lastDays days: Int) -> Date {
+    private static func cutoff(lastDays days: Int, mesoCutoff: Date) -> Date {
         let cal = Calendar.current
         let daysCutoff = cal.date(byAdding: .day, value: -days, to: Date()) ?? Date()
         return max(cal.startOfDay(for: daysCutoff), mesoCutoff)
@@ -163,7 +181,7 @@ struct AnalyticsView: View {
         sessions.filter { $0.isPerformed && $0.date >= cutoff }.count
     }
 
-    private func computeLoggedExerciseEntryCount(from sessions: [Session]) -> Int {
+    private static func computeLoggedExerciseEntryCount(from sessions: [Session]) -> Int {
         var count = 0
         for s in sessions {
             for item in s.items {
@@ -175,7 +193,7 @@ struct AnalyticsView: View {
         return count
     }
 
-    private func buildRows(from sessions: [Session], limit: Int, bodyWeight: Double?) -> [TopExerciseRow] {
+    private static func buildRows(from sessions: [Session], limit: Int, bodyWeight: Double?, unit: LoadUnit) -> [TopExerciseRow] {
         var map: [String: Accum] = [:]
 
         for s in sessions {
@@ -207,12 +225,16 @@ struct AnalyticsView: View {
                 estimatedVolumeK: LoadFormatter(unit: unit).volumeK(a.volume)
             )
         }
-        .sorted {
-            if $0.loggedEntries != $1.loggedEntries { return $0.loggedEntries > $1.loggedEntries }
-            return $0.estimatedVolumeK > $1.estimatedVolumeK
-        }
+        .sorted(by: Self.listedBefore)
 
         return rows.count > limit ? Array(rows.prefix(limit)) : rows
+    }
+
+    /// Most logged entries first, then most volume. Ties go by name (and id), so they do not move from one computation to the next.
+    nonisolated static func listedBefore(_ a: TopExerciseRow, _ b: TopExerciseRow) -> Bool {
+        if a.loggedEntries != b.loggedEntries { return a.loggedEntries > b.loggedEntries }
+        if a.estimatedVolumeK != b.estimatedVolumeK { return a.estimatedVolumeK > b.estimatedVolumeK }
+        return (a.exerciseName, a.exerciseId) < (b.exerciseName, b.exerciseId)
     }
 
     // MARK: - Models
@@ -254,6 +276,20 @@ struct AnalyticsView: View {
     }
 }
 
+
+/// `AnalyticsView`'s computed data by store, with what it was computed from.
+@MainActor enum AnalyticsCache {
+    struct Key: Equatable { let generation: Int; let unit: LoadUnit; let mesoCutoff: Date; let day: Date; let catalog: Int }
+    private final class Entry { let key: Key; let data: AnalyticsView.AnalyticsData; init(_ key: Key, _ data: AnalyticsView.AnalyticsData) { self.key = key; self.data = data } }
+    private static let kept = NSMapTable<ModelContainer, Entry>.weakToStrongObjects()
+
+    static func value(for container: ModelContainer, key: Key, compute: () -> AnalyticsView.AnalyticsData) -> AnalyticsView.AnalyticsData {
+        if let entry = kept.object(forKey: container), entry.key == key { return entry.data }
+        let data = compute()
+        kept.setObject(Entry(key, data), forKey: container)
+        return data
+    }
+}
 
 // MARK: - Weekly sets per muscle
 

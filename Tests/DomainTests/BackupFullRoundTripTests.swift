@@ -1184,6 +1184,102 @@ final class AutoBackupTests: XCTestCase {
         XCTAssertFalse(service(status, now: later.addingTimeInterval(600)).foregrounded(container: c))
     }
 
+    /// A destination that cannot be written: a plain file stands where the folder should be.
+    private func blockedDestination() throws -> URL {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("ep_blocked_\(UUID().uuidString)")
+        try Data("not a folder".utf8).write(to: url)
+        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+        return url
+    }
+
+    @MainActor
+    private func waitUntil(_ what: String, timeout: TimeInterval = 10, _ done: () -> Bool) {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !done() && Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.02)) }
+        XCTAssertTrue(done(), "waited for \(what)")
+    }
+
+    @MainActor
+    func test_trigger3_aFailedDailyExport_isRetriedTheSameDay() throws {
+        let (c, _) = try populated()
+        let status = freshStatus()
+        let morning = t(0)
+        let failing = service(status, destination: .local(try blockedDestination()), now: morning)
+        XCTAssertTrue(failing.foregrounded(container: c))
+        waitUntil("the failure") { failing.lastError != nil && !failing.isRunning }
+        XCTAssertNil(status.lastSuccess)
+        XCTAssertNil(status.lastForegroundDay, "a failed export does not mark the day")
+        let next = service(status, now: morning.addingTimeInterval(600))
+        XCTAssertTrue(next.foregrounded(container: c), "tried again at the next foreground")
+        try waitForBackups(1)
+        waitUntil("the mark") { status.lastForegroundDay != nil }
+    }
+
+    @MainActor
+    func test_trigger3_aSuccessfulDailyExport_marksTheDayOnlyAfterward_andIsNotRepeated() throws {
+        let (c, _) = try populated()
+        let status = freshStatus()
+        let morning = t(0)
+        let svc = service(status, now: morning)
+        XCTAssertTrue(svc.foregrounded(container: c))
+        XCTAssertNil(status.lastForegroundDay, "nothing is written yet: an app cut off here tries again")
+        XCTAssertFalse(svc.foregrounded(container: c), "a second foreground while it is being written starts no other")
+        waitUntil("the mark") { status.lastForegroundDay == AutoBackupStatusStore.dayString(morning) }
+        XCTAssertEqual(status.lastSuccess, morning)
+        XCTAssertFalse(service(status, now: morning.addingTimeInterval(600)).foregrounded(container: c))
+        XCTAssertEqual(AutoBackupEngine.list(in: dir).count, 1)
+    }
+
+    /// Nothing was exported, so nothing is marked: once the last success passes 24h, later the same day, the backup is made.
+    @MainActor
+    func test_trigger3_aForegroundSkippedForARecentBackup_doesNotMarkTheDay() throws {
+        let (c, _) = try populated()
+        let status = freshStatus()
+        status.lastSuccess = t(0).addingTimeInterval(-23 * 3600)
+        XCTAssertFalse(service(status, now: t(0)).foregrounded(container: c))
+        XCTAssertNil(status.lastForegroundDay)
+        XCTAssertTrue(service(status, now: t(0).addingTimeInterval(2 * 3600)).foregrounded(container: c))
+        try waitForBackups(1)
+        waitUntil("the mark") { status.lastForegroundDay != nil }
+    }
+
+    func test_leftoverExports_onlyTheNamedPurposesOwnDirectoriesAreRemoved() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("ep_sweeproot_\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        func folder(_ name: String, holding files: [String] = ["ElitePerformance_Backup_v1_x.json"]) throws -> URL {
+            let url = root.appendingPathComponent(name, isDirectory: true)
+            try fm.createDirectory(at: url, withIntermediateDirectories: true)
+            for f in files { try Data("{}".utf8).write(to: url.appendingPathComponent(f)) }
+            return url
+        }
+        let leftovers = [try folder("ep_auto_\(UUID().uuidString)"),
+                         try folder("ep_auto_\(UUID().uuidString)", holding: [".dat.nosync0001"]),       // cut off mid-write
+                         try folder("ep_auto_\(UUID().uuidString)", holding: [])]
+        let others = [try folder("ep_snapshot_\(UUID().uuidString)"), try folder("ep_auto_keep"), try folder("Exports"),
+                      try folder("ep_auto_\(UUID().uuidString)", holding: ["ElitePerformance_Backup_v1_x.json", "other.json"])]
+        let file = root.appendingPathComponent("ep_auto_\(UUID().uuidString)")
+        try Data("a file, not a folder".utf8).write(to: file)
+
+        BackupSnapshotExporter.removeLeftoverExports(purpose: "auto", in: root)
+
+        for url in leftovers { XCTAssertFalse(fm.fileExists(atPath: url.path), "removed: \(url.lastPathComponent)") }
+        for url in others + [file] { XCTAssertTrue(fm.fileExists(atPath: url.path), "kept: \(url.lastPathComponent)") }
+    }
+
+    /// The leftover is a real automatic export that was never placed: the app was cut off between the two.
+    @MainActor
+    func test_launch_removesAnInterruptedAutomaticExport() throws {
+        let (c, _) = try populated()
+        let pending = try service(freshStatus()).export(container: c)
+        let leftover = try XCTUnwrap(pending.directory)
+        addTeardownBlock { try? FileManager.default.removeItem(at: leftover) }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: pending.temp.path))
+        let gate = StartupGate(directory: dir, sentinel: DataSentinelStore(), backupFirst: nil, legacyFinder: nil, runBackfills: { _ in })
+        gate.begin(container: c)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: leftover.path))
+    }
+
     @MainActor
     private func spin(_ g: StartupGate, timeout: TimeInterval = 10) {
         let deadline = Date().addingTimeInterval(timeout)

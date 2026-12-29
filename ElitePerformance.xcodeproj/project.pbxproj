@@ -81,6 +81,7 @@
 		D5F1E1022FC5000100AA0001 /* FlexibleOrderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5F1E1012FC5000100AA0001 /* FlexibleOrderTests.swift */; };
 		D5F1E2022FC5000100AA0001 /* DraftInputTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5F1E2012FC5000100AA0001 /* DraftInputTests.swift */; };
 		D5F1E2222FC5000100AA0009 /* PerformanceGuardTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5F1E2212FC5000100AA0009 /* PerformanceGuardTests.swift */; };
+		D5F1E2422FC5000100AA0011 /* PerformanceRound2Tests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5F1E2412FC5000100AA0011 /* PerformanceRound2Tests.swift */; };
 		D5AA0B042F99900700AA0001 /* CarryForwardAuditTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5AA0B032F99900700AA0001 /* CarryForwardAuditTests.swift */; };
 		D5B8A4FD2ECA189800B2A8E8 /* ProgramPlanView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5B8A4FC2ECA189600B2A8E8 /* ProgramPlanView.swift */; };
 		D5B8A4FF2ECA3F8E00B2A8E8 /* ProgramStyle.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5B8A4FE2ECA3F8D00B2A8E8 /* ProgramStyle.swift */; };
@@ -242,6 +243,7 @@
 		D5F1E1012FC5000100AA0001 /* FlexibleOrderTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FlexibleOrderTests.swift; sourceTree = "<group>"; };
 		D5F1E2012FC5000100AA0001 /* DraftInputTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DraftInputTests.swift; sourceTree = "<group>"; };
 		D5F1E2212FC5000100AA0009 /* PerformanceGuardTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerformanceGuardTests.swift; sourceTree = "<group>"; };
+		D5F1E2412FC5000100AA0011 /* PerformanceRound2Tests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerformanceRound2Tests.swift; sourceTree = "<group>"; };
 		D5AA0B032F99900700AA0001 /* CarryForwardAuditTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CarryForwardAuditTests.swift; sourceTree = "<group>"; };
 		D5B8A4FC2ECA189600B2A8E8 /* ProgramPlanView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProgramPlanView.swift; sourceTree = "<group>"; };
 		D5B8A4FE2ECA3F8D00B2A8E8 /* ProgramStyle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProgramStyle.swift; sourceTree = "<group>"; };
@@ -658,6 +660,7 @@
 				D5F1E1012FC5000100AA0001 /* FlexibleOrderTests.swift */,
 				D5F1E2012FC5000100AA0001 /* DraftInputTests.swift */,
 				D5F1E2212FC5000100AA0009 /* PerformanceGuardTests.swift */,
+				D5F1E2412FC5000100AA0011 /* PerformanceRound2Tests.swift */,
 				D5AA0B032F99900700AA0001 /* CarryForwardAuditTests.swift */,
 				D5AA000A2F99900A00AA000A /* E1RMFloorCapTests.swift */,
 				D5AA00012F99900100AA0001 /* PerLetterTargetSelectionTests.swift */,
@@ -984,6 +987,7 @@
 				D5F1E1022FC5000100AA0001 /* FlexibleOrderTests.swift in Sources */,
 				D5F1E2022FC5000100AA0001 /* DraftInputTests.swift in Sources */,
 				D5F1E2222FC5000100AA0009 /* PerformanceGuardTests.swift in Sources */,
+				D5F1E2422FC5000100AA0011 /* PerformanceRound2Tests.swift in Sources */,
 				D5AA0B042F99900700AA0001 /* CarryForwardAuditTests.swift in Sources */,
 				D5AA00092F99900900AA0009 /* E1RMFloorCapTests.swift in Sources */,
 				D5AA00022F99900200AA0002 /* PerLetterTargetSelectionTests.swift in Sources */,

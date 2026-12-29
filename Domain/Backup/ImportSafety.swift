@@ -739,6 +739,7 @@ final class StartupGate: ObservableObject {
     /// Called where the app used to run its backfills. With an interrupted-import marker it holds them back and raises the prompt.
     func begin(container: ModelContainer) {
         self.container = container
+        BackupSnapshotExporter.removeLeftoverExports(purpose: "auto")    // before this launch's first export
         guard let marker = InterruptedImportMarker.read(in: directory) else { proceed(container); return }
         // A kill after the importer's one commit but before the marker was cleared leaves a marker for an import that DID complete. When the
         // marker knows what the store should hold and the store holds exactly that, finish silently (the projections, the completion flags,
