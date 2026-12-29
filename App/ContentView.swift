@@ -50,7 +50,7 @@ struct ContentView: View {
                 }
             }
             .onAppear {
-                SyncFieldBackfillService.runIfNeeded(in: modelContext)
+                BackfillCleanFlags().runUnlessClean(\.syncFields) { SyncFieldBackfillService.runIfNeeded(in: modelContext) }
                 AppStateBridge.importFromUserDefaultsIfNeeded(in: modelContext)
                 AppStateBridge.restoreUserDefaultsFromAppStateIfAvailable(in: modelContext)
                 // A block scheduled ahead starts on its start day (no-op when none is due).

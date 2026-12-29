@@ -8275,3 +8275,293 @@ extension BackupFullRoundTripTests {
         XCTAssertTrue(try states(restored).allSatisfy { $0 == "nil nil" })
     }
 }
+
+/// Round 3: the two repairs with no current source are left out once they have found nothing, until a restore, an import or
+/// a new build.
+@MainActor
+final class BackfillCleanFlagTests: XCTestCase {
+    private var sandbox: DefaultsSandbox!
+    private var suite: UserDefaults!
+    private var dir: URL!
+
+    override func setUp() {
+        super.setUp()
+        sandbox = DefaultsSandbox()
+        suite = UserDefaults(suiteName: "ep.clean.test.\(UUID().uuidString)")!
+        dir = FileManager.default.temporaryDirectory.appendingPathComponent("ep_clean_\(UUID().uuidString)", isDirectory: true)
+    }
+    override func tearDown() {
+        BackfillLog.lineSink = nil
+        try? FileManager.default.removeItem(at: dir)
+        sandbox.restore()
+        super.tearDown()
+    }
+
+    private func flags(build: String = "1") -> BackfillCleanFlags { BackfillCleanFlags(defaults: suite, build: build) }
+
+    private func populated() throws -> ModelContainer {
+        let c = try BackupTestSupport.makeContainer()
+        try PopulatedStoreBuilder.build(in: ModelContext(c))
+        launch(c, nil)                                      // every repair done, nothing flagged
+        SyncFieldBackfillService.runIfNeeded(in: ModelContext(c))
+        return c
+    }
+    private func launch(_ c: ModelContainer, _ flags: BackfillCleanFlags?) {
+        StartupBackfills.run(using: c, clean: flags)
+    }
+    /// What an older build left: an item without the reading, and one without its identifier.
+    private func makeDirty(_ c: ModelContainer) throws {
+        let ctx = ModelContext(c)
+        let items = try ctx.fetch(FetchDescriptor<SessionItem>())
+        items[0].loadEverWritten = nil
+        items[0].id = nil
+        try ctx.save()
+    }
+    private func missing(_ c: ModelContainer) throws -> (loadReading: Int, identifier: Int) {
+        let items = try ModelContext(c).fetch(FetchDescriptor<SessionItem>())
+        return (items.filter { $0.loadEverWritten == nil }.count, items.filter { $0.id == nil }.count)
+    }
+    private func openApp(_ c: ModelContainer, _ flags: BackfillCleanFlags) {
+        launch(c, flags)
+        let ctx = ModelContext(c)
+        flags.runUnlessClean(\.syncFields) { SyncFieldBackfillService.runIfNeeded(in: ctx) }
+    }
+
+    func test_aCleanRepair_isNotRunAgain() throws {
+        let c = try populated()
+        openApp(c, flags())
+        XCTAssertEqual(flags().loadEverWritten, "1")
+        XCTAssertEqual(flags().syncFields, "1")
+        try makeDirty(c)                                    // no current code does this; it shows whether the repair ran
+        var lines: [String] = []
+        BackfillLog.lineSink = { lines.append($0) }
+        openApp(c, flags())
+        XCTAssertEqual(try missing(c).loadReading, 1)
+        XCTAssertEqual(try missing(c).identifier, 1)
+        XCTAssertEqual(lines.filter { $0.contains("LoadEverWrittenBackfill: not run") }.count, 1, "\(lines)")
+        XCTAssertEqual(lines.count, StartupBackfills.registered.count, "still one line each")
+    }
+
+    func test_aStoreThatNeedsTheRepair_getsIt_andIsFlaggedOnlyOnceItFindsNothing() throws {
+        let c = try populated()
+        try makeDirty(c)
+        openApp(c, flags())
+        XCTAssertEqual(try missing(c).loadReading, 0)
+        XCTAssertEqual(try missing(c).identifier, 0)
+        XCTAssertNil(flags().loadEverWritten, "it changed a row: not flagged yet")
+        XCTAssertNil(flags().syncFields)
+        openApp(c, flags())
+        XCTAssertEqual(flags().loadEverWritten, "1")
+        XCTAssertEqual(flags().syncFields, "1")
+    }
+
+    func test_aNewBuild_runsThemOnceMore() throws {
+        let c = try populated()
+        openApp(c, flags())
+        try makeDirty(c)
+        openApp(c, flags(build: "2"))
+        XCTAssertEqual(try missing(c).loadReading, 0)
+        XCTAssertEqual(try missing(c).identifier, 0)
+        openApp(c, flags(build: "2"))
+        XCTAssertEqual(flags(build: "2").loadEverWritten, "2")
+        try makeDirty(c)
+        openApp(c, flags(build: "2"))
+        XCTAssertEqual(try missing(c).loadReading, 1, "once more, not every time")
+    }
+
+    /// Settings' import, "Restore from a backup", the launch gate and the older-store move all go through this one call.
+    func test_aRestoreOrImport_runsThemOnceMore() throws {
+        let c = try populated()
+        openApp(c, flags())
+        let export = try BackupSnapshotExporter.exportInternal(modelContext: ModelContext(c), purpose: "cleantest")
+        defer { export.remove() }
+        try BackupRestoreCoordinator.restore(from: export.url, container: c, snapshotDirectory: dir,
+                                             sentinel: DataSentinelStore(defaults: suite), defaults: suite)
+        XCTAssertNil(flags().loadEverWritten)
+        XCTAssertNil(flags().syncFields)
+        try makeDirty(c)
+        openApp(c, flags())
+        XCTAssertEqual(try missing(c).loadReading, 0)
+        XCTAssertEqual(try missing(c).identifier, 0)
+    }
+
+    /// A restore the app was killed in the middle of is finished at the next launch, which clears the flags as well.
+    func test_finishingAnInterruptedRestore_runsThemOnceMore() throws {
+        let c = try populated()
+        openApp(c, flags())
+        try RestoreSideEffects.finish(in: ModelContext(c), defaults: suite)
+        XCTAssertNil(flags().loadEverWritten)
+        XCTAssertNil(flags().syncFields)
+    }
+
+    /// The launch the app really makes passes the flags.
+    func test_theLaunchGate_usesTheFlags() throws {
+        let c = try populated()
+        BackfillCleanFlags().loadEverWritten = nil
+        let gate = StartupGate(directory: dir, sentinel: DataSentinelStore(defaults: suite), backupFirst: nil, legacyFinder: nil)
+        gate.begin(container: c)
+        XCTAssertEqual(BackfillCleanFlags().loadEverWritten, BackfillCleanFlags().build)
+    }
+}
+
+/// Round 3: the automatic backup is exported off the main thread, with background time asked for, and a failure that
+/// persists is tried at most once an hour.
+@MainActor
+final class BackgroundBackupTests: XCTestCase {
+    private var sandbox: DefaultsSandbox!
+    private var dir: URL!
+
+    override func setUp() {
+        super.setUp()
+        sandbox = DefaultsSandbox()
+        DataSentinelStore.overrideDefaults = UserDefaults(suiteName: "ep.sentinel.suite.\(UUID().uuidString)")
+        dir = FileManager.default.temporaryDirectory.appendingPathComponent("ep_bg_\(UUID().uuidString)", isDirectory: true)
+    }
+    override func tearDown() {
+        DataSentinelStore.overrideDefaults = nil
+        try? FileManager.default.removeItem(at: dir)
+        sandbox.restore()
+        super.tearDown()
+    }
+
+    private final class Seen: @unchecked Sendable {
+        private let lock = NSLock()
+        private var list: [String] = []
+        func add(_ s: String) { lock.lock(); list.append(s); lock.unlock() }
+        var all: [String] { lock.lock(); defer { lock.unlock() }; return list }
+    }
+    private let morning = Date(timeIntervalSince1970: 1_800_000_000)
+    private func freshStatus() -> AutoBackupStatusStore {
+        AutoBackupStatusStore(defaults: UserDefaults(suiteName: "ep.bg.test.\(UUID().uuidString)")!)
+    }
+    /// A store in a FILE, as the app's is: the export reads a copy of the file.
+    private func populated() throws -> ModelContainer {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("ep_bgstore_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        let c = try ModelContainer(for: AppSchema.makeSchema(),
+            configurations: ModelConfiguration(url: folder.appendingPathComponent("s.store"), cloudKitDatabase: .none))
+        try PopulatedStoreBuilder.build(in: ModelContext(c))
+        return c
+    }
+    private func service(_ status: AutoBackupStatusStore, seen: Seen, now: Date? = nil, fails: Bool = false) -> AutoBackupService {
+        let d = dir!, at = now ?? morning
+        return AutoBackupService(status: status, resolveDestination: { .local(d) }, now: { at }, currentCommit: { "abc" }, log: { _ in },
+            beginBackgroundTime: {
+                seen.add("begin")
+                return { seen.add("end with \(AutoBackupEngine.list(in: d).count) file(s)") }
+            },
+            exporter: { container in
+                seen.add(Thread.isMainThread ? "export on main" : "export off main")
+                if fails { throw AutoBackupError.verifyFailed("forced") }
+                return try AutoBackupService.makeExport(container: container)
+            })
+    }
+    private func waitUntil(_ what: String, _ done: () -> Bool) {
+        let deadline = Date().addingTimeInterval(10)
+        while !done() && Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.02)) }
+        XCTAssertTrue(done(), "waited for \(what)")
+    }
+
+    func test_finishingASession_returnsBeforeTheExport_whichRunsOffTheMainThread_insideBackgroundTime() throws {
+        let c = try populated()
+        let seen = Seen()
+        let svc = service(freshStatus(), seen: seen)
+        svc.sessionCompleted(container: c)
+        XCTAssertEqual(seen.all, ["begin"], "time is asked for at once; nothing has been exported yet")
+        waitUntil("the end") { seen.all.count == 3 }
+        XCTAssertEqual(seen.all, ["begin", "export off main", "end with 1 file(s)"])
+    }
+
+    func test_everyTrigger_exportsOffTheMainThread_andGivesTheTimeBack() async throws {
+        let c = try populated()
+        for name in ["manual", "beforeMesoSeed", "buildChanged"] {
+            let seen = Seen()
+            let svc = service(freshStatus(), seen: seen)
+            switch name {
+            case "manual": _ = try await svc.backUpNow(container: c).get()
+            case "beforeMesoSeed": _ = try await svc.backUpBeforeMesoSeed(container: c).get()
+            default: _ = try await svc.backUpIfBuildChanged(container: c).get()
+            }
+            XCTAssertEqual(Array(seen.all.prefix(2)), ["begin", "export off main"], name)
+            XCTAssertEqual(seen.all.count, 3, name)
+            XCTAssertTrue(seen.all.last?.hasPrefix("end") == true, name)
+        }
+    }
+
+    /// Data deleted while the backup is being made: the backup holds the store as it was, and nothing crashes.
+    func test_deletingWhileTheExportRuns_leavesTheBackupWhole() async throws {
+        let c = try populated()
+        let ctx = c.mainContext
+        for i in 0..<300 {
+            let item = SessionItem(order: 1, exerciseId: "bench_press", targetReps: 8, targetSets: 3, targetRIR: 2, suggestedLoad: 100)
+            ctx.insert(Session(date: morning.addingTimeInterval(Double(i) * 86_400), status: .planned, weekIndex: 1, dayLabel: "D\(i)", items: [item]))
+        }
+        try ctx.save()
+        let before = try ctx.fetchCount(FetchDescriptor<Session>())
+        let svc = service(freshStatus(), seen: Seen())
+        let backup = Task { @MainActor in await svc.backUpNow(container: c) }
+        var finished = false
+        Task { @MainActor in _ = await backup.value; finished = true }
+        try await Task.sleep(nanoseconds: 30_000_000)
+        while !finished {
+            if let s = try ctx.fetch(FetchDescriptor<Session>(sortBy: [SortDescriptor(\.date, order: .reverse)])).first { ctx.delete(s); try ctx.save() }
+            try await Task.sleep(nanoseconds: 2_000_000)
+        }
+        let file = try await backup.value.get()
+        let held = try BackupContentSummary.of(file: file.url).sessions
+        XCTAssertLessThanOrEqual(held, before)
+        XCTAssertGreaterThan(held, 0)
+        XCTAssertLessThan(try ctx.fetchCount(FetchDescriptor<Session>()), before, "data really was deleted meanwhile")
+    }
+
+    func test_theSnapshot_holdsWhatIsSaved_andLeavesNoCopyBehind() throws {
+        let c = try populated()
+        func scratch() -> Set<String> {
+            let tmp = FileManager.default.temporaryDirectory
+            return Set((try? FileManager.default.contentsOfDirectory(atPath: tmp.path))?.filter { $0.hasPrefix("ep_auto_") } ?? [])
+        }
+        let before = scratch()
+        let pending = try AutoBackupService.makeExport(container: c)
+        let made = try XCTUnwrap(pending.directory)
+        XCTAssertEqual(scratch().subtracting(before), [made.lastPathComponent], "only the export's own folder is left")
+        XCTAssertEqual(pending.live.verifiedCounts, try BackupContentSummary.of(store: ModelContext(c)).verifiedCounts)
+        try FileManager.default.removeItem(at: made)
+    }
+
+    func test_theBackgroundExport_isByteForByteTheForegroundOne() async throws {
+        let c = try populated()
+        let metadata = BackupMetadataDTO.current()
+        let onMain = try BackupSnapshotExporter.exportInternal(modelContext: ModelContext(c), purpose: "bytes", metadata: metadata)
+        defer { onMain.remove() }
+        let file = try await service(freshStatus(), seen: Seen()).backUpNow(container: c).get()
+        func lines(_ url: URL) throws -> [String] {
+            try String(contentsOf: url, encoding: .utf8).components(separatedBy: "\n").filter { !$0.contains("\"exportedAt\"") }
+        }
+        XCTAssertEqual(try lines(file.url), try lines(onMain.url))
+        XCTAssertGreaterThan(try lines(onMain.url).count, 100)
+    }
+
+    /// Foreground `n` seconds after the morning; returns whether a backup was started, and waits for it to finish.
+    private func foreground(_ status: AutoBackupStatusStore, after n: TimeInterval, fails: Bool, _ c: ModelContainer) -> Bool {
+        let svc = service(status, seen: Seen(), now: morning.addingTimeInterval(n), fails: fails)
+        let failures = status.dailyFailures
+        guard svc.foregrounded(container: c) else { return false }
+        waitUntil("the backup") { fails ? status.dailyFailures == failures + 1 : status.lastForegroundDay != nil }
+        return true
+    }
+
+    func test_aFailureThatPersists_isTriedAtMostOnceAnHour_andASuccessClearsIt() throws {
+        let c = try populated()
+        let status = freshStatus()
+        XCTAssertTrue(foreground(status, after: 0, fails: true, c))
+        XCTAssertTrue(foreground(status, after: 60, fails: true, c), "one failure: tried at the next foreground")
+        XCTAssertFalse(foreground(status, after: 120, fails: true, c), "two in a row: wait")
+        XCTAssertFalse(foreground(status, after: 60 + 3599, fails: true, c))
+        XCTAssertTrue(foreground(status, after: 60 + 3600, fails: true, c), "an hour after the last try")
+        XCTAssertFalse(foreground(status, after: 60 + 3600 + 1800, fails: false, c))
+        XCTAssertTrue(foreground(status, after: 60 + 7200, fails: false, c))
+        XCTAssertEqual(status.dailyFailures, 0)
+        XCTAssertNil(status.lastDailyFailure)
+    }
+}

@@ -1,6 +1,6 @@
 import Foundation
 
-struct BackupSnapshotV1: Codable {
+nonisolated struct BackupSnapshotV1: Codable {
     let version: Int
     let exportedAt: Date
 
@@ -23,7 +23,7 @@ struct BackupSnapshotV1: Codable {
 
 // MARK: - Build identity
 
-struct BackupMetadataDTO: Codable, Equatable {
+nonisolated struct BackupMetadataDTO: Codable, Equatable {
     var appVersion: String?
     var build: String?
     var gitCommit: String?
@@ -50,7 +50,7 @@ struct BackupMetadataDTO: Codable, Equatable {
 
 // MARK: - User
 
-struct UserBackupDTO: Codable {
+nonisolated struct UserBackupDTO: Codable {
     let createdAt: Date?
     let unitsRaw: String?
     let coachVoiceRaw: String?
@@ -59,7 +59,7 @@ struct UserBackupDTO: Codable {
 
 // MARK: - UserProfile
 
-struct UserProfileBackupDTO: Codable {
+nonisolated struct UserProfileBackupDTO: Codable {
     let profileId: UUID?
     let createdAt: Date?
     let experienceRaw: String?
@@ -113,7 +113,7 @@ struct UserProfileBackupDTO: Codable {
 
 // MARK: - AppState
 
-struct AppStateBackupDTO: Codable {
+nonisolated struct AppStateBackupDTO: Codable {
     let id: UUID?
     let createdAt: Date?
     let updatedAt: Date?
@@ -134,7 +134,7 @@ struct AppStateBackupDTO: Codable {
 
 // MARK: - MesoBlock
 
-struct MesoBlockBackupDTO: Codable {
+nonisolated struct MesoBlockBackupDTO: Codable {
     let id: UUID?
     let createdAt: Date?
     let updatedAt: Date?
@@ -161,7 +161,7 @@ struct MesoBlockBackupDTO: Codable {
 
 // MARK: - Session
 
-struct SessionBackupDTO: Codable {
+nonisolated struct SessionBackupDTO: Codable {
     let id: UUID?
     let createdAt: Date?
     let updatedAt: Date?
@@ -224,7 +224,7 @@ struct SessionBackupDTO: Codable {
 
 // MARK: - SessionItem
 
-struct SessionItemBackupDTO: Codable {
+nonisolated struct SessionItemBackupDTO: Codable {
     let id: UUID?
     let createdAt: Date?
     let updatedAt: Date?
@@ -302,7 +302,7 @@ struct SessionItemBackupDTO: Codable {
 
 // MARK: - SetLog
 
-struct SetLogBackupDTO: Codable {
+nonisolated struct SetLogBackupDTO: Codable {
     let id: UUID?
     let createdAt: Date?
     let updatedAt: Date?
@@ -318,7 +318,7 @@ struct SetLogBackupDTO: Codable {
 
 // MARK: - SessionHistory
 
-struct SessionHistoryBackupDTO: Codable {
+nonisolated struct SessionHistoryBackupDTO: Codable {
     let date: Date
     let weekIndex: Int
     let title: String
@@ -336,7 +336,7 @@ struct SessionHistoryBackupDTO: Codable {
     let mesoBlockNameSnapshot: String?
 }
 
-struct SessionHistoryExerciseBackupDTO: Codable {
+nonisolated struct SessionHistoryExerciseBackupDTO: Codable {
     let name: String
     let primaryMuscle: String?
     let sets: Int
@@ -348,7 +348,7 @@ struct SessionHistoryExerciseBackupDTO: Codable {
 
 // MARK: - ExerciseNote
 
-struct ExerciseNoteBackupDTO: Codable {
+nonisolated struct ExerciseNoteBackupDTO: Codable {
     let id: UUID?
     let createdAt: Date?
     let updatedAt: Date?
@@ -359,7 +359,7 @@ struct ExerciseNoteBackupDTO: Codable {
 
 // MARK: - CustomExercise
 
-struct CustomExerciseBackupDTO: Codable {
+nonisolated struct CustomExerciseBackupDTO: Codable {
     let id: String
     let name: String
     let primaryMuscleRaw: String

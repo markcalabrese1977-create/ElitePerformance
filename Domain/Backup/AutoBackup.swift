@@ -1,6 +1,8 @@
 import Foundation
 import SwiftData
 import Combine
+import UIKit
+import SQLite3
 
 // MARK: - Destination
 
@@ -227,6 +229,36 @@ enum AutoBackupEngine {
     }
 }
 
+// MARK: - Store snapshot
+
+/// A copy of the store as it stands at one instant, taken with SQLite's own backup call while the app goes on writing.
+/// The export reads the COPY: reading the live store off the main thread crashes the app ("model instance was invalidated")
+/// when something on the main thread deletes a row the export has not read yet.
+nonisolated enum StoreSnapshot {
+    struct Failed: LocalizedError {
+        let code: Int32
+        var errorDescription: String? { "The data could not be copied for the backup (SQLite \(code))." }
+    }
+
+    static func copy(_ source: URL, to destination: URL) throws {
+        var from: OpaquePointer?, to: OpaquePointer?
+        defer { sqlite3_close(from); sqlite3_close(to) }
+        var code = sqlite3_open_v2(source.path, &from, SQLITE_OPEN_READWRITE, nil)
+        guard code == SQLITE_OK else { throw Failed(code: code) }
+        code = sqlite3_open_v2(destination.path, &to, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil)
+        guard code == SQLITE_OK else { throw Failed(code: code) }
+        sqlite3_busy_timeout(from, 2000)
+        guard let backup = sqlite3_backup_init(to, "main", from, "main") else { throw Failed(code: sqlite3_errcode(to)) }
+        var tries = 0
+        repeat {
+            code = sqlite3_backup_step(backup, -1)                  // every page in one step: one consistent state
+            if code == SQLITE_BUSY || code == SQLITE_LOCKED { sqlite3_sleep(50); tries += 1 }
+        } while (code == SQLITE_BUSY || code == SQLITE_LOCKED) && tries < 100
+        let finished = sqlite3_backup_finish(backup)
+        guard code == SQLITE_DONE, finished == SQLITE_OK else { throw Failed(code: code == SQLITE_DONE ? finished : code) }
+    }
+}
+
 // MARK: - Device state (not part of a backup)
 
 /// Status of automatic backups. This is DEVICE state: it describes this device's backup history, so it is registered in
@@ -259,6 +291,15 @@ struct AutoBackupStatusStore {
         get { defaults.string(forKey: "autoBackup.lastForegroundDay") }
         nonmutating set { defaults.set(newValue, forKey: "autoBackup.lastForegroundDay") }
     }
+    /// Daily backups that failed one after another, and when the last one did (see `foregrounded`). A success clears both.
+    var dailyFailures: Int {
+        get { defaults.integer(forKey: "autoBackup.dailyFailures") }
+        nonmutating set { defaults.set(newValue, forKey: "autoBackup.dailyFailures") }
+    }
+    var lastDailyFailure: Date? {
+        get { (defaults.object(forKey: "autoBackup.lastDailyFailure") as? Double).map { Date(timeIntervalSince1970: $0) } }
+        nonmutating set { defaults.set(newValue?.timeIntervalSince1970, forKey: "autoBackup.lastDailyFailure") }
+    }
     /// The lifter chose "Use local backups only" while iCloud was unavailable: the Today banner stays away until a backup
     /// reaches iCloud again (which clears this).
     var localOnly: Bool {
@@ -289,6 +330,8 @@ struct AutoBackupStatusStore {
         lastSuccess = date
         lastWasOffDevice = offDevice
         lastVerified = true
+        dailyFailures = 0
+        lastDailyFailure = nil
         if offDevice { lastOffDeviceSuccess = date; localOnly = false }
     }
 
@@ -351,6 +394,10 @@ final class AutoBackupService: ObservableObject {
     private let currentCommit: () -> String
     private let calendar: Calendar
     private let log: (String) -> Void
+    /// Asks iOS for time to finish a backup if the app leaves the foreground; returns the call that gives the time back.
+    private let beginBackgroundTime: () -> () -> Void
+    /// Makes the export. Always called off the main thread.
+    private let exporter: @Sendable (ModelContainer) throws -> Pending
 
     init(status: AutoBackupStatusStore = AutoBackupStatusStore(),
          resolveDestination: @escaping @Sendable () -> AutoBackupDestination = { AutoBackupDestination.resolve() },
@@ -359,7 +406,11 @@ final class AutoBackupService: ObservableObject {
          now: @escaping () -> Date = { Date() },
          currentCommit: @escaping () -> String = { BuildInfo.commit },
          calendar: Calendar = .current,
-         log: @escaping (String) -> Void = { print($0) }) {
+         log: @escaping (String) -> Void = { print($0) },
+         beginBackgroundTime: (() -> () -> Void)? = nil,
+         exporter: @escaping @Sendable (ModelContainer) throws -> Pending = { try AutoBackupService.makeExport(container: $0) }) {
+        self.exporter = exporter
+        self.beginBackgroundTime = beginBackgroundTime ?? { AutoBackupService.systemBackgroundTime() }
         self.log = log
         self.status = status
         self.resolveDestination = resolveDestination
@@ -382,10 +433,15 @@ final class AutoBackupService: ObservableObject {
 
     // Triggers ---------------------------------------------------------------
 
-    /// (1) A session was marked completed.
+    /// (1) A session was marked completed. Returns at once: the export, too, is made off the main thread.
     func sessionCompleted(container: ModelContainer) {
-        guard let pending = exportLoggingSkip(container: container, reason: .sessionCompleted) else { return }
-        finish(pending, reason: .sessionCompleted, container: container)
+        guard !skipsEmptyStore(container, reason: .sessionCompleted) else { return }
+        let end = beginBackgroundTime()                  // asked for here, while the app is certainly still in front
+        Task { @MainActor in
+            defer { end() }
+            do { _ = try await backUp(container: container, reason: .sessionCompleted, launchCommit: nil) }
+            catch { lastError = error.localizedDescription }
+        }
     }
 
     /// (2) Launch of a build whose commit differs from the last launch's. Called by `StartupGate` after the interrupted-import
@@ -398,14 +454,10 @@ final class AutoBackupService: ObservableObject {
             log("ℹ️ AutoBackup [buildChanged] not needed: this build (\(commit)) is the one of the last launch")
             return .success(nil)
         }
-        let pending: Pending
-        do { pending = try export(container: container) }
-        catch {
-            log("ℹ️ AutoBackup [buildChanged] skipped: \(error.localizedDescription)")
-            if case AutoBackupError.emptyStore = error { return .success(nil) }
-            return .failure(error)
-        }
-        do { return .success(try await place(pending, reason: .buildChanged, launchCommit: commit)) }
+        let end = beginBackgroundTime()
+        defer { end() }
+        do { return .success(try await backUp(container: container, reason: .buildChanged, launchCommit: commit)) }
+        catch AutoBackupError.emptyStore { return .success(nil) }
         catch { lastError = error.localizedDescription; return .failure(error) }
     }
 
@@ -414,21 +466,27 @@ final class AutoBackupService: ObservableObject {
 
     /// (3) The app came to the foreground: back up if the last success is more than 24h old, until one has succeeded that day.
     /// The day is marked only after the export has been written and verified in place, so one that fails, or is cut off with the
-    /// app, is tried again at the next foreground.
+    /// app, is tried again at the next foreground. A failure that persists (two in a row) is tried at most once an hour.
     @discardableResult
     func foregrounded(container: ModelContainer) -> Bool {
         guard !isRunning, !dailyInFlight else { return false }       // one backup per launch: another is in flight
         let today = AutoBackupStatusStore.dayString(now(), calendar: calendar)
         guard status.lastForegroundDay != today else { return false }
         if let last = status.lastSuccess, now().timeIntervalSince(last) <= 24 * 3600 { return false }
-        guard let pending = exportLoggingSkip(container: container, reason: .daily) else { return false }
+        if status.dailyFailures >= 2, let last = status.lastDailyFailure, (0..<3600).contains(now().timeIntervalSince(last)) { return false }
+        guard !skipsEmptyStore(container, reason: .daily) else { return false }
         dailyInFlight = true                   // set here: `isRunning` turns true only once the task below has started
+        let end = beginBackgroundTime()
         Task { @MainActor in
-            defer { dailyInFlight = false }
+            defer { dailyInFlight = false; end() }
             do {
-                _ = try await place(pending, reason: .daily, launchCommit: nil)
+                _ = try await backUp(container: container, reason: .daily, launchCommit: nil)
                 status.lastForegroundDay = today
-            } catch { lastError = error.localizedDescription }
+            } catch {
+                lastError = error.localizedDescription
+                status.dailyFailures += 1
+                status.lastDailyFailure = now()
+            }
         }
         return true
     }
@@ -437,51 +495,93 @@ final class AutoBackupService: ObservableObject {
 
     /// Settings → Back up now.
     func backUpNow(container: ModelContainer) async -> Result<AutoBackupFile, Error> {
-        do {
-            let pending = try export(container: container)
-            return .success(try await place(pending, reason: .manual, launchCommit: nil))
-        } catch { lastError = error.localizedDescription; return .failure(error) }
+        let end = beginBackgroundTime()
+        defer { end() }
+        do { return .success(try await backUp(container: container, reason: .manual, launchCommit: nil)) }
+        catch { lastError = error.localizedDescription; return .failure(error) }
     }
 
     /// Before any next-meso, new-program or maintenance seeding writes: export, verify and place a backup, and only then say
     /// go. `.success(nil)` = the store is empty, so there is nothing to protect (a first run). A failure blocks the seed.
     func backUpBeforeMesoSeed(container: ModelContainer) async -> Result<AutoBackupFile?, Error> {
-        do {
-            let pending: Pending
-            do { pending = try export(container: container) }
-            catch AutoBackupError.emptyStore {
-                log("ℹ️ AutoBackup [beforeMesoSeed] skipped: the store is empty, nothing to protect")
-                return .success(nil)
-            }
-            return .success(try await place(pending, reason: .beforeMesoSeed, launchCommit: nil))
-        } catch { lastError = error.localizedDescription; return .failure(error) }
+        let end = beginBackgroundTime()
+        defer { end() }
+        do { return .success(try await backUp(container: container, reason: .beforeMesoSeed, launchCommit: nil)) }
+        catch AutoBackupError.emptyStore { return .success(nil) }
+        catch { lastError = error.localizedDescription; return .failure(error) }
     }
 
     // Pipeline ---------------------------------------------------------------
 
     /// `directory` is the directory this export was made in (removed as a whole when the backup is done); nil for a caller that supplies its own file.
-    struct Pending { let temp: URL; let live: BackupContentSummary; var directory: URL? = nil }
+    nonisolated struct Pending { let temp: URL; let live: BackupContentSummary; var directory: URL? = nil }
 
-    /// The synchronous half: export the live store to a temp file and note its counts. An internal export: its own directory and a
-    /// timestamp + UUID name, so it can never share a path with another backup, a snapshot, a digest or the user's own Export.
-    func export(container: ModelContainer) throws -> Pending {
-        let ctx = ModelContext(container)
+    /// Export the store to a temp file and note its counts, both from ONE context: a context on a snapshot copy of the store
+    /// (`StoreSnapshot`), so nothing the app does meanwhile can change or remove what is being read. An internal export: its
+    /// own directory and a timestamp + UUID name, so it can never share a path with another backup, a snapshot, a digest or
+    /// the user's own Export. The service's own triggers call it off the main thread (`backUp`).
+    nonisolated static func makeExport(container: ModelContainer) throws -> Pending {
+        guard let store = container.configurations.first(where: { !$0.isStoredInMemoryOnly })?.url else {
+            return try makeExport(reading: ModelContext(container))          // no file to copy (a store in memory)
+        }
+        // Named like an automatic export's folder and files, so a launch after a cut-off run clears it (`removeLeftoverExports`).
+        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("ep_auto_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let copy = scratch.appendingPathComponent("ElitePerformance_Backup_v1_snapshot.store")
+        try StoreSnapshot.copy(store, to: copy)
+        return try autoreleasepool {
+            let schema = AppSchema.makeSchema()
+            let snapshot = try ModelContainer(for: schema, configurations: ModelConfiguration(schema: schema, url: copy, cloudKitDatabase: .none))
+            return try makeExport(reading: ModelContext(snapshot))
+        }
+    }
+
+    nonisolated private static func makeExport(reading ctx: ModelContext) throws -> Pending {
         let live = try BackupContentSummary.of(store: ctx)
         if live.isEmpty { throw AutoBackupError.emptyStore }
         let export = try BackupSnapshotExporter.exportInternal(modelContext: ctx, purpose: "auto")
         return Pending(temp: export.url, live: live, directory: export.directory)
     }
 
-    private func exportLoggingSkip(container: ModelContainer, reason: Reason) -> Pending? {
-        do { return try export(container: container) }
-        catch { log("ℹ️ AutoBackup [\(reason.rawValue)] skipped: \(error.localizedDescription)"); return nil }
+    func export(container: ModelContainer) throws -> Pending { try Self.makeExport(container: container) }
+
+    /// An empty store has nothing to back up. Asked before any background work is started, with counts only (cheap).
+    private func skipsEmptyStore(_ container: ModelContainer, reason: Reason) -> Bool {
+        let ctx = ModelContext(container)
+        guard let sessions = try? ctx.fetchCount(FetchDescriptor<Session>()),
+              let history = try? ctx.fetchCount(FetchDescriptor<SessionHistory>()),
+              let customs = try? ctx.fetchCount(FetchDescriptor<CustomExercise>()),
+              let blocks = try? ctx.fetchCount(FetchDescriptor<MesoBlock>()),
+              sessions + history + customs + blocks == 0 else { return false }
+        log("ℹ️ AutoBackup [\(reason.rawValue)] skipped: \(AutoBackupError.emptyStore.localizedDescription)")
+        return true
     }
 
-    private func finish(_ pending: Pending, reason: Reason, container: ModelContainer, launchCommit: String? = nil) {
-        Task { @MainActor in
-            do { _ = try await place(pending, reason: reason, launchCommit: launchCommit) }
-            catch { lastError = error.localizedDescription }
+    /// The whole of one backup, in its turn: export off the main thread, then place. An export that could not be made is
+    /// logged here; `place` logs its own outcome.
+    private func backUp(container: ModelContainer, reason: Reason, launchCommit: String?) async throws -> AutoBackupFile {
+        let exporter = exporter
+        return try await inTurn {
+            let pending: Pending
+            do { pending = try await Task.detached(priority: .userInitiated) { try exporter(container) }.value }
+            catch {
+                self.log("ℹ️ AutoBackup [\(reason.rawValue)] skipped: \(error.localizedDescription)")
+                throw error
+            }
+            return try await self.performPlace(pending, reason: reason, launchCommit: launchCommit)
         }
+    }
+
+    static func systemBackgroundTime() -> () -> Void {
+        var id = UIBackgroundTaskIdentifier.invalid
+        let end = {
+            guard id != .invalid else { return }
+            UIApplication.shared.endBackgroundTask(id)
+            id = .invalid
+        }
+        id = UIApplication.shared.beginBackgroundTask(withName: "AutoBackup") { MainActor.assumeIsolated { end() } }
+        return end
     }
 
     /// The asynchronous half: look up the destination off the main thread, verify, place, prune, record. Logs exactly one line
@@ -489,13 +589,17 @@ final class AutoBackupService: ObservableObject {
     /// One backup at a time: a caller that arrives while another run is in flight waits for it to finish, then places its OWN export
     /// and returns its own file. Runs go in arrival order and never overlap.
     func place(_ pending: Pending, reason: Reason, launchCommit: String?) async throws -> AutoBackupFile {
+        try await inTurn { try await self.performPlace(pending, reason: reason, launchCommit: launchCommit) }
+    }
+
+    private func inTurn(_ work: @escaping @MainActor () async throws -> AutoBackupFile) async throws -> AutoBackupFile {
         let previous = queueTail
         queued += 1
         isRunning = true                       // true from arrival until the last queued run is done (no gap between two runs)
         let run = Task { @MainActor () -> AutoBackupFile in
             _ = await previous?.value
             defer { queued -= 1; isRunning = queued > 0 }
-            return try await self.performPlace(pending, reason: reason, launchCommit: launchCommit)
+            return try await work()
         }
         queueTail = Task { @MainActor in _ = await run.result }
         return try await run.value

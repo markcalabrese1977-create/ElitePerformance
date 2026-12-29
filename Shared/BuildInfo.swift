@@ -11,7 +11,7 @@ import Foundation
 ///
 /// A commit ending in "-dirty" means the build included uncommitted changes and
 /// cannot be reproduced from that hash alone.
-enum BuildInfo {
+nonisolated enum BuildInfo {
 
     /// CFBundleShortVersionString — e.g. "1.2.1".
     static var version: String { infoString("CFBundleShortVersionString") }

@@ -1,7 +1,7 @@
 import Foundation
 import SwiftData
 
-struct BackupSnapshotExportResult {
+nonisolated struct BackupSnapshotExportResult {
     let url: URL
     let mesoBlockCount: Int
     let sessionCount: Int
@@ -14,7 +14,7 @@ struct BackupSnapshotExportResult {
 /// created for this one export, under a name with the timestamp AND a UUID. Nothing else ever writes there, so two exports in the same second
 /// (internal or the user's own Export button, whose name is unchanged) can never overwrite, move or delete each other's file. The creator removes
 /// `directory` (the whole directory it made, never a path it did not create) when it is done.
-struct InternalExport {
+nonisolated struct InternalExport {
     let result: BackupSnapshotExportResult
     let directory: URL
     var url: URL { result.url }
@@ -22,7 +22,7 @@ struct InternalExport {
 }
 
 enum BackupSnapshotExporter {
-    private static let exportNamePrefix = "ElitePerformance_Backup_v1_"
+    nonisolated private static let exportNamePrefix = "ElitePerformance_Backup_v1_"
 
     /// Removes the export directories of `purpose` that an earlier run left behind (it was killed before removing its own). Only
     /// for launch, before this run has made any export. Only a directory named as `exportInternal` names them, holding nothing
@@ -40,7 +40,7 @@ enum BackupSnapshotExporter {
     }
 
     /// `purpose` names the directory ("snapshot", "digest", "auto", "legacy") so a leftover is recognisable.
-    static func exportInternal(modelContext: ModelContext, purpose: String, metadata: BackupMetadataDTO = .current()) throws -> InternalExport {
+    nonisolated static func exportInternal(modelContext: ModelContext, purpose: String, metadata: BackupMetadataDTO = .current()) throws -> InternalExport {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ep_\(purpose)_\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         do {
@@ -54,7 +54,7 @@ enum BackupSnapshotExporter {
         }
     }
 
-    static func exportFullBackupJSON(modelContext: ModelContext, metadata: BackupMetadataDTO = .current(), directory: URL = FileManager.default.temporaryDirectory, fileName: String? = nil) throws -> BackupSnapshotExportResult {
+    nonisolated static func exportFullBackupJSON(modelContext: ModelContext, metadata: BackupMetadataDTO = .current(), directory: URL = FileManager.default.temporaryDirectory, fileName: String? = nil) throws -> BackupSnapshotExportResult {
         let appState = try modelContext.fetch(FetchDescriptor<AppState>()).first
 
         let mesoBlocks = try modelContext.fetch(
