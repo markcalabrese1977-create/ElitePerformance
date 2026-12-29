@@ -42,7 +42,8 @@ struct HistoryView: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 24) {
+                // Lazy: a long history builds only the rows near the screen.
+                LazyVStack(alignment: .leading, spacing: 24) {
 
                     if let meso = activeMeso {
                         Button { showBlockRecap = true } label: {
@@ -141,12 +142,14 @@ enum HistoryRowText {
 }
 
 private struct HistoryRow: View {
+    @Environment(\.modelContext) private var modelContext
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.loadUnit) private var unit
     let history: SessionHistory
     let text: (title: String, subtitle: String)
 
     var body: some View {
+        let _ = RecomputeCounter.count("historyRow", modelContext)
         return VStack(alignment: .leading, spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(text.title)

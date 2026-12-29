@@ -142,3 +142,42 @@ final class CoachInputsTests: XCTestCase {
         XCTAssertEqual(vm.coachHistory.fetches, 2)
     }
 }
+
+// MARK: - History
+
+/// History builds the rows near the screen, not one per workout ever done.
+@MainActor
+final class HistoryListTests: XCTestCase {
+    private var keep: [ModelContainer] = []
+    private var sandbox: DefaultsSandbox!
+    private var window: UIWindow?
+
+    override func setUp() async throws { sandbox = DefaultsSandbox() }
+    override func tearDown() async throws {
+        window?.isHidden = true
+        window = nil
+        sandbox.restore()
+    }
+
+    private func day(_ n: Int) -> Date { Calendar.current.date(byAdding: .day, value: n, to: Date())! }
+
+    func test_aLongHistory_buildsOnlyTheRowsNearTheScreen() async throws {
+        let c = try ModelContainer(for: AppSchema.makeSchema(), configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none))
+        keep.append(c)
+        let ctx = c.mainContext
+        for n in 0..<200 {
+            ctx.insert(SessionHistory(date: day(-n), weekIndex: 1, title: "Day", subtitle: "", totalExercises: 2, totalSets: 6, totalVolume: 4800, sessionId: UUID(), exercises: []))
+        }
+        try ctx.save()
+        RecomputeCounter.reset()
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let w = UIWindow(windowScene: scene)
+        w.rootViewController = UIHostingController(rootView: HistoryView().injectLoadUnit().modelContainer(c))
+        w.makeKeyAndVisible()
+        window = w
+        try await Task.sleep(nanoseconds: 1_500_000_000)
+        let built = RecomputeCounter.counts(for: c)["historyRow"] ?? 0
+        XCTAssertGreaterThan(built, 0, "the rows on screen")
+        XCTAssertLessThan(built, 60, "of 200")
+    }
+}
