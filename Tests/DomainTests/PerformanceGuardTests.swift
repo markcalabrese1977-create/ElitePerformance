@@ -73,13 +73,14 @@ final class PerformanceGuardTests: XCTestCase {
 
     private func visit(_ tab: AppRoute.Tab) async throws { AppRoute.shared.selectedTab = tab.rawValue; try await wait() }
 
-    private var counts: [Int] { ["today", "program", "history", "analytics"].map { RecomputeCounter.counts[$0] ?? 0 } }
+    private func count(_ name: String) -> Int { keep.last.map { RecomputeCounter.counts(for: $0)[name] ?? 0 } ?? 0 }
+    private var counts: [Int] { ["today", "program", "history", "analytics"].map(count) }
 
     func test_aSave_recomputesTheShowingTabOnly_andAHiddenOneOnItsNextAppearance() async throws {
         let ctx = try store(sessions: 20)
         try await show(MainTabView(), ctx)
         for tab in [AppRoute.Tab.program, .history, .analytics, .today] { try await visit(tab) }
-        RecomputeCounter.counts = [:]
+        RecomputeCounter.reset()
 
         for tab in [AppRoute.Tab.program, .history, .analytics, .today] { try await visit(tab) }
         XCTAssertEqual(counts, [0, 0, 0, 0], "nothing changed: switching back reads nothing")
@@ -127,7 +128,7 @@ final class PerformanceGuardTests: XCTestCase {
         XCTAssertTrue(field.becomeFirstResponder())
         try await wait()
 
-        RecomputeCounter.counts = [:]
+        RecomputeCounter.reset()
         final class Saves { var n = 0 }
         let saves = Saves()
         let observer = NotificationCenter.default.addObserver(forName: .NSManagedObjectContextDidSave, object: nil, queue: nil) { _ in saves.n += 1 }
@@ -140,7 +141,7 @@ final class PerformanceGuardTests: XCTestCase {
 
         XCTAssertNotEqual(field.text, before, "the characters went in")
         for name in ["analytics", "history", "program", "olderMissed", "recentlyMissed", "today"] {
-            XCTAssertEqual(RecomputeCounter.counts[name] ?? 0, 0, name)
+            XCTAssertEqual(count(name), 0, name)
         }
         XCTAssertLessThanOrEqual(saves.n, 1)
     }

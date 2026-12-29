@@ -59,7 +59,7 @@ struct AnalyticsView: View {
     }
 
     private func read() -> AnalyticsData {
-        RecomputeCounter.count("analytics")
+        RecomputeCounter.count("analytics", context)
         let sessions = (try? context.fetch(FetchDescriptor<Session>(sortBy: [SortDescriptor(\Session.date, order: .reverse)]))) ?? []
         let profile = (try? context.fetch(FetchDescriptor<UserProfile>()))?.first
         let customs = (try? context.fetch(FetchDescriptor<CustomExercise>())) ?? []

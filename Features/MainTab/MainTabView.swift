@@ -93,9 +93,9 @@ struct TodayTabView: View {
     }
 
     private func read() -> TodayData {
-        RecomputeCounter.count("today")
+        RecomputeCounter.count("today", context)
         let sessions = (try? context.fetch(FetchDescriptor<Session>(sortBy: [SortDescriptor(\Session.date)]))) ?? []
-        RecomputeCounter.count("recentlyMissed")
+        RecomputeCounter.count("recentlyMissed", context)
         return TodayData(sessions: sessions, hasCompleted: sessions.contains { $0.status == .completed },
                          upcoming: TodaySessions.upcoming(sessions), today: TodaySessions.today(sessions),
                          missed: SessionItemEditService.recentlyMissed(in: sessions),

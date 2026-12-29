@@ -8,7 +8,8 @@ import Combine
 struct ContentView: View {
     @Environment(\.modelContext) private var modelContext
     /// Only whether there is any session: counted, not fetched, on appear and after a save.
-    @State private var hasNoSessions = false
+    private struct SessionCount { var count = 1; var isEmpty: Bool { count == 0 } }
+    @State private var sessions = SessionCount()
     @Environment(\.scenePhase) private var scenePhase
     @State private var showFirstRunOnboarding = false
     @StateObject private var seedGuard = SeedBackupGuard()
@@ -57,7 +58,7 @@ struct ContentView: View {
 
                 // First launch behavior: if there are no sessions yet, show onboarding
                 countSessions()
-                if sessionCount() == 0 && !RestoreActivity.inProgress {
+                if sessions.isEmpty && !RestoreActivity.inProgress {
                     showFirstRunOnboarding = true
                 }
 
@@ -76,7 +77,7 @@ struct ContentView: View {
             // Data arriving (a restore on a new phone rebuilds this view while the store is still empty) ends first-run:
             // the welcome sheet must not sit on top of the restored program.
             .onReceive(DataChanges.shared.changed) { countSessions() }
-            .onChange(of: hasNoSessions) { empty in
+            .onChange(of: sessions.isEmpty) { empty in
                 if !empty { showFirstRunOnboarding = false }
             }
             // "Set up your program" on Today (no program exists) brings the sheet back.
@@ -86,11 +87,11 @@ struct ContentView: View {
             }
     }
 
-    private func sessionCount() -> Int { (try? modelContext.fetchCount(FetchDescriptor<Session>())) ?? 0 }
-
-    private func countSessions() {
-        let empty = sessionCount() == 0
-        if hasNoSessions != empty { hasNoSessions = empty }
+    /// Counts the store now; the state changes only when the number does.
+    @discardableResult private func countSessions() -> Int {
+        let count = (try? modelContext.fetchCount(FetchDescriptor<Session>())) ?? 0
+        if sessions.count != count { sessions.count = count }
+        return count
     }
 
     /// App open: what Health did not have yet when a recent session was completed.
@@ -110,7 +111,7 @@ struct ContentView: View {
             // Let sheet transitions settle before probing for presented controllers.
             try? await Task.sleep(nanoseconds: 700_000_000)
             await HealthKitAuthorizationCoordinator.shared.attemptIfNeeded(
-                onboardingComplete: !showFirstRunOnboarding && sessionCount() > 0,
+                onboardingComplete: !showFirstRunOnboarding && countSessions() > 0,
                 isNothingPresented: { PresentationProbe.nothingPresented() }
             )
         }

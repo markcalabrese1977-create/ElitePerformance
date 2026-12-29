@@ -38,8 +38,11 @@ final class DataChanges {
 
 /// How often each screen's derived data was computed. Read by the gate's guard (no timing involved).
 @MainActor enum RecomputeCounter {
-    static var counts: [String: Int] = [:]
-    static func count(_ name: String) { counts[name, default: 0] += 1 }
+    /// By the store a screen reads, so only the screens of one store are counted together.
+    private static var counts: [ObjectIdentifier: [String: Int]] = [:]
+    static func count(_ name: String, _ context: ModelContext) { counts[ObjectIdentifier(context.container), default: [:]][name, default: 0] += 1 }
+    static func counts(for container: ModelContainer) -> [String: Int] { counts[ObjectIdentifier(container)] ?? [:] }
+    static func reset() { counts = [:] }
 }
 
 /// A screen's derived data: computed when the screen appears with stale data and when the data changes while it shows. A screen that is

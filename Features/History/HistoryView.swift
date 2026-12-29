@@ -24,7 +24,7 @@ struct HistoryView: View {
 
     /// Grouped by day for headers like "December 9, 2025".
     private func read() -> HistoryData {
-        RecomputeCounter.count("history")
+        RecomputeCounter.count("history", modelContext)
         let history = (try? modelContext.fetch(FetchDescriptor<SessionHistory>(sortBy: [SortDescriptor(\SessionHistory.date, order: .reverse)]))) ?? []
         let sources = (try? modelContext.fetch(FetchDescriptor<Session>())) ?? []
         let byID = Dictionary(sources.compactMap { s in s.id.map { ($0, s) } }, uniquingKeysWith: { first, _ in first })

@@ -58,7 +58,7 @@ struct ProgramPlanView: View {
     }
 
     private func read() -> ProgramData {
-        RecomputeCounter.count("program")
+        RecomputeCounter.count("program", modelContext)
         let sessions = (try? modelContext.fetch(FetchDescriptor<Session>(sortBy: [SortDescriptor(\Session.date)]))) ?? []
         let meso = sessions.first(where: { $0.meso?.status == .active })?.meso
         var visible = ProgramListSessions.activeBlockFuture(sessions)
@@ -71,7 +71,7 @@ struct ProgramPlanView: View {
             let rows = ProgramWeekOrder.rows(grouped[week] ?? [])
             return WeekGroup(weekIndex: week, sessions: rows, title: weekTitle(week: week, sessions: rows, activeMeso: meso))
         }
-        RecomputeCounter.count("olderMissed")
+        RecomputeCounter.count("olderMissed", modelContext)
         return ProgramData(
             sessions: sessions, visible: visible, meso: meso,
             replacedCount: ProgramListSessions.replacedCount(sessions),
