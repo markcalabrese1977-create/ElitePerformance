@@ -512,7 +512,7 @@ final class StartupGate: ObservableObject {
          onContinueWithoutBackup: @escaping @MainActor () -> Void = { AutoBackupService.shared.recordLaunchWithoutBackup() },
          legacyFinder: (@MainActor (ModelContainer, Int) -> LegacyStoreRelocation.Finding?)? = StartupGate.defaultLegacyFinder,
          offered: LegacyStoreRelocation.OfferedStore = LegacyStoreRelocation.OfferedStore(),
-         runBackfills: @escaping @MainActor (ModelContainer) -> Void = { StartupBackfills.run(using: $0) },
+         runBackfills: @escaping @MainActor (ModelContainer) -> Void = { StartupBackfills.run(using: $0, clean: BackfillCleanFlags()) },
          findBackups: @escaping @Sendable () -> [AutoBackupFile] = StartupGate.defaultFindBackups,
          materialize: @escaping Materialize = StartupGate.defaultMaterialize,
          isICloudItem: @escaping @Sendable (URL) -> Bool = { FileManager.default.isUbiquitousItem(at: $0) },

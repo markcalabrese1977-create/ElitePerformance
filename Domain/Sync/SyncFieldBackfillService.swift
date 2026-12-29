@@ -2,8 +2,11 @@ import Foundation
 import SwiftData
 
 enum SyncFieldBackfillService {
-    static func runIfNeeded(in context: ModelContext) {
+    /// True when every table was read and no field was missing.
+    @discardableResult
+    static func runIfNeeded(in context: ModelContext) -> Bool {
         var didChange = false
+        var readAll = true
         let now = Date()
 
         // MesoBlock
@@ -25,6 +28,7 @@ enum SyncFieldBackfillService {
             }
         } catch {
             print("⚠️ Backfill failed for MesoBlock: \(error)")
+            readAll = false
         }
 
         // Session
@@ -46,6 +50,7 @@ enum SyncFieldBackfillService {
             }
         } catch {
             print("⚠️ Backfill failed for Session: \(error)")
+            readAll = false
         }
 
         // SessionItem
@@ -67,6 +72,7 @@ enum SyncFieldBackfillService {
             }
         } catch {
             print("⚠️ Backfill failed for SessionItem: \(error)")
+            readAll = false
         }
 
         // SetLog
@@ -88,11 +94,12 @@ enum SyncFieldBackfillService {
             }
         } catch {
             print("⚠️ Backfill failed for SetLog: \(error)")
+            readAll = false
         }
 
         guard didChange else {
             print("ℹ️ Sync field backfill not needed.")
-            return
+            return readAll
         }
 
         do {
@@ -101,5 +108,6 @@ enum SyncFieldBackfillService {
         } catch {
             print("⚠️ Failed to save sync field backfill: \(error)")
         }
+        return false
     }
 }

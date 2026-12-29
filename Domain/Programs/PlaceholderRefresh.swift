@@ -716,11 +716,15 @@ enum LoadEverWrittenBackfill {
         return n
     }
 
-    static func runIfNeeded(in context: ModelContext) {
+    /// True when the store was read and held nothing to carry over.
+    @discardableResult
+    static func runIfNeeded(in context: ModelContext) -> Bool {
+        let readable = (try? context.fetch(FetchDescriptor<Session>())) != nil
         let n = run(in: context)
-        guard n > 0 else { BackfillLog.note("ℹ️ load-ever-written carry-over not needed."); return }
+        guard n > 0 else { BackfillLog.note("ℹ️ load-ever-written carry-over not needed."); return readable }
         do { try context.save(); BackfillLog.note("✅ load-ever-written carry-over completed. Carried the reading over for \(n) items.") }
         catch { context.rollback(); BackfillLog.note("⚠️ load-ever-written carry-over save failed: \(error)") }
+        return false
     }
 }
 

@@ -161,11 +161,16 @@ enum StartupBackfills {
     ]
 
     /// Runs every registered backfill and logs exactly one line for each: "<TypeName>: <result>".
-    static func run(using container: ModelContainer) {
+    static func run(using container: ModelContainer, clean: BackfillCleanFlags? = nil) {
         let context = ModelContext(container)
         for backfill in registered {
             BackfillLog.collector = []
-            backfill.run(context)
+            // The one registered repair with no current source (see `BackfillCleanFlags`); the others always run.
+            if let clean, backfill.name == String(describing: LoadEverWrittenBackfill.self) {
+                clean.runUnlessClean(\.loadEverWritten) { LoadEverWrittenBackfill.runIfNeeded(in: context) }
+            } else {
+                backfill.run(context)
+            }
             let notes = BackfillLog.collector ?? []
             BackfillLog.collector = nil
             let line = "ℹ️ Backfill \(backfill.name): \(BackfillLog.result(from: notes))"

@@ -8275,3 +8275,131 @@ extension BackupFullRoundTripTests {
         XCTAssertTrue(try states(restored).allSatisfy { $0 == "nil nil" })
     }
 }
+
+/// Round 3: the two repairs with no current source are left out once they have found nothing, until a restore, an import or
+/// a new build.
+@MainActor
+final class BackfillCleanFlagTests: XCTestCase {
+    private var sandbox: DefaultsSandbox!
+    private var suite: UserDefaults!
+    private var dir: URL!
+
+    override func setUp() {
+        super.setUp()
+        sandbox = DefaultsSandbox()
+        suite = UserDefaults(suiteName: "ep.clean.test.\(UUID().uuidString)")!
+        dir = FileManager.default.temporaryDirectory.appendingPathComponent("ep_clean_\(UUID().uuidString)", isDirectory: true)
+    }
+    override func tearDown() {
+        BackfillLog.lineSink = nil
+        try? FileManager.default.removeItem(at: dir)
+        sandbox.restore()
+        super.tearDown()
+    }
+
+    private func flags(build: String = "1") -> BackfillCleanFlags { BackfillCleanFlags(defaults: suite, build: build) }
+
+    private func populated() throws -> ModelContainer {
+        let c = try BackupTestSupport.makeContainer()
+        try PopulatedStoreBuilder.build(in: ModelContext(c))
+        launch(c, nil)                                      // every repair done, nothing flagged
+        SyncFieldBackfillService.runIfNeeded(in: ModelContext(c))
+        return c
+    }
+    private func launch(_ c: ModelContainer, _ flags: BackfillCleanFlags?) {
+        StartupBackfills.run(using: c, clean: flags)
+    }
+    /// What an older build left: an item without the reading, and one without its identifier.
+    private func makeDirty(_ c: ModelContainer) throws {
+        let ctx = ModelContext(c)
+        let items = try ctx.fetch(FetchDescriptor<SessionItem>())
+        items[0].loadEverWritten = nil
+        items[0].id = nil
+        try ctx.save()
+    }
+    private func missing(_ c: ModelContainer) throws -> (loadReading: Int, identifier: Int) {
+        let items = try ModelContext(c).fetch(FetchDescriptor<SessionItem>())
+        return (items.filter { $0.loadEverWritten == nil }.count, items.filter { $0.id == nil }.count)
+    }
+    private func openApp(_ c: ModelContainer, _ flags: BackfillCleanFlags) {
+        launch(c, flags)
+        let ctx = ModelContext(c)
+        flags.runUnlessClean(\.syncFields) { SyncFieldBackfillService.runIfNeeded(in: ctx) }
+    }
+
+    func test_aCleanRepair_isNotRunAgain() throws {
+        let c = try populated()
+        openApp(c, flags())
+        XCTAssertEqual(flags().loadEverWritten, "1")
+        XCTAssertEqual(flags().syncFields, "1")
+        try makeDirty(c)                                    // no current code does this; it shows whether the repair ran
+        var lines: [String] = []
+        BackfillLog.lineSink = { lines.append($0) }
+        openApp(c, flags())
+        XCTAssertEqual(try missing(c).loadReading, 1)
+        XCTAssertEqual(try missing(c).identifier, 1)
+        XCTAssertEqual(lines.filter { $0.contains("LoadEverWrittenBackfill: not run") }.count, 1, "\(lines)")
+        XCTAssertEqual(lines.count, StartupBackfills.registered.count, "still one line each")
+    }
+
+    func test_aStoreThatNeedsTheRepair_getsIt_andIsFlaggedOnlyOnceItFindsNothing() throws {
+        let c = try populated()
+        try makeDirty(c)
+        openApp(c, flags())
+        XCTAssertEqual(try missing(c).loadReading, 0)
+        XCTAssertEqual(try missing(c).identifier, 0)
+        XCTAssertNil(flags().loadEverWritten, "it changed a row: not flagged yet")
+        XCTAssertNil(flags().syncFields)
+        openApp(c, flags())
+        XCTAssertEqual(flags().loadEverWritten, "1")
+        XCTAssertEqual(flags().syncFields, "1")
+    }
+
+    func test_aNewBuild_runsThemOnceMore() throws {
+        let c = try populated()
+        openApp(c, flags())
+        try makeDirty(c)
+        openApp(c, flags(build: "2"))
+        XCTAssertEqual(try missing(c).loadReading, 0)
+        XCTAssertEqual(try missing(c).identifier, 0)
+        openApp(c, flags(build: "2"))
+        XCTAssertEqual(flags(build: "2").loadEverWritten, "2")
+        try makeDirty(c)
+        openApp(c, flags(build: "2"))
+        XCTAssertEqual(try missing(c).loadReading, 1, "once more, not every time")
+    }
+
+    /// Settings' import, "Restore from a backup", the launch gate and the older-store move all go through this one call.
+    func test_aRestoreOrImport_runsThemOnceMore() throws {
+        let c = try populated()
+        openApp(c, flags())
+        let export = try BackupSnapshotExporter.exportInternal(modelContext: ModelContext(c), purpose: "cleantest")
+        defer { export.remove() }
+        try BackupRestoreCoordinator.restore(from: export.url, container: c, snapshotDirectory: dir,
+                                             sentinel: DataSentinelStore(defaults: suite), defaults: suite)
+        XCTAssertNil(flags().loadEverWritten)
+        XCTAssertNil(flags().syncFields)
+        try makeDirty(c)
+        openApp(c, flags())
+        XCTAssertEqual(try missing(c).loadReading, 0)
+        XCTAssertEqual(try missing(c).identifier, 0)
+    }
+
+    /// A restore the app was killed in the middle of is finished at the next launch, which clears the flags as well.
+    func test_finishingAnInterruptedRestore_runsThemOnceMore() throws {
+        let c = try populated()
+        openApp(c, flags())
+        try RestoreSideEffects.finish(in: ModelContext(c), defaults: suite)
+        XCTAssertNil(flags().loadEverWritten)
+        XCTAssertNil(flags().syncFields)
+    }
+
+    /// The launch the app really makes passes the flags.
+    func test_theLaunchGate_usesTheFlags() throws {
+        let c = try populated()
+        BackfillCleanFlags().loadEverWritten = nil
+        let gate = StartupGate(directory: dir, sentinel: DataSentinelStore(defaults: suite), backupFirst: nil, legacyFinder: nil)
+        gate.begin(container: c)
+        XCTAssertEqual(BackfillCleanFlags().loadEverWritten, BackfillCleanFlags().build)
+    }
+}
