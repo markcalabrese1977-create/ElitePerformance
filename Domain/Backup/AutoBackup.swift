@@ -291,6 +291,15 @@ struct AutoBackupStatusStore {
         get { defaults.string(forKey: "autoBackup.lastForegroundDay") }
         nonmutating set { defaults.set(newValue, forKey: "autoBackup.lastForegroundDay") }
     }
+    /// Daily backups that failed one after another, and when the last one did (see `foregrounded`). A success clears both.
+    var dailyFailures: Int {
+        get { defaults.integer(forKey: "autoBackup.dailyFailures") }
+        nonmutating set { defaults.set(newValue, forKey: "autoBackup.dailyFailures") }
+    }
+    var lastDailyFailure: Date? {
+        get { (defaults.object(forKey: "autoBackup.lastDailyFailure") as? Double).map { Date(timeIntervalSince1970: $0) } }
+        nonmutating set { defaults.set(newValue?.timeIntervalSince1970, forKey: "autoBackup.lastDailyFailure") }
+    }
     /// The lifter chose "Use local backups only" while iCloud was unavailable: the Today banner stays away until a backup
     /// reaches iCloud again (which clears this).
     var localOnly: Bool {
@@ -321,6 +330,8 @@ struct AutoBackupStatusStore {
         lastSuccess = date
         lastWasOffDevice = offDevice
         lastVerified = true
+        dailyFailures = 0
+        lastDailyFailure = nil
         if offDevice { lastOffDeviceSuccess = date; localOnly = false }
     }
 
@@ -455,13 +466,14 @@ final class AutoBackupService: ObservableObject {
 
     /// (3) The app came to the foreground: back up if the last success is more than 24h old, until one has succeeded that day.
     /// The day is marked only after the export has been written and verified in place, so one that fails, or is cut off with the
-    /// app, is tried again at the next foreground.
+    /// app, is tried again at the next foreground. A failure that persists (two in a row) is tried at most once an hour.
     @discardableResult
     func foregrounded(container: ModelContainer) -> Bool {
         guard !isRunning, !dailyInFlight else { return false }       // one backup per launch: another is in flight
         let today = AutoBackupStatusStore.dayString(now(), calendar: calendar)
         guard status.lastForegroundDay != today else { return false }
         if let last = status.lastSuccess, now().timeIntervalSince(last) <= 24 * 3600 { return false }
+        if status.dailyFailures >= 2, let last = status.lastDailyFailure, (0..<3600).contains(now().timeIntervalSince(last)) { return false }
         guard !skipsEmptyStore(container, reason: .daily) else { return false }
         dailyInFlight = true                   // set here: `isRunning` turns true only once the task below has started
         let end = beginBackgroundTime()
@@ -472,6 +484,8 @@ final class AutoBackupService: ObservableObject {
                 status.lastForegroundDay = today
             } catch {
                 lastError = error.localizedDescription
+                status.dailyFailures += 1
+                status.lastDailyFailure = now()
             }
         }
         return true

@@ -8404,7 +8404,8 @@ final class BackfillCleanFlagTests: XCTestCase {
     }
 }
 
-/// Round 3: the automatic backup is exported off the main thread, with background time asked for.
+/// Round 3: the automatic backup is exported off the main thread, with background time asked for, and a failure that
+/// persists is tried at most once an hour.
 @MainActor
 final class BackgroundBackupTests: XCTestCase {
     private var sandbox: DefaultsSandbox!
@@ -8443,8 +8444,8 @@ final class BackgroundBackupTests: XCTestCase {
         try PopulatedStoreBuilder.build(in: ModelContext(c))
         return c
     }
-    private func service(_ status: AutoBackupStatusStore, seen: Seen) -> AutoBackupService {
-        let d = dir!, at = morning
+    private func service(_ status: AutoBackupStatusStore, seen: Seen, now: Date? = nil, fails: Bool = false) -> AutoBackupService {
+        let d = dir!, at = now ?? morning
         return AutoBackupService(status: status, resolveDestination: { .local(d) }, now: { at }, currentCommit: { "abc" }, log: { _ in },
             beginBackgroundTime: {
                 seen.add("begin")
@@ -8452,6 +8453,7 @@ final class BackgroundBackupTests: XCTestCase {
             },
             exporter: { container in
                 seen.add(Thread.isMainThread ? "export on main" : "export off main")
+                if fails { throw AutoBackupError.verifyFailed("forced") }
                 return try AutoBackupService.makeExport(container: container)
             })
     }
@@ -8538,5 +8540,28 @@ final class BackgroundBackupTests: XCTestCase {
         }
         XCTAssertEqual(try lines(file.url), try lines(onMain.url))
         XCTAssertGreaterThan(try lines(onMain.url).count, 100)
+    }
+
+    /// Foreground `n` seconds after the morning; returns whether a backup was started, and waits for it to finish.
+    private func foreground(_ status: AutoBackupStatusStore, after n: TimeInterval, fails: Bool, _ c: ModelContainer) -> Bool {
+        let svc = service(status, seen: Seen(), now: morning.addingTimeInterval(n), fails: fails)
+        let failures = status.dailyFailures
+        guard svc.foregrounded(container: c) else { return false }
+        waitUntil("the backup") { fails ? status.dailyFailures == failures + 1 : status.lastForegroundDay != nil }
+        return true
+    }
+
+    func test_aFailureThatPersists_isTriedAtMostOnceAnHour_andASuccessClearsIt() throws {
+        let c = try populated()
+        let status = freshStatus()
+        XCTAssertTrue(foreground(status, after: 0, fails: true, c))
+        XCTAssertTrue(foreground(status, after: 60, fails: true, c), "one failure: tried at the next foreground")
+        XCTAssertFalse(foreground(status, after: 120, fails: true, c), "two in a row: wait")
+        XCTAssertFalse(foreground(status, after: 60 + 3599, fails: true, c))
+        XCTAssertTrue(foreground(status, after: 60 + 3600, fails: true, c), "an hour after the last try")
+        XCTAssertFalse(foreground(status, after: 60 + 3600 + 1800, fails: false, c))
+        XCTAssertTrue(foreground(status, after: 60 + 7200, fails: false, c))
+        XCTAssertEqual(status.dailyFailures, 0)
+        XCTAssertNil(status.lastDailyFailure)
     }
 }
