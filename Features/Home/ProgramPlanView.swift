@@ -822,7 +822,14 @@ enum UndoSkipText {
             return "\(name) would go to \(day(plan.date)), and the next block starts \(day(start))."
         }
         var lines: [String] = []
-        if let other = plan.occupant {
+        if plan.laidOut {
+            let same = calendar.isDate(plan.date, inSameDayAs: session.date)
+            lines.append("\(name) goes \(same ? "back " : "")to \(day(plan.date)).")
+            if !plan.moves.isEmpty {
+                let n = plan.moves.count
+                lines.append("\(n) other session\(n == 1 ? " moves" : "s move"), keeping your rest days.")
+            }
+        } else if let other = plan.occupant {
             lines.append("\(other.dayLabel ?? "Another session") is on \(day(session.date)), so \(name) goes to \(day(plan.date)).")
         } else {
             lines.append("\(name) goes back to \(day(plan.date)).")

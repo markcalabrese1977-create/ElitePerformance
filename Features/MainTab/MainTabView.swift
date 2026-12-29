@@ -580,7 +580,7 @@ struct OverdueMoveFlow: View {
                     } header: {
                         Text(request.toToday ? "Do it today" : "Move it")
                     } footer: {
-                        Text(OverdueText.footer)
+                        Text(plan.relaid ? RestTodayModel.flexibleFooter : OverdueText.footer)
                     }
                     if !plan.warnings.isEmpty {
                         Section("Heads up") {

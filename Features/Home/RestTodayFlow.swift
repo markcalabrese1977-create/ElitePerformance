@@ -11,6 +11,9 @@ struct RestTodayModel {
     static let headline = "Today becomes a rest day."
     static let footer = "Only dates change: loads, weeks, exercises and logged work stay as they are. Sessions after the first free day are untouched."
 
+    static let flexibleFooter = "Only dates change: loads, weeks, exercises and logged work stay as they are. Every session still to do is laid out again with your rest days."
+    static func footer(for plan: Service.SlidePlan) -> String { plan.relaid ? flexibleFooter : footer }
+
     let meso: MesoBlock
     let context: ModelContext
     var now: Date = Date()
@@ -25,7 +28,8 @@ struct RestTodayModel {
 
     /// "N session(s) move to the next free day:"
     static func moveHeading(_ plan: Service.SlidePlan) -> String {
-        plan.moves.count == 1 ? "1 session moves to the next free day:" : "\(plan.moves.count) sessions move to the next free day:"
+        if plan.relaid { return plan.moves.count == 1 ? "1 session moves:" : "\(plan.moves.count) sessions move:" }
+        return plan.moves.count == 1 ? "1 session moves to the next free day:" : "\(plan.moves.count) sessions move to the next free day:"
     }
 
     /// "Legs B  Tue Oct 20 → Wed Oct 21", the placed session first, then each one it pushes.
@@ -124,7 +128,7 @@ struct RestTodayFlow: View {
                     } header: {
                         Text(RestTodayModel.headline)
                     } footer: {
-                        Text(RestTodayModel.footer)
+                        Text(RestTodayModel.footer(for: plan))
                     }
                     let warnings = RestTodayModel.warningLines(plan)
                     if !warnings.isEmpty {
