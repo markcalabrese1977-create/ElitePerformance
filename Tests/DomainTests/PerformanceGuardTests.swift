@@ -1,6 +1,8 @@
 import XCTest
 import SwiftData
 import SwiftUI
+import CoreData
+import Combine
 @testable import ElitePerformance
 
 /// What a save costs the screens that are not showing, and what typing costs: counted, never timed.
@@ -96,6 +98,53 @@ final class PerformanceGuardTests: XCTestCase {
         XCTAssertEqual(counts, [1, 1, 1, 1])
     }
 
+    // MARK: The gate's guard: typing on a long history
+
+    private func until(_ what: String, _ done: () -> Bool) async throws {
+        for _ in 0..<200 where !done() { try await wait(0.1) }
+        XCTAssertTrue(done(), "timed out waiting for \(what)")
+    }
+
+    private func textFields(_ view: UIView) -> [UITextField] {
+        ((view as? UITextField).map { [$0] } ?? []) + view.subviews.flatMap(textFields)
+    }
+
+    /// 300 sessions, every tab opened once, the session screen over them: five characters typed into a real field, then the pause.
+    func test_guard_typingFiveCharacters_on300Sessions_recomputesNothing_andSavesAtMostOnce() async throws {
+        let ctx = try store(sessions: 300)
+        let today = try XCTUnwrap(ctx.fetch(FetchDescriptor<Session>(sortBy: [SortDescriptor(\Session.date)])).first { $0.status == .planned })
+        today.date = Date()
+        try ctx.save()
+        let over = SessionOverTabs.Switch()
+        try await show(SessionOverTabs(over: over, session: SessionScreenViewModel(session: today)), ctx)
+        for tab in [AppRoute.Tab.program, .history, .analytics, .today] { try await visit(tab) }
+        XCTAssertEqual(counts, counts.map { max($0, 1) }, "every tab has read once")
+        over.open = true
+        let screen = try XCTUnwrap(window)
+        func numberField() -> UITextField? { textFields(screen).first { $0.keyboardType == .numberPad && $0.isEnabled } }
+        try await until("the set rows") { numberField() != nil }
+        let field = try XCTUnwrap(numberField())
+        XCTAssertTrue(field.becomeFirstResponder())
+        try await wait()
+
+        RecomputeCounter.counts = [:]
+        final class Saves { var n = 0 }
+        let saves = Saves()
+        let observer = NotificationCenter.default.addObserver(forName: .NSManagedObjectContextDidSave, object: nil, queue: nil) { _ in saves.n += 1 }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        let before = field.text ?? ""
+        // Back to back, with no turn of the run loop between them: however slow the machine, no pause falls inside.
+        for c in ["1", "2", "3", "4", "5"] { field.insertText(c) }
+        try await until("the drafts to be stored") { today.items.contains { $0.setDrafts != nil } }
+        try await wait()             // anything a save would set off
+
+        XCTAssertNotEqual(field.text, before, "the characters went in")
+        for name in ["analytics", "history", "program", "olderMissed", "recentlyMissed", "today"] {
+            XCTAssertEqual(RecomputeCounter.counts[name] ?? 0, 0, name)
+        }
+        XCTAssertLessThanOrEqual(saves.n, 1)
+    }
+
     // MARK: The coach line's history walks
 
     /// A screen over a history rated all 0, with today's session open.
@@ -148,5 +197,19 @@ final class PerformanceGuardTests: XCTestCase {
         vm.refreshFromSession()
         _ = vm.coachHistory.ratingsUninformative(asOf: today, allSessions: all)
         XCTAssertEqual(vm.coachHistory.ratingWalks, 2, "read back from the store: walked again")
+    }
+}
+
+/// The tabs with a session screen over them: every tab stays alive behind it, and Today, the selected one, still shows.
+private struct SessionOverTabs: View {
+    final class Switch: ObservableObject { @Published var open = false }
+    @ObservedObject var over: Switch
+    let session: SessionScreenViewModel
+
+    var body: some View {
+        ZStack {
+            MainTabView()
+            if over.open { NavigationStack { SessionView(viewModel: session) } }
+        }
     }
 }
