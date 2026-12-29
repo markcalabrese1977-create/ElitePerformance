@@ -91,8 +91,9 @@ private struct ComputesTabData<Value>: ViewModifier {
             .onAppear { data.appear(inputs: inputs, compute) }
             .onDisappear { data.disappear() }
             .onReceive(DataChanges.shared.changed) { data.dataChanged(inputs: inputs) }
-            .onChange(of: inputs) { data.refresh(inputs: $0, compute) }
-            .onChange(of: scenePhase) { if $0 == .active { data.refresh(inputs: inputs, compute) } }
+            // The two-value forms: their closures see the view as it is now, so `compute` reads the new unit.
+            .onChange(of: inputs) { _, now in data.refresh(inputs: now, compute) }
+            .onChange(of: scenePhase) { _, phase in if phase == .active { data.refresh(inputs: inputs, compute) } }
     }
 }
 

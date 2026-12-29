@@ -57,7 +57,7 @@ struct ContentView: View {
 
                 // First launch behavior: if there are no sessions yet, show onboarding
                 countSessions()
-                if hasNoSessions && !RestoreActivity.inProgress {
+                if sessionCount() == 0 && !RestoreActivity.inProgress {
                     showFirstRunOnboarding = true
                 }
 
