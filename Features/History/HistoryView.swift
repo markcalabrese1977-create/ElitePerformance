@@ -28,12 +28,13 @@ struct HistoryView: View {
         let history = (try? modelContext.fetch(FetchDescriptor<SessionHistory>(sortBy: [SortDescriptor(\SessionHistory.date, order: .reverse)]))) ?? []
         let sources = (try? modelContext.fetch(FetchDescriptor<Session>())) ?? []
         let byID = Dictionary(sources.compactMap { s in s.id.map { ($0, s) } }, uniquingKeysWith: { first, _ in first })
+        let positions = Session.positionsInWeek(sources)      // once for all rows, not a week sorted per row
         let blocks = (try? modelContext.fetch(FetchDescriptor<MesoBlock>())) ?? []
         let calendar = Calendar.current
         let groups = Dictionary(grouping: history) { calendar.startOfDay(for: $0.date) }
             .map { day, entries in
                 (date: day, rows: entries.sorted { $0.date > $1.date }
-                    .map { Row(history: $0, text: HistoryRowText.make(history: $0, session: $0.sessionId.flatMap { byID[$0] })) })
+                    .map { Row(history: $0, text: HistoryRowText.make(history: $0, session: $0.sessionId.flatMap { byID[$0] }, position: { positions[$0.persistentModelID] })) })
             }
             .sorted { $0.date > $1.date }
         return HistoryData(groups: groups, activeMeso: blocks.filter { $0.status == .active }.max { $0.startDate < $1.startDate })
@@ -134,10 +135,11 @@ enum HistoryRowText {
         return s
     }
 
-    static func make(history: SessionHistory, session: Session?) -> (title: String, subtitle: String) {
+    static func make(history: SessionHistory, session: Session?,
+                     position: (Session) -> Int? = { $0.positionInWeek }) -> (title: String, subtitle: String) {
         let suffix = session.flatMap { ReadinessText.historySuffix(reasons: $0.readinessReasons, shortOnTime: $0.shortOnTime ?? false, reduced: $0.isReduced == true) }
         return (title(snapshot: history.dayLabelSnapshot, sessionLabel: session?.dayLabel),
-                subtitle(week: session?.weekIndex ?? history.weekIndex, day: session?.programIndex == nil ? nil : session?.positionInWeek, readinessSuffix: suffix))
+                subtitle(week: session?.weekIndex ?? history.weekIndex, day: session?.programIndex == nil ? nil : session.flatMap(position), readinessSuffix: suffix))
     }
 }
 

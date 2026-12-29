@@ -161,6 +161,54 @@ final class HistoryListTests: XCTestCase {
 
     private func day(_ n: Int) -> Date { Calendar.current.date(byAdding: .day, value: n, to: Date())! }
 
+    /// Weeks with a program order, a week of old data without one, a moved session, and a session outside any block.
+    private func blocks(_ ctx: ModelContext) throws -> [Session] {
+        let block = MesoBlock(name: "Synthetic", startDate: day(-60), status: .active)
+        let other = MesoBlock(name: "Older", startDate: day(-200), status: .archived)
+        ctx.insert(block); ctx.insert(other)
+        for (b, offset) in [(block, -60), (other, -200)] {
+            for n in 0..<12 {
+                let week = n / 4 + 1
+                let date = day(offset + (n == 5 ? 20 : n))        // one session moved past its neighbours
+                let s = Session(date: date, status: .completed, weekIndex: week, dayLabel: "Day \(n % 4 + 1)", items: [])
+                s.meso = b
+                s.programIndex = week == 3 ? nil : 12 - n        // week 3 has no program order: by date
+                ctx.insert(s)
+                ctx.insert(SessionHistory(date: date, weekIndex: week, title: "Day", subtitle: "", totalExercises: 2, totalSets: 6, totalVolume: 4800, sessionId: s.id, exercises: []))
+            }
+        }
+        ctx.insert(Session(date: day(-1), status: .completed, weekIndex: 1, dayLabel: "Loose", items: []))
+        try ctx.save()
+        return try ctx.fetch(FetchDescriptor<Session>())
+    }
+
+    func test_oneLookupOfDayNumbers_matchesEachSessionsOwn() throws {
+        let c = try ModelContainer(for: AppSchema.makeSchema(), configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none))
+        keep.append(c)
+        let all = try blocks(c.mainContext)
+        let positions = Session.positionsInWeek(all)
+        XCTAssertEqual(all.map { positions[$0.persistentModelID] }, all.map(\.positionInWeek))
+        XCTAssertEqual(positions.count, 24)
+    }
+
+    func test_historyRows_workOutNoWeekEach() async throws {
+        let c = try ModelContainer(for: AppSchema.makeSchema(), configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none))
+        keep.append(c)
+        _ = try blocks(c.mainContext)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        for w in scene.windows where type(of: w) == UIWindow.self { w.rootViewController = UIViewController() }
+        try await Task.sleep(nanoseconds: 500_000_000)
+        Session.weekScans = 0
+        RecomputeCounter.reset()
+        let w = UIWindow(windowScene: scene)
+        w.rootViewController = UIHostingController(rootView: HistoryView().injectLoadUnit().modelContainer(c))
+        w.makeKeyAndVisible()
+        window = w
+        try await Task.sleep(nanoseconds: 1_500_000_000)
+        XCTAssertGreaterThan(RecomputeCounter.counts(for: c)["history"] ?? 0, 0, "History read")
+        XCTAssertEqual(Session.weekScans, 0)
+    }
+
     func test_aLongHistory_buildsOnlyTheRowsNearTheScreen() async throws {
         let c = try ModelContainer(for: AppSchema.makeSchema(), configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none))
         keep.append(c)

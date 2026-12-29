@@ -986,19 +986,39 @@ extension Session {
     var positionInWeek: Int? {
         guard let meso else { return nil }
         let week = weekIndex
-        let weekSessions = meso.sessions.filter { $0.weekIndex == week }
-        // A session's D# is its place in the program's order for that week, so it FOLLOWS the session through Rest today, Do today, moves, and
-        // a completion that overwrites `date`. Only a week where some session has no programIndex (old data) falls back to date order.
-        let byProgram = weekSessions.allSatisfy { $0.programIndex != nil }
-        let sameWeek = weekSessions.sorted {
+        Self.weekScans += 1
+        let sameWeek = Self.weekOrder(meso.sessions.filter { $0.weekIndex == week })
+        guard let idx = sameWeek.firstIndex(where: { $0 === self }) else { return nil }
+        return idx + 1
+    }
+
+    /// A week's sessions in the order their D# counts them. A session's D# is its place in the program's order for that week, so it
+    /// FOLLOWS the session through Rest today, Do today, moves, and a completion that overwrites `date`. Only a week where some session
+    /// has no programIndex (old data) falls back to date order.
+    static func weekOrder(_ week: [Session]) -> [Session] {
+        let byProgram = week.allSatisfy { $0.programIndex != nil }
+        return week.sorted {
             if byProgram, $0.programIndex != $1.programIndex { return ($0.programIndex ?? 0) < ($1.programIndex ?? 0) }
             if $0.date != $1.date { return $0.date < $1.date }
             if ($0.programIndex ?? 0) != ($1.programIndex ?? 0) { return ($0.programIndex ?? 0) < ($1.programIndex ?? 0) }
             return ($0.id?.uuidString ?? "") < ($1.id?.uuidString ?? "")
         }
-        guard let idx = sameWeek.firstIndex(where: { $0 === self }) else { return nil }
-        return idx + 1
     }
+
+    /// `positionInWeek` of every session in `sessions` (all there are), for a screen that names many: each week is sorted once.
+    static func positionsInWeek(_ sessions: [Session]) -> [PersistentIdentifier: Int] {
+        struct Week: Hashable { let meso: PersistentIdentifier; let week: Int }
+        var weeks: [Week: [Session]] = [:]
+        for s in sessions { if let meso = s.meso { weeks[Week(meso: meso.persistentModelID, week: s.weekIndex), default: []].append(s) } }
+        var out: [PersistentIdentifier: Int] = [:]
+        for week in weeks.values {
+            for (n, s) in weekOrder(week).enumerated() { out[s.persistentModelID] = n + 1 }
+        }
+        return out
+    }
+
+    /// How many times a week was worked out for one session. Read by History's test.
+    nonisolated(unsafe) static var weekScans = 0
 
     var dayNumberInWeek: Int {
         positionInWeek ?? 1
