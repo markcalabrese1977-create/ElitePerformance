@@ -76,7 +76,7 @@ struct ContentView: View {
             }
             // Data arriving (a restore on a new phone rebuilds this view while the store is still empty) ends first-run:
             // the welcome sheet must not sit on top of the restored program.
-            .onReceive(DataChanges.shared.changed) { countSessions() }
+            .onReceive(DataChanges.shared.changes(of: modelContext.container)) { countSessions() }
             .onChange(of: sessions.isEmpty) { empty in
                 if !empty { showFirstRunOnboarding = false }
             }

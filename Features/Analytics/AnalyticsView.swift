@@ -39,10 +39,10 @@ struct AnalyticsView: View {
             .clearsFloatingTabBar()
             .navigationTitle("Analytics")
             .computes(data, inputs: [AnyHashable(unit), AnyHashable(mesoCutoff)]) { read() }
-            .sheet(isPresented: $showCustomMuscles, onDismiss: { DataChanges.shared.changed.send() }) {
+            .sheet(isPresented: $showCustomMuscles, onDismiss: { DataChanges.shared.announce() }) {
                 CustomExerciseMusclesSheet()
             }
-            .sheet(isPresented: $showUnmapped, onDismiss: { DataChanges.shared.changed.send() }) {
+            .sheet(isPresented: $showUnmapped, onDismiss: { DataChanges.shared.announce() }) {
                 UnmappedExercisesSheet(items: data.value?.volume?.unmapped ?? [])
             }
             .sheet(item: sheetItemBinding) { item in

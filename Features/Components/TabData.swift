@@ -3,19 +3,23 @@ import SwiftData
 import Combine
 import CoreData
 
-/// "Something that was saved may change what a screen shows": posted once per run-loop turn, after the save. SwiftData saves through
-/// Core Data, so the Core Data notification covers every context, autosave included.
+/// "Something that was saved may change what a screen shows": posted once per run-loop turn, after the save, to the screens of the
+/// store that saved. SwiftData saves through Core Data, so the Core Data notification covers every context, autosave included.
 final class DataChanges {
     static let shared = DataChanges()
 
-    let changed = PassthroughSubject<Void, Never>()
+    /// The stores that saved, by their identifiers. Empty: not known, so every screen reads again.
+    private let changed = PassthroughSubject<Set<String>, Never>()
     private var pending = false
+    private var saved: Set<String> = []
+    private var unknown = false
     private var isQuiet = false
     private var observer: NSObjectProtocol?
 
     private init() {
-        observer = NotificationCenter.default.addObserver(forName: .NSManagedObjectContextDidSave, object: nil, queue: nil) { [weak self] _ in
-            self?.schedule()
+        observer = NotificationCenter.default.addObserver(forName: .NSManagedObjectContextDidSave, object: nil, queue: nil) { [weak self] note in
+            let stores = (note.object as? NSManagedObjectContext)?.persistentStoreCoordinator?.persistentStores
+            self?.schedule(Set((stores ?? []).compactMap(\.identifier)))
         }
     }
 
@@ -26,13 +30,72 @@ final class DataChanges {
         try body()
     }
 
-    private func schedule() {
+    /// Something a screen shows changed without a save (a setting kept outside the store).
+    func announce() { changed.send([]) }
+
+    /// The saves of `container`'s own store, and no other's.
+    @MainActor func changes(of container: ModelContainer) -> AnyPublisher<Void, Never> {
+        _ = StoreIdentity.of(container)     // read while the store still has rows: a save may remove the last one
+        return changed
+            .filter { [weak container] stores in MainActor.assumeIsolated { container.map { StoreIdentity.saved(stores, includes: $0) } ?? false } }
+            .map { _ in () }
+            .eraseToAnyPublisher()
+    }
+
+    private func schedule(_ stores: Set<String>) {
         if Thread.isMainThread && isQuiet { return }
         DispatchQueue.main.async { [self] in
+            saved.formUnion(stores)
+            if stores.isEmpty { unknown = true }
             guard !pending else { return }
             pending = true
-            DispatchQueue.main.async { [self] in pending = false; changed.send() }
+            DispatchQueue.main.async { [self] in
+                let out = unknown ? [] : saved
+                pending = false; saved = []; unknown = false
+                changed.send(out)
+            }
         }
+    }
+}
+
+/// The identifier of a container's store, as its rows name it (`PersistentIdentifier`) and as a save names it.
+@MainActor enum StoreIdentity {
+    private static let cache = NSMapTable<ModelContainer, NSString>.weakToStrongObjects()
+
+    static func saved(_ stores: Set<String>, includes container: ModelContainer) -> Bool {
+        if stores.isEmpty { return true }
+        switch of(container) {
+        case .identifier(let own): return stores.contains(own)
+        case .noRows:              return false     // a save into this store would have left rows, or been seen while it had some
+        case .unreadable:          return true      // rows, but no identifier in them: read again rather than show old data
+        }
+    }
+
+    enum Known: Equatable { case identifier(String), noRows, unreadable }
+
+    static func of(_ container: ModelContainer) -> Known {
+        if let known = cache.object(forKey: container) { return .identifier(known as String) }
+        let context = ModelContext(container)
+        for type in AppSchema.models {
+            guard let row = (try? first(type, in: context)) ?? nil else { continue }
+            guard let own = storeIdentifier(of: row) else { return .unreadable }
+            cache.setObject(own as NSString, forKey: container)
+            return .identifier(own)
+        }
+        return .noRows
+    }
+
+    private static func first<T: PersistentModel>(_ type: T.Type, in context: ModelContext) throws -> PersistentIdentifier? {
+        var one = FetchDescriptor<T>()
+        one.fetchLimit = 1
+        return try context.fetchIdentifiers(one).first
+    }
+
+    /// `PersistentIdentifier` has no public accessor for it before iOS 18; its Codable form carries it.
+    private static func storeIdentifier(of id: PersistentIdentifier) -> String? {
+        struct Form: Decodable { struct Body: Decodable { let storeIdentifier: String }; let implementation: Body }
+        guard let data = try? JSONEncoder().encode(id) else { return nil }
+        return try? JSONDecoder().decode(Form.self, from: data).implementation.storeIdentifier
     }
 }
 
@@ -88,12 +151,13 @@ private struct ComputesTabData<Value>: ViewModifier {
     let inputs: AnyHashable
     let compute: () -> Value
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.modelContext) private var modelContext
 
     func body(content: Content) -> some View {
         content
             .onAppear { data.appear(inputs: inputs, compute) }
             .onDisappear { data.disappear() }
-            .onReceive(DataChanges.shared.changed) { data.dataChanged(inputs: inputs) }
+            .onReceive(DataChanges.shared.changes(of: modelContext.container)) { data.dataChanged(inputs: inputs) }
             // The two-value forms: their closures see the view as it is now, so `compute` reads the new unit.
             .onChange(of: inputs) { _, now in data.refresh(inputs: now, compute) }
             .onChange(of: scenePhase) { _, phase in if phase == .active { data.refresh(inputs: inputs, compute) } }

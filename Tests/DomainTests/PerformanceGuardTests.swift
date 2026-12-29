@@ -99,6 +99,35 @@ final class PerformanceGuardTests: XCTestCase {
         XCTAssertEqual(counts, [1, 1, 1, 1])
     }
 
+    /// A screen hears the saves of its own store: a save into any other leaves it alone, and the first row of an empty store is heard.
+    func test_aSaveToAnotherStore_reachesNoScreen_andAnEmptyStoresFirstSaveDoes() async throws {
+        let mine = try ModelContainer(for: AppSchema.makeSchema(), configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none))
+        keep.append(mine)
+        var heard = 0
+        let listening = DataChanges.shared.changes(of: mine).sink { heard += 1 }
+        defer { listening.cancel() }
+        let other = try store(sessions: 6)
+        try await wait()
+        XCTAssertEqual(heard, 0, "the store is empty and another one saved")
+
+        let session = Session(date: day(1), status: .planned, weekIndex: 1, dayLabel: "A", items: [])
+        mine.mainContext.insert(session)
+        try mine.mainContext.save()
+        try await wait()
+        XCTAssertEqual(heard, 1, "the first save of this store")
+
+        try XCTUnwrap(other.fetch(FetchDescriptor<Session>()).first).sessionNotes = "elsewhere"
+        try other.save()
+        try await wait()
+        XCTAssertEqual(heard, 1, "another store's save")
+
+        let second = ModelContext(mine)
+        second.delete(try XCTUnwrap(second.fetch(FetchDescriptor<Session>()).first))
+        try second.save()
+        try await wait()
+        XCTAssertEqual(heard, 2, "another context of this store, removing its last row")
+    }
+
     // MARK: The gate's guard: typing on a long history
 
     private func until(_ what: String, _ done: () -> Bool) async throws {
