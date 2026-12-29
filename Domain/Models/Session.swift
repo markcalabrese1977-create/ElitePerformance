@@ -243,6 +243,11 @@ final class Session {
     var hkPostWorkoutHeartRateBPM: [Double]
     var hkPostWorkoutHeartRateStepSeconds: Double
 
+    /// Whether the readings behind the graph (and zones) and the recovery series reached the window's end. A complete series is
+    /// final. nil: none stored, or stored before this was recorded.
+    var hkGraphComplete: Bool? = nil
+    var hkRecoveryComplete: Bool? = nil
+
     init(
         id: UUID? = UUID(),
         createdAt: Date? = Date(),
