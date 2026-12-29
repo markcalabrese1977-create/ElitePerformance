@@ -1192,6 +1192,10 @@ extension SessionItemEditService {
         let refusal: InsertDeloadRefusal?
         let blockEndBefore: Date?
         let blockEndAfter: Date?
+        /// A Flexible block: the dates here are the block laid out again with the deload in it, and `relaid` are the sessions before
+        /// the deload that move too.
+        var laidOut = false
+        var relaid: [ShiftedSession] = []
 
         var isApplicable: Bool { refusal == nil && weekIndex != nil && !deloadSessions.isEmpty }
     }
@@ -1262,8 +1266,6 @@ extension SessionItemEditService {
         }
 
         let allSessions = (try? context.fetch(FetchDescriptor<Session>())) ?? []
-        let collisions = shiftCollisions(shifted, among: allSessions, calendar: calendar)
-        if !collisions.isEmpty { return refused(.dateCollision, week: week, collisions: collisions) }
 
         // The deload week: W's sessions, same dates, half the volume.
         let custom = (try? context.fetch(FetchDescriptor<CustomExercise>())) ?? []
@@ -1285,11 +1287,41 @@ extension SessionItemEditService {
             return DeloadSessionPlan(source: s, date: s.date, dayLabel: s.dayLabel, items: items)
         }
 
-        let blockEndAfter = (all.map(\.date) + shifted.map(\.newDate)).max()
+        // A Flexible block: the whole block laid out with the deload in it. Those are the dates shown, and written.
+        let stored = all.map { s -> BlockReschedule.Slot in
+            let slot = BlockReschedule.Slot(s)
+            if let move = shifted.first(where: { $0.session === s }) { slot.date = move.newDate; slot.weekIndex = move.newWeek }
+            return slot
+        }
+        let added = deloadSessions.map { dp in
+            BlockReschedule.Slot(week: week, date: dp.date, dayLabel: dp.dayLabel, programIndex: dp.source.programIndex,
+                                 lifts: dp.items.map { ($0.exerciseId, $0.sets) })
+        }
+        var moved = shifted, deload = deloadSessions, relaid: [ShiftedSession] = []
+        let laid = BlockReschedule.relaid(stored + added, of: meso, context: context, now: now)
+        if let laid {
+            func date(of s: Session) -> Date? { stored.first { $0.session === s }.flatMap { laid[ObjectIdentifier($0)] } }
+            moved = shifted.map { ShiftedSession(session: $0.session, oldDate: $0.oldDate, newDate: date(of: $0.session) ?? $0.newDate, oldWeek: $0.oldWeek, newWeek: $0.newWeek) }
+            relaid = all.filter { s in !shifted.contains { $0.session === s } }.sorted { ($0.date, $0.programIndex ?? 0) < ($1.date, $1.programIndex ?? 0) }
+                .compactMap { s in
+                    guard let new = date(of: s), new != s.date else { return nil }
+                    return ShiftedSession(session: s, oldDate: s.date, newDate: new, oldWeek: s.weekIndex, newWeek: s.weekIndex)
+                }
+            deload = zip(deloadSessions, added).map { dp, slot in
+                DeloadSessionPlan(source: dp.source, date: laid[ObjectIdentifier(slot)] ?? dp.date, dayLabel: dp.dayLabel, items: dp.items)
+            }
+        }
+        let collisions = shiftCollisions(moved + relaid, among: allSessions, calendar: calendar)
+        if !collisions.isEmpty { return refused(.dateCollision, week: week, collisions: collisions) }
+
+        let newDates = Dictionary((moved + relaid).map { ($0.session.persistentModelID, $0.newDate) }, uniquingKeysWith: { a, _ in a })
+        let blockEndAfter = laid == nil ? (all.map(\.date) + moved.map(\.newDate)).max()
+            : (all.map { newDates[$0.persistentModelID] ?? $0.date } + deload.map(\.date)).max()
         return InsertDeloadPlan(
-            meso: meso, now: now, weekIndex: week, deloadSessions: deloadSessions, shifted: shifted,
+            meso: meso, now: now, weekIndex: week, deloadSessions: deload, shifted: moved,
             collisions: [], refusal: nil, blockEndBefore: blockEndBefore,
-            blockEndAfter: moving.isEmpty ? blockEndBefore : blockEndAfter
+            blockEndAfter: moving.isEmpty ? blockEndBefore : blockEndAfter,
+            laidOut: laid != nil, relaid: relaid
         )
     }
 
@@ -1342,7 +1374,10 @@ extension SessionItemEditService {
         }
         guard week == plan.weekIndex,
               live.shifted.map({ $0.session.persistentModelID }) == plan.shifted.map({ $0.session.persistentModelID }),
-              live.deloadSessions.map({ $0.source.persistentModelID }) == plan.deloadSessions.map({ $0.source.persistentModelID })
+              live.deloadSessions.map({ $0.source.persistentModelID }) == plan.deloadSessions.map({ $0.source.persistentModelID }),
+              !live.laidOut || (live.shifted.map(\.newDate) == plan.shifted.map(\.newDate) && live.deloadSessions.map(\.date) == plan.deloadSessions.map(\.date)
+                                && live.relaid.map(\.session.persistentModelID) == plan.relaid.map(\.session.persistentModelID)
+                                && live.relaid.map(\.newDate) == plan.relaid.map(\.newDate))
         else { throw InsertDeloadError.planStale }
 
         if context.hasChanges {
@@ -1435,6 +1470,10 @@ extension SessionItemEditService {
             move.session.weekInMeso = move.newWeek
         }
         if let total = totalWeeksBefore { meso.totalWeeks = total + 1 }
+        for move in live.relaid {
+            move.session.date = move.newDate
+            if move.session.plannedDate != nil { move.session.plannedDate = move.newDate }
+        }
 
         // 3. programIndex follows date order across the new and moved sessions (a Flexible block: its own program order).
         let affected = (created + live.shifted.map(\.session))
@@ -1483,9 +1522,12 @@ extension SessionItemEditService {
         let expectedWeeks = Set(weeksBefore.filter { $0 < week } + [week] + weeksBefore.filter { $0 >= week }.map { $0 + 1 })
         check("weeks", expectedWeeks.sorted(), Set(meso.sessions.map(\.weekIndex)).sorted())
         if let before = totalWeeksBefore { check("totalWeeks", before + 1, meso.totalWeeks ?? -1) }
-        // Nothing that was not a planned session at or after the insertion week was touched.
+        for move in live.relaid {
+            check("\(isoDay(move.oldDate)) \(move.session.dayLabel ?? "?") laid-out date", move.newDate, move.session.date)
+        }
+        // Nothing that was not a planned session at or after the insertion week was touched, but for the laid-out dates above.
         for r in restores where !live.shifted.contains(where: { $0.session === r.session }) {
-            if r.session.date != r.date || r.session.weekInMeso != r.week || r.session.programIndex != r.programIndex {
+            if (r.session.date != r.date && !live.relaid.contains(where: { $0.session === r.session })) || r.session.weekInMeso != r.week || r.session.programIndex != r.programIndex {
                 problems.append("\(isoDay(r.date)) \(r.session.dayLabel ?? "?"): an untouched session changed")
             }
         }
@@ -1577,6 +1619,9 @@ extension SessionItemEditService {
         let refusal: RemoveDeloadRefusal?
         let blockEndBefore: Date?
         let blockEndAfter: Date?
+        /// As in `InsertDeloadPlan`.
+        var laidOut = false
+        var relaid: [ShiftedSession] = []
 
         var isApplicable: Bool { refusal == nil && weekIndex != nil && !removals.isEmpty }
     }
@@ -1632,22 +1677,44 @@ extension SessionItemEditService {
         let removals = (insertedWeeks[week] ?? []).sorted { ($0.date, $0.programIndex ?? 0) < ($1.date, $1.programIndex ?? 0) }
         let moving = all.filter { $0.weekIndex > week }
             .sorted { ($0.date, $0.programIndex ?? 0) < ($1.date, $1.programIndex ?? 0) }
+        var back = 7
+        if meso.style == .flexible, let first = removals.first, let next = moving.first,
+           let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: first.date), to: calendar.startOfDay(for: next.date)).day, days > 0 {
+            back = days
+        }
         let shifted: [ShiftedSession] = moving.map { s in
             ShiftedSession(session: s, oldDate: s.date,
-                           newDate: calendar.date(byAdding: .day, value: -7, to: s.date) ?? s.date,
+                           newDate: calendar.date(byAdding: .day, value: -back, to: s.date) ?? s.date,
                            oldWeek: s.weekIndex, newWeek: s.weekIndex - 1)
         }
 
         let removedIDs = Set(removals.map(\.persistentModelID))
         let remaining = ((try? context.fetch(FetchDescriptor<Session>())) ?? []).filter { !removedIDs.contains($0.persistentModelID) }
-        let collisions = shiftCollisions(shifted, among: remaining, calendar: calendar)
+        let survivors = all.filter { !removedIDs.contains($0.persistentModelID) }
+        let stored = survivors.map { s -> BlockReschedule.Slot in
+            let slot = BlockReschedule.Slot(s)
+            if let move = shifted.first(where: { $0.session === s }) { slot.date = move.newDate; slot.weekIndex = move.newWeek }
+            return slot
+        }
+        var moved = shifted, relaid: [ShiftedSession] = []
+        let laid = BlockReschedule.relaid(stored, of: meso, gone: removals, context: context, now: now)
+        if let laid {
+            func date(of s: Session) -> Date? { stored.first { $0.session === s }.flatMap { laid[ObjectIdentifier($0)] } }
+            moved = shifted.map { ShiftedSession(session: $0.session, oldDate: $0.oldDate, newDate: date(of: $0.session) ?? $0.newDate, oldWeek: $0.oldWeek, newWeek: $0.newWeek) }
+            relaid = survivors.filter { s in !shifted.contains { $0.session === s } }.sorted { ($0.date, $0.programIndex ?? 0) < ($1.date, $1.programIndex ?? 0) }
+                .compactMap { s in
+                    guard let new = date(of: s), new != s.date else { return nil }
+                    return ShiftedSession(session: s, oldDate: s.date, newDate: new, oldWeek: s.weekIndex, newWeek: s.weekIndex)
+                }
+        }
+        let collisions = shiftCollisions(moved + relaid, among: remaining, calendar: calendar)
         if !collisions.isEmpty { return refused(.dateCollision, week: week, collisions: collisions) }
 
-        let survivors = all.filter { !removedIDs.contains($0.persistentModelID) }
-        let shiftedByID = Dictionary(shifted.map { ($0.session.persistentModelID, $0.newDate) }, uniquingKeysWith: { first, _ in first })
-        let blockEndAfter = survivors.map { shiftedByID[$0.persistentModelID] ?? $0.date }.max()
-        return RemoveDeloadPlan(meso: meso, now: now, weekIndex: week, removals: removals, shifted: shifted,
-                                collisions: [], refusal: nil, blockEndBefore: blockEndBefore, blockEndAfter: blockEndAfter)
+        let newDates = Dictionary((moved + relaid).map { ($0.session.persistentModelID, $0.newDate) }, uniquingKeysWith: { first, _ in first })
+        let blockEndAfter = survivors.map { newDates[$0.persistentModelID] ?? $0.date }.max()
+        return RemoveDeloadPlan(meso: meso, now: now, weekIndex: week, removals: removals, shifted: moved,
+                                collisions: [], refusal: nil, blockEndBefore: blockEndBefore, blockEndAfter: blockEndAfter,
+                                laidOut: laid != nil, relaid: relaid)
     }
 
     // MARK: Apply
@@ -1669,7 +1736,10 @@ extension SessionItemEditService {
         }
         guard week == plan.weekIndex,
               live.removals.map({ $0.persistentModelID }) == plan.removals.map({ $0.persistentModelID }),
-              live.shifted.map({ $0.session.persistentModelID }) == plan.shifted.map({ $0.session.persistentModelID })
+              live.shifted.map({ $0.session.persistentModelID }) == plan.shifted.map({ $0.session.persistentModelID }),
+              !live.laidOut || (live.shifted.map(\.newDate) == plan.shifted.map(\.newDate)
+                                && live.relaid.map(\.session.persistentModelID) == plan.relaid.map(\.session.persistentModelID)
+                                && live.relaid.map(\.newDate) == plan.relaid.map(\.newDate))
         else { throw RemoveDeloadError.planStale }
 
         if context.hasChanges {
@@ -1727,6 +1797,10 @@ extension SessionItemEditService {
             move.session.weekInMeso = move.newWeek
         }
         if let total = totalWeeksBefore { meso.totalWeeks = max(1, total - 1) }
+        for move in live.relaid {
+            move.session.date = move.newDate
+            if move.session.plannedDate != nil { move.session.plannedDate = move.newDate }
+        }
 
         // 3. programIndex follows date order across the moved sessions (a Flexible block: its own program order).
         var renumbered = false
@@ -1752,12 +1826,16 @@ extension SessionItemEditService {
         let expectedWeeks = Set(weeksBefore.filter { $0 < week } + weeksBefore.filter { $0 > week }.map { $0 - 1 })
         check("weeks", expectedWeeks.sorted(), Set(meso.sessions.map(\.weekIndex)).sorted())
         if let before = totalWeeksBefore { check("totalWeeks", max(1, before - 1), meso.totalWeeks ?? -1) }
+        for move in live.relaid {
+            check("\(isoDay(move.oldDate)) \(move.session.dayLabel ?? "?") laid-out date", move.newDate, move.session.date)
+        }
         for r in restores where !live.shifted.contains(where: { $0.session === r.session }) {
-            if r.session.date != r.date || r.session.weekInMeso != r.week || r.session.programIndex != r.programIndex {
+            if (r.session.date != r.date && !live.relaid.contains(where: { $0.session === r.session }))
+                || r.session.weekInMeso != r.week || r.session.programIndex != r.programIndex {
                 problems.append("\(isoDay(r.date)) \(r.session.dayLabel ?? "?"): an untouched session changed")
             }
         }
-        for c in shiftCollisions(live.shifted, among: after, calendar: calendar) {
+        for c in shiftCollisions(live.shifted + live.relaid, among: after, calendar: calendar) {
             problems.append("date collision on \(isoDay(c.date)): \(c.moved.dayLabel ?? "?") vs \(c.occupant.dayLabel ?? "?")")
         }
         if renumbered {
@@ -1853,6 +1931,8 @@ extension SessionItemEditService {
         let blockEndAfter: Date?
         let warnings: [SlideWarning]
         let refusal: SlideRefusal?
+        /// A Flexible block: every unstarted session is laid out again, so a move is not "one day later".
+        var relaid = false
 
         var isApplicable: Bool { refusal == nil && !moves.isEmpty }
         /// The sessions pushed out of the way (everything but the placed one).
@@ -1871,14 +1951,16 @@ extension SessionItemEditService {
     // MARK: Plan (no writes)
 
     /// The one slide rule. `target` is a day (any time on it). Refuses without writing when the chain meets something that cannot move.
+    /// In a Flexible block with a stored rest pattern nothing slides: every unstarted program session is laid out again, from `target` when
+    /// the moving session is one of them (`BlockReschedule.planRestore`).
     static func planSlide(_ session: Session, on target: Date, context: ModelContext, now: Date = Date()) -> SlidePlan {
         let calendar = Calendar.current
         let today = calendar.startOfDay(for: now)
         let targetDay = calendar.startOfDay(for: target)
         func plan(moves: [ShiftedSession] = [], before: Date? = nil, after: Date? = nil,
-                  warnings: [SlideWarning] = [], refusal: SlideRefusal?) -> SlidePlan {
+                  warnings: [SlideWarning] = [], refusal: SlideRefusal?, relaid: Bool = false) -> SlidePlan {
             SlidePlan(session: session, meso: session.meso, now: now, targetDay: targetDay, moves: moves,
-                      blockEndBefore: before, blockEndAfter: after, warnings: warnings, refusal: refusal)
+                      blockEndBefore: before, blockEndAfter: after, warnings: warnings, refusal: refusal, relaid: relaid)
         }
         guard let meso = session.meso, session.status == .planned else { return plan(refusal: .notPlaceable) }
         if meso.sessions.contains(where: { $0.status == .inProgress }) { return plan(refusal: .sessionInProgress) }
@@ -1896,8 +1978,14 @@ extension SessionItemEditService {
         var moves = [ShiftedSession(session: session, oldDate: session.date, newDate: newDate,
                                     oldWeek: session.weekIndex, newWeek: session.weekIndex)]
 
+        let relay = meso.style == .flexible && BlockReschedule.storedPattern(of: meso) != nil
+        func isRelaid(_ s: Session) -> Bool {
+            relay && s.meso?.persistentModelID == meso.persistentModelID && s.programIndex != nil && BlockReschedule.isUnstarted(s)
+        }
+
         var day = targetDay
         for _ in 0..<400 {
+            if isRelaid(session) { moves = []; break }                       // laid out below, with the rest
             let occupants = byDay[day] ?? []
             if occupants.isEmpty { break }                                   // a free day: it absorbs the slide
             func blocked(_ kind: SlideBlockKind, _ names: String) -> SlidePlan {
@@ -1905,6 +1993,7 @@ extension SessionItemEditService {
             }
             if occupants.count > 1 { return blocked(.sharedDay, occupants.map { $0.dayLabel ?? "a session" }.joined(separator: " and ")) }
             let occupant = occupants[0]
+            if isRelaid(occupant) { break }                                  // laid out again around the moved one
             let name = occupant.dayLabel ?? "a session"
             guard occupant.meso?.persistentModelID == meso.persistentModelID else { return blocked(.otherBlock, name) }
             switch occupant.status {
@@ -1918,6 +2007,22 @@ extension SessionItemEditService {
             day = calendar.date(byAdding: .day, value: 1, to: day) ?? day
         }
 
+        if relay {
+            let laid = BlockReschedule.planRestore(meso, from: isRelaid(session) ? targetDay : nil,
+                                                   holding: moves.map { ($0.session, $0.newDate) }, context: context, now: now)
+            moves += laid.changes.map {
+                ShiftedSession(session: $0.session, oldDate: $0.oldDate, newDate: $0.newDate, oldWeek: $0.session.weekIndex, newWeek: $0.session.weekIndex)
+            }
+            // A block waiting to start is not stepped over.
+            let moving = Set(moves.map(\.session.persistentModelID))
+            for m in moves {
+                let d = calendar.startOfDay(for: m.newDate)
+                if let held = byDay[d]?.first(where: { !moving.contains($0.persistentModelID) }) {
+                    return plan(refusal: .blocked(day: d, occupant: held.dayLabel ?? "a session", kind: .otherBlock))
+                }
+            }
+        }
+
         var warnings: [SlideWarning] = []
         if let next = MesoLifecycle.scheduledStartDate {
             let nextDay = calendar.startOfDay(for: next)
@@ -1928,7 +2033,7 @@ extension SessionItemEditService {
         let movedTo = Dictionary(uniqueKeysWithValues: moves.map { ($0.session.persistentModelID, $0.newDate) })
         let before = meso.sessions.map(\.date).max()
         let after = meso.sessions.map { movedTo[$0.persistentModelID] ?? $0.date }.max()
-        return plan(moves: moves, before: before, after: after, warnings: warnings, refusal: nil)
+        return plan(moves: moves, before: before, after: after, warnings: warnings, refusal: nil, relaid: relay)
     }
 
     /// Rest today: today's planned session goes to tomorrow, and the days after it slide as needed.
@@ -1981,7 +2086,10 @@ extension SessionItemEditService {
             let sessions = everySession()
             return chainSources.map { PlanMemoryEngine.nextTargetItem(for: $0.item, after: $0.session, in: sessions)?.persistentModelID }
         }
-        let chainsBefore = chainTargets()
+        // As in `BlockReschedule.apply`: a re-layout that puts sessions back into program order is allowed to change the chains.
+        let ahead = BlockReschedule.program(of: meso).filter(BlockReschedule.isUnstarted)
+        let comparesChains = !live.relaid || zip(ahead, ahead.dropFirst()).allSatisfy { $0.date <= $1.date }
+        let chainsBefore = comparesChains ? chainTargets() : []
 
         struct DateRestore {
             let session: Session; let date: Date; let plannedDate: Date?; let week: Int?; let programIndex: Int?
@@ -2002,21 +2110,22 @@ extension SessionItemEditService {
         for (idx, (move, r)) in zip(live.moves, restores).enumerated() {
             let tag = "\(isoDay(move.oldDate)) \(move.session.dayLabel ?? "?")"
             if move.session.date != move.newDate { problems.append("\(tag): date is not the planned one") }
-            if idx > 0, calendar.dateComponents([.day], from: calendar.startOfDay(for: r.date), to: calendar.startOfDay(for: move.session.date)).day != 1 {
+            if idx > 0, !(live.relaid && move.session.programIndex != nil), calendar.dateComponents([.day], from: calendar.startOfDay(for: r.date), to: calendar.startOfDay(for: move.session.date)).day != 1 {
                 problems.append("\(tag): did not move exactly one day")
             }
             if move.session.weekInMeso != r.week || move.session.programIndex != r.programIndex {
                 problems.append("\(tag): week or index changed")
             }
         }
-        if calendar.startOfDay(for: placed.date) != live.targetDay { problems.append("the session is not on the chosen day") }
+        let placedDay = calendar.startOfDay(for: placed.date)
+        if live.relaid ? placedDay < live.targetDay : placedDay != live.targetDay { problems.append("the session is not on the chosen day") }
         let afterAll = everySession().filter { $0.skippedAt == nil }
         let perDay = Dictionary(grouping: afterAll, by: { calendar.startOfDay(for: $0.date) })
         for move in live.moves {
             let d = calendar.startOfDay(for: move.session.date)
             if (perDay[d] ?? []).count != 1 { problems.append("two sessions on \(isoDay(d))") }
         }
-        for (idx, (b, a)) in zip(chainsBefore, chainTargets()).enumerated() where b != a {
+        for (idx, (b, a)) in zip(chainsBefore, comparesChains ? chainTargets() : []).enumerated() where b != a {
             let src = chainSources[idx]
             problems.append("carry-forward chain changed for \(src.item.exerciseId) \(isoDay(src.session.date)) \(src.session.dayLabel ?? "?")")
         }
@@ -3136,6 +3245,9 @@ extension SessionItemEditService {
         /// Fixed days only: the day lands where a waiting block has begun.
         let blockedByNextStart: Date?
         fileprivate let entries: [(item: SessionItem, before: SameWeekSnapshot)]
+        /// A Flexible block: `date` comes from laying the whole block out again, and `moves` are the other sessions that move with it.
+        var laidOut = false
+        var moves: [ShiftedSession] = []
     }
 
     /// What Undo skip would do to `session`. nil when it is not a skipped, unfinished session of the current block.
@@ -3153,7 +3265,7 @@ extension SessionItemEditService {
             while held[day] != nil { day = calendar.date(byAdding: .day, value: 1, to: day) ?? day }
         }
         let shift = calendar.dateComponents([.day], from: had, to: day).day ?? 0
-        let date = calendar.date(byAdding: .day, value: shift, to: session.date) ?? day
+        var date = calendar.date(byAdding: .day, value: shift, to: session.date) ?? day
 
         let start = meso.style == .flexible ? nil : BlockReschedule.nextBlockStart(context: context, now: now, calendar: calendar)
         let blocked = start.flatMap { shift > 0 && day >= $0 ? $0 : nil }
@@ -3178,8 +3290,26 @@ extension SessionItemEditService {
                 keeps.append(target)
             }
         }
+        // A Flexible block: the whole block laid out with this session back in it, on the loads and sets the undo puts back.
+        let restored = Dictionary(entries.map { ($0.item.persistentModelID, $0.before.targetSets) }, uniquingKeysWith: { a, _ in a })
+        let stored = meso.sessions.map { s -> BlockReschedule.Slot in
+            let slot = BlockReschedule.Slot(s)
+            slot.lifts = s.items.map { ($0.exerciseId, restored[$0.persistentModelID] ?? $0.targetSets) }
+            if s === session { slot.skippedAt = nil; slot.date = date; slot.unstarted = !s.hasLoggedSet }
+            return slot
+        }
+        var moves: [ShiftedSession] = []
+        let laid = BlockReschedule.relaid(stored, of: meso, context: context, now: now, calendar: calendar)
+        if let laid {
+            for slot in stored.sorted(by: { ($0.weekIndex, $0.programIndex ?? 0) < ($1.weekIndex, $1.programIndex ?? 0) }) {
+                guard let s = slot.session, let new = laid[ObjectIdentifier(slot)] else { continue }
+                if s === session { date = new }
+                else if new != s.date { moves.append(ShiftedSession(session: s, oldDate: s.date, newDate: new, oldWeek: s.weekIndex, newWeek: s.weekIndex)) }
+            }
+        }
         return UndoSkipPlan(session: session, date: date, occupant: held[had], restores: restores.sorted(by: ProgramOrder.precedes),
-                            keeps: keeps.sorted(by: ProgramOrder.precedes), onRecord: record != nil, blockedByNextStart: blocked, entries: entries)
+                            keeps: keeps.sorted(by: ProgramOrder.precedes), onRecord: record != nil, blockedByNextStart: blocked, entries: entries,
+                            laidOut: laid != nil, moves: moves)
     }
 
     /// Makes `session` unstarted again and reverses its hand-forward, as `planUndoSkip` says. Set skip marks the skip cleared stay cleared.
@@ -3194,6 +3324,10 @@ extension SessionItemEditService {
         if !calendar.isDate(session.date, inSameDayAs: plan.date) {
             session.date = plan.date
             if session.plannedDate != nil { session.plannedDate = plan.date }
+        }
+        for move in plan.moves {
+            move.session.date = move.newDate
+            if move.session.plannedDate != nil { move.session.plannedDate = move.newDate }
         }
         do { try context.save() } catch { context.rollback(); throw error }
         if let url = skipRecordURL(session, in: recordDirectory) { try? FileManager.default.removeItem(at: url) }

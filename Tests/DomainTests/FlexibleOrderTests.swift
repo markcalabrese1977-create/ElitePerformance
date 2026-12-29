@@ -2288,3 +2288,160 @@ final class SkipRecordLifeTests: SkipHandForwardTestCase {
         XCTAssertFalse(url.path.contains("AppGroup"))
     }
 }
+
+/// On a Flexible block every route that moves an unstarted session lays every unstarted session out again, by the stored pattern and the
+/// conflict test. None shifts a part of the schedule.
+@MainActor
+final class FlexibleWholeLayoutTests: FlexibleRulesTestCase {
+
+    private func dates(_ s: [Session]) -> [String] { s.map { d($0.date) } }
+
+    /// Rest today on the first day. The old slide stopped at the pattern's rest day and left Lower C the day before Lower A.
+    func test_restToday_laysEveryLaterSessionOutAgain_fixedDaysAsBefore() throws {
+        for (style, expected) in [(ScheduleStyle.flexible, ["12/8", "12/9", "12/10", "12/11", "12/12", "12/14", "12/15", "12/16", "12/17", "12/18"]),
+                                  (.fixed, ["12/8", "12/9", "12/10", "12/11", "12/12", "12/13", "12/14", "12/15", "12/16", "12/17"])] {
+            let r = try rules(style)
+            let plan = SessionItemEditService.planRestToday(meso: r.meso, context: r.ctx, now: at(12, 7, 9))
+            XCTAssertEqual(plan.moves.count, style == .flexible ? 10 : 5, "\(style): the preview lists what will move")
+            try SessionItemEditService.applySlide(plan, in: r.ctx)
+            XCTAssertEqual(dates(r.s), expected, "\(style)")
+        }
+    }
+
+    func test_restToday_saysWhatItDoes_inEachStyle() throws {
+        for (style, footer) in [(ScheduleStyle.flexible, RestTodayModel.flexibleFooter), (.fixed, RestTodayModel.footer)] {
+            let r = try rules(style)
+            XCTAssertEqual(RestTodayModel.footer(for: SessionItemEditService.planRestToday(meso: r.meso, context: r.ctx, now: at(12, 7, 9))), footer)
+        }
+    }
+
+    /// The pattern cycles every six days, so a plain seven-day shift leaves two rest days where it has one.
+    func test_insertingAndRemovingADeload_keepsThePatternsRest() throws {
+        let r = try rules()
+        pin(at(12, 7, 9))
+        let original = dates(r.s)
+        try SessionItemEditService.insertDeloadWeek(
+            SessionItemEditService.planInsertDeloadWeek(meso: r.meso, context: r.ctx, now: at(12, 7, 9), week: 2), in: r.ctx)
+        let deload = r.meso.sessions.filter { $0.insertedDeload == true }.sorted { $0.date < $1.date }
+        XCTAssertEqual(dates(deload), ["12/13", "12/14", "12/15", "12/16", "12/17"])
+        XCTAssertEqual(dates(Array(r.s[5...])), ["12/19", "12/20", "12/21", "12/22", "12/23"])
+        try SessionItemEditService.removeInsertedDeloadWeek(
+            SessionItemEditService.planRemoveInsertedDeloadWeek(meso: r.meso, context: r.ctx, now: at(12, 7, 9)), in: r.ctx)
+        XCTAssertEqual(dates(r.s), original)
+    }
+
+    /// Upper A skipped, Lower B trained on its day, then the skip undone: Upper A is next again and the rest follow it.
+    func test_undoingASkip_laysEveryUnstartedSessionOutAgain() throws {
+        let r = try rules()
+        let records = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: records) }
+        try train(r.s[0], on: 7, r.ctx)
+        try SessionItemEditService.skip(r.s[1], now: at(12, 8, 8), in: r.ctx, recordDirectory: records)
+        BlockReschedule.followFirstSet(of: r.s[2], context: r.ctx, now: at(12, 8, 9))
+        try train(r.s[2], on: 8, r.ctx)
+        XCTAssertTrue(try SessionItemEditService.undoSkip(r.s[1], context: r.ctx, now: at(12, 8, 20), recordDirectory: records))
+        // Upper A and Upper B are neighbours once Lower B is done, so the conflict test puts a day between them (12/10 is left empty).
+        XCTAssertEqual(dates([r.s[1]] + Array(r.s[3...])), ["12/9", "12/11", "12/12", "12/14", "12/15", "12/16", "12/17", "12/18"])
+    }
+
+    /// The reported case: Angela's Dec 27 18:48 backup, Rest today on Dec 28. TEST_RUNNER_EP_ANGELA_1227.
+    func test_angelasRestDay_leavesNoTwoLowersTogether() throws {
+        guard let path = ProcessInfo.processInfo.environment["EP_ANGELA_1227"] else { throw XCTSkip("set TEST_RUNNER_EP_ANGELA_1227") }
+        let sandbox = DefaultsSandbox()
+        defer { sandbox.restore() }
+        let c = try BackupTestSupport.makeContainer()
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: URL(fileURLWithPath: path), modelContainer: c)
+        let ctx = ModelContext(c)
+        let now = Calendar.current.date(from: DateComponents(year: 2026, month: 12, day: 28, hour: 12))!
+        pin(now)
+        let meso = try XCTUnwrap(try ctx.fetch(FetchDescriptor<MesoBlock>()).first { $0.status == .active })
+        XCTAssertEqual(meso.style, .flexible)
+        XCTAssertEqual(meso.dayGaps, [1, 1, 1, 1, 2])
+        try SessionItemEditService.applySlide(SessionItemEditService.planRestToday(meso: meso, context: ctx, now: now), in: ctx)
+        let ahead = BlockReschedule.program(of: meso).filter(BlockReschedule.isUnstarted)
+        XCTAssertEqual(ahead.prefix(8).map { d($0.date) }, ["12/29", "12/30", "12/31", "1/1", "1/2", "1/4", "1/5", "1/6"])
+        let halves = RestPatternSuggestion.days(context: ctx)
+        for (a, b) in zip(ahead, ahead.dropFirst()) where Calendar.current.dateComponents([.day], from: a.date, to: b.date).day == 1 && b.dayLabel == "Lower A" {
+            XCTFail("\(a.dayLabel ?? "?") \(d(a.date)) then \(b.dayLabel ?? "?") \(d(b.date)), conflict \(halves(b).conflicts(with: halves(a), keepingHalvesApart: true))")
+        }
+    }
+}
+
+/// What a preview shows is what applying it writes, on a Flexible block, for every route that moves unstarted sessions.
+@MainActor
+final class FlexiblePreviewTests: FlexibleRulesTestCase {
+
+    private typealias Service = SessionItemEditService
+
+    private func rows(_ sessions: [Session]) -> [String] { sessions.map { "\($0.weekIndex) \($0.dayLabel ?? "?") \(d($0.date))" }.sorted() }
+
+    /// `meso`'s sessions as the preview says they will be: each moved one on its new day, the rest where they are.
+    private func previewed(_ meso: MesoBlock, moves: [Service.ShiftedSession], without gone: [Session] = [],
+                           adding: [Service.DeloadSessionPlan] = [], week: Int = 0) -> [String] {
+        let kept = meso.sessions.filter { s in !gone.contains { $0 === s } }
+        let list = kept.map { s -> String in
+            let m = moves.first { $0.session === s }
+            return "\(m?.newWeek ?? s.weekIndex) \(s.dayLabel ?? "?") \(d(m?.newDate ?? s.date))"
+        }
+        return (list + adding.map { "\(week) \($0.dayLabel ?? "?") \(d($0.date))" }).sorted()
+    }
+
+    func test_restToday_previewIsWhatApplies() throws {
+        let r = try rules()
+        let plan = Service.planRestToday(meso: r.meso, context: r.ctx, now: at(12, 7, 9))
+        let shown = previewed(r.meso, moves: plan.moves)
+        try Service.applySlide(plan, in: r.ctx)
+        XCTAssertEqual(rows(r.meso.sessions), shown)
+    }
+
+    func test_move_previewIsWhatApplies() throws {
+        let r = try rules()
+        let plan = Service.planPlaceOverdue(r.s[0], on: at(12, 10, 12), context: r.ctx, now: at(12, 9, 9))
+        XCTAssertNil(plan.refusal)
+        let shown = previewed(r.meso, moves: plan.moves)
+        try Service.applySlide(plan, in: r.ctx)
+        XCTAssertEqual(rows(r.meso.sessions), shown)
+    }
+
+    /// Two days in, week 1 not trained yet, so the sessions before the deload move too.
+    func test_insertDeload_previewIsWhatApplies() throws {
+        for now in [7, 9] {
+            let r = try rules()
+            pin(at(12, now, 9))
+            let plan = Service.planInsertDeloadWeek(meso: r.meso, context: r.ctx, now: at(12, now, 9), week: 2)
+            XCTAssertNil(plan.refusal)
+            let shown = previewed(r.meso, moves: plan.shifted + plan.relaid, adding: plan.deloadSessions, week: 2)
+            try Service.insertDeloadWeek(plan, in: r.ctx)
+            XCTAssertEqual(rows(r.meso.sessions), shown, "12/\(now)")
+            XCTAssertEqual(plan.blockEndAfter.map(d), r.meso.sessions.map(\.date).max().map(d), "12/\(now)")
+        }
+    }
+
+    func test_removeDeload_previewIsWhatApplies() throws {
+        for now in [7, 9] {
+            let r = try rules()
+            pin(at(12, 7, 9))
+            try Service.insertDeloadWeek(Service.planInsertDeloadWeek(meso: r.meso, context: r.ctx, now: at(12, 7, 9), week: 2), in: r.ctx)
+            let plan = Service.planRemoveInsertedDeloadWeek(meso: r.meso, context: r.ctx, now: at(12, now, 9))
+            XCTAssertNil(plan.refusal)
+            let shown = previewed(r.meso, moves: plan.shifted + plan.relaid, without: plan.removals)
+            try Service.removeInsertedDeloadWeek(plan, in: r.ctx)
+            XCTAssertEqual(rows(r.meso.sessions), shown, "12/\(now)")
+            XCTAssertEqual(plan.blockEndAfter.map(d), r.meso.sessions.map(\.date).max().map(d), "12/\(now)")
+        }
+    }
+
+    func test_undoSkip_previewIsWhatApplies() throws {
+        let r = try rules()
+        let records = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: records) }
+        try train(r.s[0], on: 7, r.ctx)
+        try Service.skip(r.s[1], now: at(12, 8, 8), in: r.ctx, recordDirectory: records)
+        BlockReschedule.followFirstSet(of: r.s[2], context: r.ctx, now: at(12, 8, 9))
+        try train(r.s[2], on: 8, r.ctx)
+        let plan = try XCTUnwrap(Service.planUndoSkip(r.s[1], context: r.ctx, now: at(12, 8, 20), recordDirectory: records))
+        let shown = previewed(r.meso, moves: plan.moves + [.init(session: r.s[1], oldDate: r.s[1].date, newDate: plan.date, oldWeek: 1, newWeek: 1)])
+        XCTAssertTrue(try Service.undoSkip(r.s[1], context: r.ctx, now: at(12, 8, 20), recordDirectory: records))
+        XCTAssertEqual(rows(r.meso.sessions), shown)
+    }
+}

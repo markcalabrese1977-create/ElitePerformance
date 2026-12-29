@@ -53,6 +53,16 @@ struct InsertDeloadModel {
         count == 1 ? "1 session moves one week later" : "\(count) sessions move one week later"
     }
 
+    static func moveText(_ plan: Service.InsertDeloadPlan) -> String {
+        plan.laidOut ? laidOutText(plan.shifted + plan.relaid) : moveText(count: plan.shifted.count)
+    }
+
+    /// A Flexible block: the sessions don't move by a week each, the rest days are laid out again.
+    static func laidOutText(_ moves: [Service.ShiftedSession]) -> String {
+        let n = moves.filter { $0.oldDate != $0.newDate }.count
+        return n == 1 ? "1 session moves, keeping your rest days" : "\(n) sessions move, keeping your rest days"
+    }
+
     static func endDateText(_ plan: Service.InsertDeloadPlan) -> String? {
         guard let before = plan.blockEndBefore, let after = plan.blockEndAfter else { return nil }
         let f = Date.FormatStyle(date: .abbreviated, time: .omitted)
@@ -191,7 +201,7 @@ struct InsertDeloadFlow: View {
                         if let week = plan.weekIndex {
                             Text(InsertDeloadModel.introText(week: week))
                         }
-                        Text(InsertDeloadModel.moveText(count: plan.shifted.count))
+                        Text(InsertDeloadModel.moveText(plan))
                         if let end = InsertDeloadModel.endDateText(plan) { Text(end) }
                     } footer: {
                         Text(InsertDeloadModel.unchangedFooter)
@@ -269,6 +279,10 @@ struct RemoveDeloadModel {
 
     static func moveText(count: Int) -> String {
         count == 1 ? "1 session moves one week earlier" : "\(count) sessions move one week earlier"
+    }
+
+    static func moveText(_ plan: Service.RemoveDeloadPlan) -> String {
+        plan.laidOut ? InsertDeloadModel.laidOutText(plan.shifted + plan.relaid) : moveText(count: plan.shifted.count)
     }
 
     static func endDateText(_ plan: Service.RemoveDeloadPlan) -> String? {
@@ -351,7 +365,7 @@ struct RemoveDeloadFlow: View {
                     Section {
                         if let week = plan.weekIndex { Text("Week \(week) is removed.") }
                         Text(RemoveDeloadModel.removalText(plan))
-                        Text(RemoveDeloadModel.moveText(count: plan.shifted.count))
+                        Text(RemoveDeloadModel.moveText(plan))
                         if let end = RemoveDeloadModel.endDateText(plan) { Text(end) }
                     } footer: {
                         Text(RemoveDeloadModel.unchangedFooter)

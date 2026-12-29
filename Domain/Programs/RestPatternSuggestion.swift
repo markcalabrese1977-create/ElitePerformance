@@ -102,14 +102,20 @@ enum RestPatternSuggestion {
 
     /// Credits `items` to a day's muscles by share, the lifter's own exercises included.
     static func credits(context: ModelContext) -> (_ items: [SessionItem], _ day: inout Day) -> Void {
+        let credit = liftCredits(context: context)
+        return { items, day in credit(items.map { ($0.exerciseId, $0.targetSets) }, &day) }
+    }
+
+    /// `credits`, for lifts given as an exercise and its planned sets.
+    static func liftCredits(context: ModelContext) -> (_ lifts: [(exerciseId: String, sets: Int)], _ day: inout Day) -> Void {
         let customs = (try? context.fetch(FetchDescriptor<CustomExercise>())) ?? []
         let mapped = MuscleVolume.customShares(from: customs)
         // An unmapped custom still says which group it trains.
         let coarse = Dictionary(customs.map { ($0.id, MuscleGroup(rawValue: $0.primaryMuscleRaw).flatMap(FineMuscle.primary(forCoarse:))) }, uniquingKeysWith: { a, _ in a })
-        return { items, day in
-            for i in items {
+        return { lifts, day in
+            for i in lifts {
                 let shares = ExerciseMuscleShares.shares(for: i.exerciseId) ?? mapped[i.exerciseId] ?? (coarse[i.exerciseId] ?? nil).map { [$0: 1.0] }
-                if let shares { day.credit(shares, sets: Double(i.targetSets)) }
+                if let shares { day.credit(shares, sets: Double(i.sets)) }
             }
         }
     }
