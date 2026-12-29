@@ -231,7 +231,7 @@ struct AnalyticsView: View {
     }
 
     /// Most logged entries first, then most volume. Ties go by name (and id), so they do not move from one computation to the next.
-    static func listedBefore(_ a: TopExerciseRow, _ b: TopExerciseRow) -> Bool {
+    nonisolated static func listedBefore(_ a: TopExerciseRow, _ b: TopExerciseRow) -> Bool {
         if a.loggedEntries != b.loggedEntries { return a.loggedEntries > b.loggedEntries }
         if a.estimatedVolumeK != b.estimatedVolumeK { return a.estimatedVolumeK > b.estimatedVolumeK }
         return (a.exerciseName, a.exerciseId) < (b.exerciseName, b.exerciseId)
