@@ -245,3 +245,112 @@ final class HistoryListTests: XCTestCase {
         XCTAssertLessThan(built, 60, "of 200")
     }
 }
+
+// MARK: - Analytics
+
+/// Analytics keeps what it computed, computes again when its inputs change, and shows what computing afresh gives.
+@MainActor
+final class AnalyticsCacheTests: XCTestCase {
+    private var keep: [ModelContainer] = []
+    private var sandbox: DefaultsSandbox!
+    private var window: UIWindow?
+
+    override func setUp() async throws { sandbox = DefaultsSandbox() }
+    override func tearDown() async throws {
+        window?.isHidden = true
+        window = nil
+        sandbox.restore()
+    }
+
+    private func day(_ n: Int) -> Date { Calendar.current.date(byAdding: .day, value: n, to: Date())! }
+
+    private func store() throws -> ModelContainer {
+        let c = try ModelContainer(for: AppSchema.makeSchema(), configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none))
+        keep.append(c)
+        let ctx = c.mainContext
+        let block = MesoBlock(name: "Synthetic", startDate: day(-42), status: .active)
+        ctx.insert(block)
+        for n in 0..<40 {
+            let items = ["bench_press", "barbell_curl", "lat_pulldown"].enumerated().map { order, id -> SessionItem in
+                let i = SessionItem(order: order + 1, exerciseId: id, targetReps: 8, targetSets: 3, targetRIR: 2, suggestedLoad: 100, repMin: 6, repMax: 10)
+                i.actualReps = [8, 8, 7]; i.actualLoads = [100 + Double(n), 100, 100]; i.actualRIRs = [2, 2, 1]; i.isCompleted = true
+                return i
+            }
+            let s = Session(date: day(n - 40), status: n % 7 == 0 ? .planned : .completed, weekIndex: n / 7 + 1, dayLabel: "Day \(n % 4 + 1)", items: items)
+            s.meso = block; s.programIndex = n + 1
+            ctx.insert(s)
+        }
+        try ctx.save()
+        return c
+    }
+
+    private func show(_ c: ModelContainer) async throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        for w in scene.windows where type(of: w) == UIWindow.self { w.rootViewController = UIViewController() }
+        let w = UIWindow(windowScene: scene)
+        w.rootViewController = UIHostingController(rootView: AnalyticsView().injectLoadUnit().modelContainer(c))
+        w.makeKeyAndVisible()
+        window = w
+        try await Task.sleep(nanoseconds: 1_000_000_000)
+    }
+
+    func test_aNewAnalyticsScreen_onTheSameData_computesNothing() async throws {
+        let c = try store()
+        RecomputeCounter.reset()
+        try await show(c)
+        XCTAssertEqual(RecomputeCounter.counts(for: c)["analytics"], 1)
+        window?.isHidden = true
+        try await show(c)
+        XCTAssertEqual(RecomputeCounter.counts(for: c)["analytics"], 1, "kept")
+
+        let item = try XCTUnwrap(c.mainContext.fetch(FetchDescriptor<SessionItem>()).first)
+        item.actualReps = [12, 12, 12]
+        try c.mainContext.save()
+        try await Task.sleep(nanoseconds: 1_000_000_000)
+        XCTAssertEqual(RecomputeCounter.counts(for: c)["analytics"], 2, "the data changed")
+    }
+
+    func test_aSaveOrAnotherUnit_replacesTheKeptNumbers() throws {
+        let c = try store()
+        let cutoff = day(-42)
+        func shown(_ unit: LoadUnit) -> [Int] { AnalyticsView.current(in: c.mainContext, unit: unit, mesoCutoff: cutoff).all.map(\.estimatedVolumeK) }
+        let first = shown(.lb)
+        XCTAssertNotEqual(shown(.kg), first, "another unit")
+        XCTAssertEqual(shown(.lb), first)
+        for i in try c.mainContext.fetch(FetchDescriptor<SessionItem>()) { i.actualLoads = [200, 200, 200] }
+        try c.mainContext.save()
+        XCTAssertNotEqual(shown(.lb), first, "the same unit, after a save")
+    }
+
+    /// What the screen is handed, after each kind of change, against computing from a context of its own with nothing kept.
+    func test_theKeptNumbers_equalOnesComputedAfresh() async throws {
+        let c = try store()
+        let cutoff = day(-42)
+        func kept(_ unit: LoadUnit) -> String {
+            _ = ExerciseCatalog.all
+            let key = AnalyticsCache.Key(generation: DataChanges.shared.generation, unit: unit, mesoCutoff: cutoff,
+                                         day: Calendar.current.startOfDay(for: Date()), catalog: ExerciseCatalog.mergeCount)
+            return text(AnalyticsCache.value(for: c, key: key) { AnalyticsView.compute(in: c.mainContext, unit: unit, mesoCutoff: cutoff) })
+        }
+        func afresh(_ unit: LoadUnit) -> String { text(AnalyticsView.compute(in: ModelContext(c), unit: unit, mesoCutoff: cutoff)) }
+        func text(_ d: AnalyticsView.AnalyticsData) -> String {
+            let rows = { (r: [AnalyticsView.TopExerciseRow]) in r.map { "\($0.exerciseId) \($0.loggedEntries) \($0.estimatedVolumeK)" }.joined(separator: ",") }
+            let volume = d.volume.map { v in
+                v.rows.map { "\($0.muscle) \($0.average) \($0.directAverage) \($0.status) \($0.series)" }.joined(separator: ";")
+                    + " | " + v.weeks.map { "\($0.weekStart) \($0.sessionsText)" }.joined(separator: ";") + " | \(v.averagedWeeks) \(v.unmapped.map(\.id))"
+            } ?? "-"
+            return "\(d.total) \(d.completed) \(d.loggedEntries) \(d.completed7) \(d.completed30) [\(rows(d.top))] [\(rows(d.all))] \(volume)"
+        }
+        let first = kept(.lb)
+        XCTAssertEqual(first, afresh(.lb))
+        XCTAssertEqual(kept(.kg), afresh(.kg), "another unit")
+        XCTAssertNotEqual(kept(.kg), first)
+
+        for s in try c.mainContext.fetch(FetchDescriptor<Session>()) where s.weekIndex == 6 {
+            for i in s.items { i.actualLoads = [200, 200, 200] }
+        }
+        try c.mainContext.save()
+        XCTAssertEqual(kept(.lb), afresh(.lb), "after a save")
+        XCTAssertNotEqual(kept(.lb), first)
+    }
+}

@@ -22,6 +22,12 @@ final class DataChanges {
         }
     }
 
+    /// Goes up with every save a screen would hear of, and with `announce`, at once on the saving thread: what something kept outside
+    /// a screen compares to know it is current.
+    private(set) var generation = 0
+    private let generationLock = NSLock()
+    private func advance() { generationLock.lock(); generation += 1; generationLock.unlock() }
+
     /// The stores a did-save notification wrote to.
     static func stores(savedBy note: Notification) -> Set<String> {
         let stores = (note.object as? NSManagedObjectContext)?.persistentStoreCoordinator?.persistentStores
@@ -36,7 +42,7 @@ final class DataChanges {
     }
 
     /// Something a screen shows changed without a save (a setting kept outside the store).
-    func announce() { changed.send([]) }
+    func announce() { advance(); changed.send([]) }
 
     /// The saves of `container`'s own store, and no other's.
     @MainActor func changes(of container: ModelContainer) -> AnyPublisher<Void, Never> {
@@ -49,6 +55,7 @@ final class DataChanges {
 
     private func schedule(_ stores: Set<String>) {
         if Thread.isMainThread && isQuiet { return }
+        advance()
         DispatchQueue.main.async { [self] in
             saved.formUnion(stores)
             if stores.isEmpty { unknown = true }
