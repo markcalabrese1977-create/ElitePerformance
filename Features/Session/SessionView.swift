@@ -2655,7 +2655,7 @@ final class SessionScreenViewModel: ObservableObject {
     }
 
     /// How long typing has to pause before the drafts are stored.
-    static let draftPause: TimeInterval = 0.7
+    static var draftPause: TimeInterval = 0.7     // a test lengthens it, so only an action can store what was typed
 
     /// Rows typed into since the last save, by exercise row, and the pause being waited out.
     private var unsavedDrafts: Set<UUID> = []
