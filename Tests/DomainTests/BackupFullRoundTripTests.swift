@@ -1243,6 +1243,43 @@ final class AutoBackupTests: XCTestCase {
         waitUntil("the mark") { status.lastForegroundDay != nil }
     }
 
+    func test_leftoverExports_onlyTheNamedPurposesOwnDirectoriesAreRemoved() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("ep_sweeproot_\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        func folder(_ name: String, holding files: [String] = ["ElitePerformance_Backup_v1_x.json"]) throws -> URL {
+            let url = root.appendingPathComponent(name, isDirectory: true)
+            try fm.createDirectory(at: url, withIntermediateDirectories: true)
+            for f in files { try Data("{}".utf8).write(to: url.appendingPathComponent(f)) }
+            return url
+        }
+        let leftovers = [try folder("ep_auto_\(UUID().uuidString)"),
+                         try folder("ep_auto_\(UUID().uuidString)", holding: [".dat.nosync0001"]),       // cut off mid-write
+                         try folder("ep_auto_\(UUID().uuidString)", holding: [])]
+        let others = [try folder("ep_snapshot_\(UUID().uuidString)"), try folder("ep_auto_keep"), try folder("Exports"),
+                      try folder("ep_auto_\(UUID().uuidString)", holding: ["ElitePerformance_Backup_v1_x.json", "other.json"])]
+        let file = root.appendingPathComponent("ep_auto_\(UUID().uuidString)")
+        try Data("a file, not a folder".utf8).write(to: file)
+
+        BackupSnapshotExporter.removeLeftoverExports(purpose: "auto", in: root)
+
+        for url in leftovers { XCTAssertFalse(fm.fileExists(atPath: url.path), "removed: \(url.lastPathComponent)") }
+        for url in others + [file] { XCTAssertTrue(fm.fileExists(atPath: url.path), "kept: \(url.lastPathComponent)") }
+    }
+
+    /// The leftover is a real automatic export that was never placed: the app was cut off between the two.
+    @MainActor
+    func test_launch_removesAnInterruptedAutomaticExport() throws {
+        let (c, _) = try populated()
+        let pending = try service(freshStatus()).export(container: c)
+        let leftover = try XCTUnwrap(pending.directory)
+        addTeardownBlock { try? FileManager.default.removeItem(at: leftover) }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: pending.temp.path))
+        let gate = StartupGate(directory: dir, sentinel: DataSentinelStore(), backupFirst: nil, legacyFinder: nil, runBackfills: { _ in })
+        gate.begin(container: c)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: leftover.path))
+    }
+
     @MainActor
     private func spin(_ g: StartupGate, timeout: TimeInterval = 10) {
         let deadline = Date().addingTimeInterval(timeout)

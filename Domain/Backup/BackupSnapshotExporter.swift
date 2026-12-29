@@ -22,13 +22,30 @@ struct InternalExport {
 }
 
 enum BackupSnapshotExporter {
+    private static let exportNamePrefix = "ElitePerformance_Backup_v1_"
+
+    /// Removes the export directories of `purpose` that an earlier run left behind (it was killed before removing its own). Only
+    /// for launch, before this run has made any export. Only a directory named as `exportInternal` names them, holding nothing
+    /// but an export and the hidden file of a write that was cut off, is touched.
+    static func removeLeftoverExports(purpose: String, in root: URL = FileManager.default.temporaryDirectory) {
+        let fm = FileManager.default
+        let prefix = "ep_\(purpose)_"
+        let found = (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
+        for url in found where url.lastPathComponent.hasPrefix(prefix)
+            && UUID(uuidString: String(url.lastPathComponent.dropFirst(prefix.count))) != nil {
+            guard let held = try? fm.contentsOfDirectory(atPath: url.path),          // fails for a plain file
+                  held.allSatisfy({ $0.hasPrefix(exportNamePrefix) || $0.hasPrefix(".") }) else { continue }
+            try? fm.removeItem(at: url)
+        }
+    }
+
     /// `purpose` names the directory ("snapshot", "digest", "auto", "legacy") so a leftover is recognisable.
     static func exportInternal(modelContext: ModelContext, purpose: String, metadata: BackupMetadataDTO = .current()) throws -> InternalExport {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ep_\(purpose)_\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         do {
             let stamp = DateFormatter(); stamp.dateFormat = "yyyy-MM-dd_HH-mm-ss"
-            let name = "ElitePerformance_Backup_v1_\(stamp.string(from: Date()))_\(UUID().uuidString).json"
+            let name = "\(exportNamePrefix)\(stamp.string(from: Date()))_\(UUID().uuidString).json"
             let result = try exportFullBackupJSON(modelContext: modelContext, metadata: metadata, directory: directory, fileName: name)
             return InternalExport(result: result, directory: directory)
         } catch {
