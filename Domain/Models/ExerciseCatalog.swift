@@ -1048,21 +1048,32 @@ struct ExerciseCatalog {
                 dumbbellPullover,
     ]
     static var all: [CatalogExercise] {
-        let userDefaultsCustom = loadUniversalCustomExercises()
+        // Asked once or more per logged item, so the merged list is kept until the stored custom exercises change.
+        let data = UserDefaults.standard.data(forKey: universalCustomKey)
+        mergedLock.lock()
+        defer { mergedLock.unlock() }
+        if let kept = merged, kept.data == data { return kept.list }
 
         // Merge built-in + UserDefaults custom, deduplicating by ID.
         // UserDefaults is the canonical store for custom exercises accessible
         // without a ModelContext — SwiftData is the source of truth but requires
         // a context to query, which static display functions don't have.
         var seen = Set<String>()
-        var merged: [CatalogExercise] = []
-        for ex in builtIn + userDefaultsCustom {
+        var list: [CatalogExercise] = []
+        for ex in builtIn + loadUniversalCustomExercises() {
             if seen.insert(ex.id).inserted {
-                merged.append(ex)
+                list.append(ex)
             }
         }
-        return merged
+        merged = (data, list)
+        mergeCount += 1
+        return list
     }
+
+    private static let mergedLock = NSLock()
+    nonisolated(unsafe) private static var merged: (data: Data?, list: [CatalogExercise])?
+    /// How many times `all` was built. Read by its test.
+    nonisolated(unsafe) private(set) static var mergeCount = 0
 }
 extension ExerciseCatalog {
     private static let legacyExerciseIdAliases: [String: String] = [
