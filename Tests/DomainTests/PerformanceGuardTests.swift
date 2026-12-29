@@ -95,4 +95,58 @@ final class PerformanceGuardTests: XCTestCase {
         try await visit(.history)
         XCTAssertEqual(counts, [1, 1, 1, 1])
     }
+
+    // MARK: The coach line's history walks
+
+    /// A screen over a history rated all 0, with today's session open.
+    private func coachScreen() throws -> (ModelContext, Session, SessionScreenViewModel) {
+        let ctx = try store(sessions: 40)
+        for s in try ctx.fetch(FetchDescriptor<Session>()) where s.status == .completed {
+            for i in s.items { i.actualRIRs = [0, 0, 0] }
+        }
+        EffortTracking.mode = .detailed
+        let today = try XCTUnwrap(ctx.fetch(FetchDescriptor<Session>(sortBy: [SortDescriptor(\Session.date)])).first { $0.status == .planned })
+        today.date = Date()
+        try ctx.save()
+        return (ctx, today, SessionScreenViewModel(session: today))
+    }
+
+    private func log(_ vm: SessionScreenViewModel, _ row: Int, _ set: Int, rir: String, _ ctx: ModelContext) {
+        let id = vm.exercises[row].id
+        vm.updateActualRIR(exerciseID: id, setIndex: set, text: rir)
+        vm.handleSetLogged(exerciseID: id, setIndex: set, context: ctx)
+    }
+
+    /// The line a screen shows after each Log is the one computed with nothing kept, also when this session's own ratings turn the
+    /// mark over and when the last Log completes the session.
+    func test_coachLine_isTheSameAsAFreshOne_afterEveryLog() throws {
+        let (ctx, today, vm) = try coachScreen()
+        for row in 0..<2 {
+            for set in 1...3 {
+                log(vm, row, set, rir: "0", ctx)
+                let item = try XCTUnwrap(SessionScreenViewModel.sessionItem(for: vm.exercises[row], in: today))
+                XCTAssertEqual(vm.exercises[row].coachMessage, SessionScreenViewModel.coachLine(for: item, in: today, context: ctx), "row \(row) set \(set)")
+            }
+        }
+    }
+
+    /// Logs that change neither walk's inputs walk the history once per lift and once per screen.
+    func test_coachLine_walksTheHistoryOncePerScreen() throws {
+        let (ctx, today, vm) = try coachScreen()
+        for (row, set) in [(0, 1), (0, 2), (0, 3), (1, 1), (1, 2)] { log(vm, row, set, rir: "2", ctx) }
+        XCTAssertEqual(vm.coachHistory.cleanWalks, 2, "one per lift")
+        XCTAssertEqual(vm.coachHistory.ratingWalks, 1, "one per screen")
+
+        let all = try ctx.fetch(FetchDescriptor<Session>())
+        let bench = try XCTUnwrap(today.items.first { $0.order == 1 })
+        bench.actualRIRs = [0, 0, 0]
+        XCTAssertTrue(vm.coachHistory.ratingsUninformative(asOf: today, allSessions: all))
+        bench.actualRIRs = [2, 0, 0]
+        XCTAssertFalse(vm.coachHistory.ratingsUninformative(asOf: today, allSessions: all), "this session is read afresh")
+        XCTAssertEqual(vm.coachHistory.ratingWalks, 1)
+
+        vm.refreshFromSession()
+        _ = vm.coachHistory.ratingsUninformative(asOf: today, allSessions: all)
+        XCTAssertEqual(vm.coachHistory.ratingWalks, 2, "read back from the store: walked again")
+    }
 }

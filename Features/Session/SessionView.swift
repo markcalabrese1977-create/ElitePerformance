@@ -1717,6 +1717,43 @@ enum NothingLoggedText {
 
 // MARK: - View Model
 
+/// What a coach line reads from the whole history, computed once per screen instead of on every Log. Neither result can be changed by
+/// what is logged here: the clean count reads days before today, and the ratings mark reads this session afresh each time. A session
+/// dated before today is part of its own history, so nothing of its clean count is kept. Forgotten when the screen reads itself back.
+final class CoachHistory {
+    private struct CleanKey: Hashable { let exercise: String; let wave: String?; let repMin: Int; let day: Date; let uninformative: Bool }
+    private var cleanCounts: [CleanKey: Int] = [:]
+    private var earlier: (upTo: Date, sessions: [Session])?
+
+    /// How often the history was walked.
+    private(set) var cleanWalks = 0
+    private(set) var ratingWalks = 0
+
+    func forget() { cleanCounts = [:]; earlier = nil }
+
+    func ratingsUninformative(asOf session: Session, allSessions: [Session]) -> Bool {
+        if earlier?.upTo != session.date || earlier?.sessions.allSatisfy(\.isLive) == false {
+            ratingWalks += 1
+            earlier = (session.date, CoachingEngine.performedBefore(session, in: allSessions))
+        }
+        return CoachingEngine.lifterRatingsUninformative(asOf: session, earlier: earlier?.sessions ?? [], policy: .shipped)
+    }
+
+    func cleanCount(for item: SessionItem, in session: Session, allSessions: [Session], now: Date, ratingsUninformative: Bool) -> Int {
+        let today = Calendar.current.startOfDay(for: now)
+        let key = CleanKey(exercise: ExerciseCatalog.canonicalExerciseId(for: item.exerciseId), wave: item.waveRaw?.lowercased(),
+                           repMin: item.repMin ?? item.targetReps, day: today, uninformative: ratingsUninformative)
+        let keeps = Calendar.current.startOfDay(for: session.date) >= today
+        if keeps, let count = cleanCounts[key] { return count }
+        cleanWalks += 1
+        let count = LoadProjectionService.consecutiveCleanCount(exerciseId: item.exerciseId, waveRaw: item.waveRaw, repMin: key.repMin,
+                                                                allSessions: allSessions, referenceDate: now,
+                                                                ratingsUninformative: ratingsUninformative)
+        if keeps { cleanCounts[key] = count }
+        return count
+    }
+}
+
 final class SessionScreenViewModel: ObservableObject {
     /// The moment a finished session is stamped as performed (its `date` and `completedAt`). Tests pin it; the app always uses the real time.
     nonisolated(unsafe) static var clock: () -> Date = { Date() }
@@ -1899,8 +1936,12 @@ final class SessionScreenViewModel: ObservableObject {
         persist(using: context)
     }
 
+    /// The two walks over the whole history that a coach line needs, kept while the screen is open (see `CoachHistory`).
+    let coachHistory = CoachHistory()
+
     func refreshFromSession() {
         guard session.isLive else { return }
+        coachHistory.forget()  // other screens may have saved since
         flushDrafts()          // the screen is about to be read back from the store
         let refreshed = SessionScreenViewModel(session: session)
         self.title = refreshed.title
@@ -2019,7 +2060,7 @@ final class SessionScreenViewModel: ObservableObject {
                                                          over: SessionItem.row(matchingItem.dropSetPatternsBySet, idx, ""), unit: loadUnit),
                                     at: idx, in: &matchingItem.dropSetPatternsBySet, blank: "")
 
-                    exercise.coachMessage = Self.coachLine(for: matchingItem, in: session, context: context)
+                    exercise.coachMessage = Self.coachLine(for: matchingItem, in: session, context: context, history: coachHistory)
 
                 }
             }
@@ -2288,7 +2329,7 @@ final class SessionScreenViewModel: ObservableObject {
     // MARK: - Swap Logic
 
     /// The coach's line for one exercise as its item stands: what logging a set shows, and what a change of its set count recomputes.
-    static func coachLine(for matchingItem: SessionItem, in session: Session, context: ModelContext) -> String {
+    static func coachLine(for matchingItem: SessionItem, in session: Session, context: ModelContext, history: CoachHistory? = nil) -> String {
         // Size the bump with the SAME inputs the write-back path
         // (PlanMemoryEngine) uses, so the "increase earned → X" message
         // equals the value written to the next session's plan. Previously
@@ -2301,15 +2342,10 @@ final class SessionScreenViewModel: ObservableObject {
         let recLoadIncrement = UserProfile.loadStep(for: matchingItem.exerciseId, profile: recProfile, unit: recUnit)
         let recCustomExercises = (try? context.fetch(FetchDescriptor<CustomExercise>())) ?? []
         // The lifter-level "ratings not informative" mark, the same one the write-back reads, so the line and the plan agree.
-        let recRatingsUninformative = CoachingEngine.lifterRatingsUninformative(asOf: session, allSessions: allSessionsForRec, policy: .shipped)
-        let cleanCount = LoadProjectionService.consecutiveCleanCount(
-            exerciseId: matchingItem.exerciseId,
-            waveRaw: matchingItem.waveRaw,
-            repMin: matchingItem.repMin ?? matchingItem.targetReps,
-            allSessions: allSessionsForRec,
-            referenceDate: Self.clock(),
-            ratingsUninformative: recRatingsUninformative
-        )
+        let history = history ?? CoachHistory()
+        let recRatingsUninformative = history.ratingsUninformative(asOf: session, allSessions: allSessionsForRec)
+        let cleanCount = history.cleanCount(for: matchingItem, in: session, allSessions: allSessionsForRec,
+                                            now: Self.clock(), ratingsUninformative: recRatingsUninformative)
         // Project the SAME next session the write-back writes to, so the
         // message's peak/lastKnownLoad come from the TARGET wave —
         // identical to PlanMemoryEngine's write. Falls back to the current
