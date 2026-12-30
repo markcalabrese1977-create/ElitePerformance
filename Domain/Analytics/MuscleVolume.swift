@@ -5,6 +5,9 @@ import Foundation
 struct MuscleSetRange: Equatable {
     var min: Double
     var max: Double
+
+    /// "10–20", as shown beside a muscle's sets.
+    var text: String { "\(Int(min))–\(Int(max))" }
 }
 
 /// Default weekly set ranges per fine muscle and how they are stored.
@@ -262,5 +265,11 @@ enum MuscleVolume {
 
     static func status(_ sets: Double, range: MuscleSetRange) -> Status {
         sets < range.min ? .below : (sets > range.max ? .above : .within)
+    }
+
+    /// The label on a week in progress: `status`, except that nothing is "below" while the week is not over.
+    static func soFarStatus(_ sets: Double, range: MuscleSetRange) -> Status? {
+        let s = status(sets, range: range)
+        return s == .below ? nil : s
     }
 }

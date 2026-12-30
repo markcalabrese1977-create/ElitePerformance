@@ -303,7 +303,7 @@ struct MuscleVolumeSection: View {
     var body: some View {
         Section {
             if let s = summary, !s.isEmpty {
-                if let week = s.current { ThisWeekSoFar(week: week) }
+                if let week = s.current { ThisWeekSoFar(week: week, ranges: s.ranges) }
                 if !s.weeks.isEmpty { adherenceHeader(s) }
                 if s.averagedWeeks > 0 {
                     ForEach(s.rows) { row in MuscleVolumeRow(row: row) }
@@ -368,19 +368,38 @@ struct MuscleVolumeSection: View {
     }
 }
 
-/// "This week so far": the week in progress, the same on Analytics and the Meso Summary. No below / within / above: the week is
-/// not over.
+extension MuscleVolume.Status {
+    var color: Color {
+        switch self {
+        case .below: return .orange
+        case .within: return .green
+        case .above: return .red
+        }
+    }
+}
+
+/// "This week so far": the week in progress, the same on Analytics and the Meso Summary. Each muscle's sets beside its range,
+/// with "within" or "above" once they get there; never "below", because the week is not over (`MuscleVolume.soFarStatus`).
 struct ThisWeekSoFar: View {
     let week: MuscleWeek
+    let ranges: [FineMuscle: MuscleSetRange]
 
     static func sessionsLine(_ week: MuscleWeek) -> String {
         "\(week.completedSessions) of \(week.plannedSessions) session\(week.plannedSessions == 1 ? "" : "s") done"
     }
 
-    static func rows(_ week: MuscleWeek) -> [(muscle: FineMuscle, sets: String)] {
+    struct Row {
+        let muscle: FineMuscle
+        let sets: String
+        let range: String
+        let status: MuscleVolume.Status?
+    }
+
+    static func rows(_ week: MuscleWeek, ranges: [FineMuscle: MuscleSetRange]) -> [Row] {
         FineMuscle.allCases.compactMap { m in
             guard let sets = week.sets[m], sets > 0 else { return nil }
-            return (m, String(format: "%.1f", sets))
+            let r = ranges[m] ?? MuscleVolumeRanges.defaults[m] ?? MuscleSetRange(min: 0, max: 0)
+            return Row(muscle: m, sets: String(format: "%.1f", sets), range: r.text, status: MuscleVolume.soFarStatus(sets, range: r))
         }
     }
 
@@ -391,12 +410,16 @@ struct ThisWeekSoFar: View {
                 Spacer()
                 Text(Self.sessionsLine(week)).font(.caption).foregroundStyle(.secondary)
             }
-            ForEach(Self.rows(week), id: \.muscle) { row in
+            ForEach(Self.rows(week, ranges: ranges), id: \.muscle) { row in
                 HStack {
                     Text(row.muscle.displayName).font(.caption)
                     Spacer()
                     Text(row.sets).font(.caption.bold())
+                    Text(row.range).font(.caption2).foregroundStyle(.secondary).frame(width: 48, alignment: .trailing)
+                    Text(row.status?.rawValue ?? "").font(.caption2).foregroundStyle(row.status?.color ?? .secondary)
+                        .frame(width: 52, alignment: .trailing)
                 }
+                .accessibilityElement(children: .combine)
             }
         }
         .padding(.vertical, 2)
@@ -407,19 +430,13 @@ struct ThisWeekSoFar: View {
 struct MuscleVolumeRow: View {
     let row: MuscleVolumeSummary.Row
 
-    private var color: Color {
-        switch row.status {
-        case .below: return .orange
-        case .within: return .green
-        case .above: return .red
-        }
-    }
+    private var color: Color { row.status.color }
 
     var body: some View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(row.muscle.displayName).font(.subheadline)
-                Text("range \(Int(row.range.min))–\(Int(row.range.max))")
+                Text("range \(row.range.text)")
                     .font(.caption2).foregroundStyle(.secondary)
             }
             Spacer(minLength: 4)
