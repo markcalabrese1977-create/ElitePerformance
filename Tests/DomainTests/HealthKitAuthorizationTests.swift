@@ -1708,6 +1708,28 @@ final class HealthKitRecoveryFigureTests: XCTestCase {
         await HealthKitWorkoutSummarySyncService.refreshRecentLinked(in: ctx, now: now ?? Date(), source: src)
     }
 
+    func test_linkingFromHistory_readsTheFigureAtAnyAge() async throws {
+        let ctx = try makeContext()
+        let later = end.addingTimeInterval(30 * 86_400)
+        let automatic = session(ctx)
+        await HealthKitWorkoutSummarySyncService.syncForCompletedSession(automatic, in: ctx, now: later, source: source(sparse))
+        XCTAssertNotNil(automatic.hkWorkoutUUID)
+        XCTAssertEqual(figure(automatic), [nil, nil, nil], "not by itself")
+
+        let second = try makeContext()
+        let tapped = session(second)
+        await HealthKitWorkoutSummarySyncService.linkFromHistory(tapped, in: second, now: later, source: source(sparse))
+        XCTAssertEqual(figure(tapped), [115, 107, 240])
+    }
+
+    func test_theLinkButton_linksFromHistory() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let view = try String(contentsOf: root.appendingPathComponent("Features/History/HistoryView.swift"), encoding: .utf8)
+        let label = try XCTUnwrap(view.range(of: "Label(\"Link Apple Health metrics\""))
+        let button = try XCTUnwrap(view[..<label.lowerBound].range(of: "Button {", options: .backwards))
+        XCTAssertTrue(view[button.lowerBound..<label.lowerBound].contains("HealthKitWorkoutSummarySyncService.linkFromHistory(s, in: context)"))
+    }
+
     func test_aReadingEveryTwoMinutes_takesTheFirstAtLeastTwoMinutesAfter() async throws {
         let s = await synced(try makeContext(), sparse)
         XCTAssertEqual(figure(s), [115, 107, 240])

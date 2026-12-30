@@ -314,6 +314,7 @@ enum HealthKitWorkoutSummarySyncService {
         _ session: Session,
         in context: ModelContext,
         now: Date = Date(),
+        figureAtAnyAge: Bool = false,
         source: HealthKitDataSource = LiveDataSource()
     ) async {
         do {
@@ -362,14 +363,21 @@ enum HealthKitWorkoutSummarySyncService {
             // The lifter may have chosen or removed a workout while Health was being read.
             guard session.hkWorkoutUUID == nil, session.hkWorkoutSetByHand != true else { return }
             write(reading, of: workout, to: session)
-            // An older session gets its recovery figure only from a choice by hand.
-            if isRecent(session, now: now) { reading.figure?.write(to: session) }
+            // An older session gets its recovery figure only when the lifter asks: a choice by hand, or the link button.
+            if figureAtAnyAge || isRecent(session, now: now) { reading.figure?.write(to: session) }
 
             try context.save()
             print("✅ HK workout summary synced to Session")
         } catch {
             print("⚠️ HK sync failed: \(error)")
         }
+    }
+
+    /// "Link Apple Health metrics": the lifter asked, so the recovery figure is read whatever the session's age.
+    @MainActor
+    static func linkFromHistory(_ session: Session, in context: ModelContext, now: Date = Date(),
+                                source: HealthKitDataSource = LiveDataSource()) async {
+        await syncForCompletedSession(session, in: context, now: now, figureAtAnyAge: true, source: source)
     }
 
     // MARK: - Reading a workout

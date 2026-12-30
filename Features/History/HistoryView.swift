@@ -631,7 +631,7 @@ private struct HistoryDayDetailView: View {
 
                         Button {
                             Task { @MainActor in
-                                await HealthKitWorkoutSummarySyncService.syncForCompletedSession(s, in: context)
+                                await HealthKitWorkoutSummarySyncService.linkFromHistory(s, in: context)
                                 HealthKitWorkoutSummarySyncService.scheduleReread(of: s, in: context)
                             }
                         } label: {
