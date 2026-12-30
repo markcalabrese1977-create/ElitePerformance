@@ -190,6 +190,8 @@ enum BackupSnapshotExporter {
                     hkPostWorkoutHeartRateStepSeconds: session.hkPostWorkoutHeartRateStepSeconds,
                     hkGraphComplete: session.hkGraphComplete,
                     hkRecoveryComplete: session.hkRecoveryComplete,
+                    hkRecoverySampleCount: session.hkRecoverySampleCount,
+                    hkWorkoutSetByHand: session.hkWorkoutSetByHand,
                     items: session.items
                         .sorted { $0.order < $1.order }
                         .map { item in

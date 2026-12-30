@@ -39,25 +39,53 @@ private final class FakeSource: HealthKitDataSource {
     }
     func workoutCandidates(from start: Date, to end: Date) async throws -> [HKWorkout] { calls.append("workouts"); return workouts }
     var basal: [BasalEnergy.Sample]?
+    /// Reads Health was never asked about: each throws the error the real query gives for that.
+    var notAsked: Set<String> = []
+    /// Reads that fail as on a locked phone.
+    var locked: Set<String> = []
+    private func refuse(_ read: String) throws {
+        if notAsked.contains(read) { throw HKError(.errorAuthorizationNotDetermined) }
+        if locked.contains(read) { throw HKError(.errorDatabaseInaccessible) }
+    }
     func basalSamples(from start: Date, to end: Date) async throws -> [BasalEnergy.Sample] {
         calls.append("basal")
+        try refuse("basal")
         return basal ?? [BasalEnergy.Sample(source: "watch", start: start, end: end, kilocalories: 120)]
     }
     func heartRateStats(from start: Date, to end: Date) async throws -> (avg: Double, max: Double) {
         calls.append("stats")
+        duringStats?()
+        try refuse("stats")
         if statsFail { throw Boom() }
         return (130, 150)
     }
     func workout(id: UUID) async throws -> HKWorkout? { calls.append("byID"); return workouts.first { $0.uuid == id } }
     var statsFail = false
-    func heartRateSamples(from start: Date, to end: Date) async throws -> [HKQuantitySample] {
+    var samplesFail = false
+    /// Runs while the sync is reading: what the lifter does in the meantime.
+    var duringStats: (() -> Void)?
+    /// Readings with named sources, in place of `samples`.
+    var readings: [HeartReading]?
+    func heartRateSamples(from start: Date, to end: Date) async throws -> [HeartReading] {
         calls.append("samples")
-        return samples.filter { $0.startDate >= start && $0.startDate <= end }
+        try refuse("samples")
+        if samplesFail { throw Boom() }
+        let all = readings ?? samples.map {
+            HeartReading(date: $0.startDate, bpm: $0.quantity.doubleValue(for: HKUnit.count().unitDivided(by: .minute())), source: "watch")
+        }
+        return all.filter { $0.date >= start && $0.date <= end }
     }
-    func restingHeartRateAverage(endingAt end: Date, lookbackDays: Int) async throws -> Double? { calls.append("rhr"); return restingHR }
+    /// The real statistics query does not answer "nothing" with an empty result: it fails with "no data".
+    func restingHeartRateAverage(endingAt end: Date, lookbackDays: Int) async throws -> Double? {
+        calls.append("rhr")
+        try refuse("rhr")
+        guard let restingHR else { throw HKError(.errorNoData) }
+        return restingHR
+    }
     func dateOfBirthComponents() throws -> DateComponents {
         calls.append("dob")
-        guard let birth else { throw Boom() }
+        // As the real call does with no date of birth, or with access to it denied: an error with no HealthKit code.
+        guard let birth else { throw NSError(domain: "Foundation._GenericObjCError", code: 0) }
         return birth
     }
 }
@@ -630,7 +658,7 @@ final class HealthKitMeasuredSeriesTests: XCTestCase {
     }
 
     /// The workout's readings: stopping a minute short of the end, or reaching it.
-    private var cutOff: [HKQuantitySample] { [-2400.0, -1800, -1200, -600, -60].map { beat($0, 140) } }
+    private var cutOff: [HKQuantitySample] { stride(from: -2400.0, through: -60, by: 5).map { beat($0, 140) } }
     private var toTheEnd: [HKQuantitySample] { cutOff + [beat(-10, 120)] }
     /// Five readings in the first 14 seconds after the workout; then the rest of the two minutes.
     private var fiveReadings: [HKQuantitySample] { [(1.0, 150.0), (4, 148), (7, 146), (10, 144), (13, 142)].map { beat($0.0, $0.1) } }
@@ -801,5 +829,684 @@ final class HealthKitRereadScheduleTests: XCTestCase {
     func test_completionAndForegroundScheduleTheReread() throws {
         XCTAssertTrue(try HealthKitSource.text("Features/Session/SessionView.swift").contains("scheduleReread(of: session, in: context)"))
         XCTAssertTrue(try HealthKitSource.text("App/ContentView.swift").contains("scheduleRereads(in: modelContext)"))
+    }
+}
+
+// MARK: - Choosing and removing a session's workout by hand
+
+@MainActor
+final class WorkoutByHandTests: XCTestCase {
+
+    private var container: ModelContainer!
+    private var sandbox: DefaultsSandbox!
+    private var calendar = Calendar.current
+    /// Noon, so the days either side are unambiguous.
+    private lazy var end = calendar.date(bySettingHour: 12, minute: 0, second: 0, of: Date(timeIntervalSince1970: 1_790_000_000))!
+
+    override func setUp() {
+        super.setUp()
+        sandbox = DefaultsSandbox()
+    }
+
+    override func tearDown() {
+        sandbox.restore()
+        super.tearDown()
+    }
+
+    private func makeContext() throws -> ModelContext {
+        container = try BackupTestSupport.makeContainer()
+        return ModelContext(container)
+    }
+
+    /// Ends `after` seconds after the session's completion, with its own calories.
+    private func workout(endingAfter after: Double = 0, minutes: Double = 45, kcal: Double = 300) -> HKWorkout {
+        let stop = end.addingTimeInterval(after)
+        return HKWorkout(activityType: .traditionalStrengthTraining, start: stop.addingTimeInterval(-minutes * 60), end: stop,
+                         duration: minutes * 60, totalEnergyBurned: HKQuantity(unit: .kilocalorie(), doubleValue: kcal),
+                         totalDistance: nil, metadata: nil)
+    }
+
+    private func beats(through w: HKWorkout, bpm: Double) -> [HKQuantitySample] {
+        stride(from: w.startDate.timeIntervalSince1970, through: w.endDate.timeIntervalSince1970 + 120, by: 30).map {
+            let t = Date(timeIntervalSince1970: $0)
+            return HKQuantitySample(type: HKQuantityType(.heartRate),
+                                    quantity: HKQuantity(unit: HKUnit.count().unitDivided(by: .minute()), doubleValue: bpm), start: t, end: t)
+        }
+    }
+
+    private func session(_ ctx: ModelContext, completed: Date? = nil, label: String = "Push") -> Session {
+        let done = completed ?? end
+        let s = Session(date: done, status: .completed, weekIndex: 1, dayLabel: label, items: [])
+        s.startedAt = done.addingTimeInterval(-45 * 60); s.completedAt = done
+        ctx.insert(s)
+        return s
+    }
+
+    private func values(_ s: Session) -> [String] {
+        ["\(s.hkWorkoutUUID ?? "-")", "\(String(describing: s.hkWorkoutStart))", "\(String(describing: s.hkWorkoutEnd))",
+         "\(s.hkDuration)", "\(s.hkActiveCalories)", "\(s.hkTotalCalories)", "\(s.hkAvgHeartRate)", "\(s.hkMaxHeartRate)",
+         "\(s.hkZone1Seconds) \(s.hkZone2Seconds) \(s.hkZone3Seconds) \(s.hkZone4Seconds) \(s.hkZone5Seconds)",
+         "\(s.hkHeartRateSeriesBPM) \(s.hkHeartRateSeriesStepSeconds)",
+         "\(s.hkPostWorkoutHeartRateBPM) \(s.hkPostWorkoutHeartRateStepSeconds)",
+         "\(String(describing: s.hkGraphComplete)) \(String(describing: s.hkRecoveryComplete))"]
+    }
+
+    private func assertNoWorkout(_ s: Session, file: StaticString = #filePath, line: UInt = #line) {
+        let empty = Session(date: end, status: .completed, weekIndex: 1, dayLabel: "x", items: [])
+        XCTAssertEqual(values(s), values(empty), file: file, line: line)
+    }
+
+    private func link(_ w: HKWorkout, _ s: Session, _ ctx: ModelContext, _ source: FakeSource, moving: Bool = false) async throws -> String {
+        switch try await HealthKitWorkoutSummarySyncService.link(w, to: s, in: ctx, moving: moving, source: source) {
+        case .linked: return "linked"
+        case .heldBy(let other): return "held by \(other.dayLabel ?? "")"
+        }
+    }
+
+    func test_theList_isThatDayAndTheDayEitherSide_withTheOverlappingOnesFirst() async throws {
+        let ctx = try makeContext()
+        let s = session(ctx)
+        let during = workout(), partly = workout(endingAfter: -40 * 60, minutes: 20)
+        let dayBefore = workout(endingAfter: -86_400), dayAfter = workout(endingAfter: 86_400)
+        let sameDayLater = workout(endingAfter: 5 * 3600)
+        let twoBefore = workout(endingAfter: -2 * 86_400), twoAfter = workout(endingAfter: 2 * 86_400)
+        let other = session(ctx, completed: end.addingTimeInterval(86_400), label: "Pull")
+        other.hkWorkoutUUID = dayAfter.uuid.uuidString
+        s.hkWorkoutUUID = during.uuid.uuidString
+        let source = FakeSource(workouts: [twoAfter, dayAfter, sameDayLater, partly, dayBefore, twoBefore, during], samples: [])
+        let list = try await HealthKitWorkoutSummarySyncService.workoutChoices(for: s, in: ctx, source: source)
+        XCTAssertEqual(list.map(\.id), [during, partly, dayBefore, sameDayLater, dayAfter].map(\.uuid))
+        XCTAssertEqual(list.map(\.overlaps), [true, true, false, false, false])
+        XCTAssertEqual(list.map(\.isCurrent), [true, false, false, false, false])
+        XCTAssertEqual(list.map { $0.linkedElsewhere?.dayLabel }, [nil, nil, nil, nil, "Pull"])
+    }
+
+    func test_choosingAWorkout_replacesEveryValue_fromThatWorkout() async throws {
+        let ctx = try makeContext()
+        let s = session(ctx)
+        let first = workout(kcal: 300), second = workout(endingAfter: -86_400, minutes: 30, kcal: 111)
+        _ = try await link(first, s, ctx, FakeSource(workouts: [first], samples: beats(through: first, bpm: 140)))
+        XCTAssertFalse(s.hkPostWorkoutHeartRateBPM.isEmpty)
+        XCTAssertGreaterThan(s.hkZone1Seconds + s.hkZone2Seconds + s.hkZone3Seconds + s.hkZone4Seconds + s.hkZone5Seconds, 0)
+
+        let outcome = try await link(second, s, ctx, FakeSource(workouts: [second], samples: beats(through: second, bpm: 101)))
+        XCTAssertEqual(outcome, "linked")
+        XCTAssertEqual(s.hkWorkoutUUID, second.uuid.uuidString)
+        XCTAssertEqual([s.hkWorkoutStart, s.hkWorkoutEnd], [second.startDate, second.endDate])
+        XCTAssertEqual([s.hkDuration, s.hkActiveCalories, s.hkTotalCalories], [1800, 111, 231])
+        XCTAssertEqual(s.hkHeartRateSeriesBPM.first, 101)
+        XCTAssertEqual(s.hkPostWorkoutHeartRateBPM.first, 101)
+        XCTAssertEqual(s.hkWorkoutSetByHand, true)
+
+        // A workout with no heart rate leaves no graph, zones or recovery from the one before.
+        let bare = workout(endingAfter: 3600)
+        _ = try await link(bare, s, ctx, FakeSource(workouts: [bare], samples: []))
+        XCTAssertEqual(s.hkHeartRateSeriesBPM, [])
+        XCTAssertEqual(s.hkPostWorkoutHeartRateBPM, [])
+        XCTAssertEqual(s.hkZone1Seconds + s.hkZone2Seconds + s.hkZone3Seconds + s.hkZone4Seconds + s.hkZone5Seconds, 0)
+        XCTAssertNil(s.hkGraphComplete)
+        XCTAssertNil(s.hkRecoveryComplete)
+    }
+
+    func test_aWorkoutAnotherSessionHolds_isMovedOnlyWhenConfirmed() async throws {
+        let ctx = try makeContext()
+        let w = workout()
+        let holder = session(ctx, label: "Pull"), s = session(ctx)
+        let bystander = session(ctx, label: "Legs")
+        let source = FakeSource(workouts: [w], samples: beats(through: w, bpm: 130))
+        _ = try await link(w, holder, ctx, source)
+        let theirs = workout(endingAfter: 7200)
+        _ = try await link(theirs, bystander, ctx, FakeSource(workouts: [theirs], samples: []))
+        let before = [values(holder), values(s), values(bystander)]
+
+        let asked = try await link(w, s, ctx, source)
+        XCTAssertEqual(asked, "held by Pull")
+        XCTAssertEqual([values(holder), values(s), values(bystander)], before, "asking changes nothing")
+        XCTAssertNil(s.hkWorkoutSetByHand)
+
+        let moved = try await link(w, s, ctx, source, moving: true)
+        XCTAssertEqual(moved, "linked")
+        XCTAssertEqual(s.hkWorkoutUUID, w.uuid.uuidString)
+        assertNoWorkout(holder)
+        XCTAssertEqual(holder.hkWorkoutSetByHand, true, "or the search would give it another one")
+        XCTAssertEqual(values(bystander), before[2])
+        XCTAssertFalse(ctx.hasChanges, "saved")
+    }
+
+    func test_removingAWorkout_clearsTheLinkAndEveryValue() async throws {
+        let ctx = try makeContext()
+        let s = session(ctx)
+        let w = workout()
+        _ = try await link(w, s, ctx, FakeSource(workouts: [w], samples: beats(through: w, bpm: 130)))
+        try HealthKitWorkoutSummarySyncService.removeWorkout(from: s, in: ctx)
+        assertNoWorkout(s)
+        XCTAssertEqual(s.hkWorkoutSetByHand, true)
+        XCTAssertFalse(ctx.hasChanges, "saved")
+    }
+
+    func test_afterARemoval_nothingLinksAWorkoutAgain() async throws {
+        let ctx = try makeContext()
+        let done = Date().addingTimeInterval(-3600)
+        let s = session(ctx, completed: done)
+        let w = HKWorkout(activityType: .traditionalStrengthTraining, start: done.addingTimeInterval(-2700), end: done)
+        try HealthKitWorkoutSummarySyncService.removeWorkout(from: s, in: ctx)
+        let source = FakeSource(workouts: [w], samples: [])
+        await HealthKitWorkoutSummarySyncService.syncForCompletedSession(s, in: ctx, source: source)   // Complete, or the auto-finish
+        await HealthKitWorkoutSummarySyncService.retryRecentUnlinked(in: ctx, source: source)
+        await HealthKitWorkoutSummarySyncService.refreshRecentLinked(in: ctx, source: source)
+        assertNoWorkout(s)
+        XCTAssertEqual(source.calls, [], "Health is not asked")
+    }
+
+    func test_afterAChoice_theMatchRetryAndRefreshKeepIt() async throws {
+        let ctx = try makeContext()
+        let done = Date().addingTimeInterval(-3600)
+        let s = session(ctx, completed: done)
+        let chosen = HKWorkout(activityType: .walking, start: done.addingTimeInterval(-86_400), end: done.addingTimeInterval(-84_000))
+        let better = HKWorkout(activityType: .traditionalStrengthTraining, start: done.addingTimeInterval(-2700), end: done)
+        let source = FakeSource(workouts: [better, chosen], samples: [])
+        _ = try await link(chosen, s, ctx, source)
+        await HealthKitWorkoutSummarySyncService.syncForCompletedSession(s, in: ctx, source: source)
+        await HealthKitWorkoutSummarySyncService.retryRecentUnlinked(in: ctx, source: source)
+        await HealthKitWorkoutSummarySyncService.refreshRecentLinked(in: ctx, source: source)
+        XCTAssertEqual(s.hkWorkoutUUID, chosen.uuid.uuidString)
+        XCTAssertFalse(source.calls.contains("workouts"))
+    }
+
+    func test_theAutomaticMatch_leavesAWorkoutThatAnotherSessionHolds() async throws {
+        let ctx = try makeContext()
+        let w = workout()
+        let holder = session(ctx, label: "Pull")
+        holder.hkWorkoutUUID = w.uuid.uuidString
+        let s = session(ctx)
+        await HealthKitWorkoutSummarySyncService.syncForCompletedSession(s, in: ctx, source: FakeSource(workouts: [w], samples: []))
+        XCTAssertNil(s.hkWorkoutUUID)
+        XCTAssertEqual(holder.hkWorkoutUUID, w.uuid.uuidString)
+        let free = workout(minutes: 20)
+        await HealthKitWorkoutSummarySyncService.syncForCompletedSession(s, in: ctx, source: FakeSource(workouts: [w, free], samples: []))
+        XCTAssertEqual(s.hkWorkoutUUID, free.uuid.uuidString, "the next best one is still taken")
+    }
+
+    func test_aRemovalOrChoiceMadeWhileTheSearchIsReading_stands() async throws {
+        let ctx = try makeContext()
+        let w = workout()
+        let removed = session(ctx)
+        let source = FakeSource(workouts: [w], samples: beats(through: w, bpm: 130))
+        source.duringStats = { MainActor.assumeIsolated { try? HealthKitWorkoutSummarySyncService.removeWorkout(from: removed, in: ctx) } }
+        await HealthKitWorkoutSummarySyncService.syncForCompletedSession(removed, in: ctx, source: source)
+        assertNoWorkout(removed)
+
+        let chosen = session(ctx, label: "Pull")
+        let mine = UUID().uuidString
+        let again = FakeSource(workouts: [w], samples: beats(through: w, bpm: 130))
+        again.duringStats = { MainActor.assumeIsolated { chosen.hkWorkoutUUID = mine; chosen.hkWorkoutSetByHand = true } }
+        await HealthKitWorkoutSummarySyncService.syncForCompletedSession(chosen, in: ctx, source: again)
+        XCTAssertEqual(chosen.hkWorkoutUUID, mine)
+        XCTAssertEqual(chosen.hkHeartRateSeriesBPM, [])
+    }
+
+    func test_aChangeMadeWhileARefreshIsReading_getsNothingFromTheOldWorkout() async throws {
+        let ctx = try makeContext()
+        let done = Date().addingTimeInterval(-3600)
+        let w = HKWorkout(activityType: .traditionalStrengthTraining, start: done.addingTimeInterval(-2700), end: done)
+        let s = session(ctx, completed: done)
+        s.hkWorkoutUUID = w.uuid.uuidString
+        let source = FakeSource(workouts: [w], samples: beats(through: w, bpm: 130))
+        source.duringStats = { MainActor.assumeIsolated { try? HealthKitWorkoutSummarySyncService.removeWorkout(from: s, in: ctx) } }
+        await HealthKitWorkoutSummarySyncService.refreshLinked(s, in: ctx, source: source)
+        assertNoWorkout(s)
+    }
+
+    func test_aChoiceThatCannotBeRead_changesNothing() async throws {
+        let ctx = try makeContext()
+        let old = workout(), new = workout(endingAfter: 3600)
+        let holder = session(ctx, label: "Pull"), s = session(ctx)
+        _ = try await link(old, s, ctx, FakeSource(workouts: [old], samples: beats(through: old, bpm: 130)))
+        _ = try await link(new, holder, ctx, FakeSource(workouts: [new], samples: []))
+        let before = [values(s), values(holder)]
+        let source = FakeSource(workouts: [new], samples: [])
+        source.statsFail = true
+        do {
+            _ = try await link(new, s, ctx, source, moving: true)
+            XCTFail("the read failed")
+        } catch {}
+        XCTAssertEqual([values(s), values(holder)], before)
+    }
+
+    func test_heartRateThatCannotBeRead_stopsAChoice_butNotTheAutomaticLink() async throws {
+        let ctx = try makeContext()
+        let old = workout(), new = workout(endingAfter: 3600)
+        let s = session(ctx)
+        _ = try await link(old, s, ctx, FakeSource(workouts: [old], samples: beats(through: old, bpm: 130)))
+        let before = values(s)
+        let source = FakeSource(workouts: [new], samples: [])
+        source.samplesFail = true
+        do {
+            _ = try await link(new, s, ctx, source)
+            XCTFail("the heart rate could not be read")
+        } catch {}
+        XCTAssertEqual(values(s), before)
+
+        let fresh = session(ctx, label: "Pull")
+        let during = workout(minutes: 30)
+        let failing = FakeSource(workouts: [during], samples: [])
+        failing.samplesFail = true
+        await HealthKitWorkoutSummarySyncService.syncForCompletedSession(fresh, in: ctx, source: failing)
+        XCTAssertEqual(fresh.hkWorkoutUUID, during.uuid.uuidString, "as before: the link and calories are kept")
+        XCTAssertEqual(fresh.hkActiveCalories, 300)
+    }
+
+    private func twin(of w: HKWorkout, _ type: HKWorkoutActivityType, endingAfter extra: Double = 0) -> HKWorkout {
+        HKWorkout(activityType: type, start: w.startDate, end: w.endDate.addingTimeInterval(extra))
+    }
+
+    /// Two workouts alike in everything but their UUIDs: the first in UUID order first.
+    private func inUUIDOrder(_ a: HKWorkout, _ b: HKWorkout) -> [HKWorkout] {
+        [a, b].sorted { $0.uuid.uuidString < $1.uuid.uuidString }
+    }
+
+    func test_oneWorkoutHeldTwice_isListedOnce_strengthFirst_thenTheLaterEnd_thenUUID() async throws {
+        let ctx = try makeContext()
+        let s = session(ctx)
+        // Strength training wins though the other ends later.
+        let strength = workout(), renamed = twin(of: strength, .walking, endingAfter: 0.2)
+        // Neither is strength training: the later end.
+        let walk = twin(of: workout(endingAfter: 3 * 3600), .walking)
+        // Second in UUID order, so only its later end can put it first.
+        var ride = twin(of: walk, .cycling, endingAfter: 0.2)
+        while ride.uuid.uuidString < walk.uuid.uuidString { ride = twin(of: walk, .cycling, endingAfter: 0.2) }
+        let one = workout(endingAfter: 5 * 3600)
+        let pair = inUUIDOrder(one, twin(of: one, .traditionalStrengthTraining))
+        let apart = workout(endingAfter: 3 * 3600 + 2)
+        for workouts in [[strength, renamed, walk, ride, apart] + pair, ([strength, renamed, walk, ride, apart] + pair).reversed()] {
+            let list = try await HealthKitWorkoutSummarySyncService.workoutChoices(for: s, in: ctx,
+                                                                                  source: FakeSource(workouts: workouts, samples: []))
+            XCTAssertEqual(list.map(\.id), [strength.uuid, ride.uuid, apart.uuid, pair[0].uuid], "two seconds later is another workout")
+        }
+    }
+
+    func test_theTwinOfAHeldWorkout_isTheSameWorkout() async throws {
+        let ctx = try makeContext()
+        let one = workout()
+        let pair = inUUIDOrder(one, twin(of: one, .traditionalStrengthTraining))
+        let second = pair[0], first = pair[1]   // the list shows `second`; the other session holds `first`
+        let holder = session(ctx, label: "Pull"), s = session(ctx)
+        _ = try await link(first, holder, ctx, FakeSource(workouts: [first], samples: []))
+        let source = FakeSource(workouts: [first, second], samples: [])
+
+        let list = try await HealthKitWorkoutSummarySyncService.workoutChoices(for: s, in: ctx, source: source)
+        XCTAssertEqual(list.map(\.id), [second.uuid])
+        XCTAssertEqual(list.first?.linkedElsewhere?.dayLabel, "Pull")
+        let mine = try await HealthKitWorkoutSummarySyncService.workoutChoices(for: holder, in: ctx, source: source)
+        XCTAssertEqual(mine.map(\.isCurrent), [true])
+
+        await HealthKitWorkoutSummarySyncService.syncForCompletedSession(s, in: ctx, source: source)
+        XCTAssertNil(s.hkWorkoutUUID, "the automatic search does not take the twin")
+        let asked = try await link(second, s, ctx, source)
+        XCTAssertEqual(asked, "held by Pull")
+        let moved = try await link(second, s, ctx, source, moving: true)
+        XCTAssertEqual(moved, "linked")
+        assertNoWorkout(holder)
+    }
+
+    func test_theAutomaticMatch_takesTheTwinTheListWouldShow() async throws {
+        let one = workout()
+        let pair = inUUIDOrder(one, twin(of: one, .traditionalStrengthTraining))
+        for workouts in [pair, pair.reversed()] {
+            let ctx = try makeContext()
+            let s = session(ctx)
+            await HealthKitWorkoutSummarySyncService.syncForCompletedSession(s, in: ctx, source: FakeSource(workouts: workouts, samples: []))
+            XCTAssertEqual(s.hkWorkoutUUID, pair[0].uuid.uuidString)
+        }
+    }
+
+    func test_aRemovedWorkout_stillCountsForWhichSessionADayShows() {
+        let s = Session(date: end, status: .completed, weekIndex: 1, dayLabel: "Push", items: [])
+        XCTAssertFalse(WorkoutMetricsVisibility.hasWorkoutMark(s))
+        s.hkWorkoutSetByHand = true
+        XCTAssertTrue(WorkoutMetricsVisibility.hasWorkoutMark(s))
+    }
+
+    // MARK: Backups
+
+    private func storeWithEveryState() throws -> ModelContext {
+        let ctx = try makeContext()
+        try PopulatedStoreBuilder.build(in: ctx)
+        let sessions = try ctx.fetch(FetchDescriptor<Session>(sortBy: [SortDescriptor(\.date)]))
+        XCTAssertGreaterThanOrEqual(sessions.count, 3)
+        for s in sessions { s.hkWorkoutSetByHand = nil }
+        sessions[0].hkWorkoutSetByHand = true                                  // chosen
+        sessions[1].hkWorkoutSetByHand = true; sessions[1].hkWorkoutUUID = nil // removed
+        try ctx.save()
+        return ctx
+    }
+
+    private func states(_ ctx: ModelContext) throws -> [String] {
+        try ctx.fetch(FetchDescriptor<Session>(sortBy: [SortDescriptor(\.date)]))
+            .map { "\(String(describing: $0.hkWorkoutSetByHand)) \($0.hkWorkoutUUID ?? "-")" }
+    }
+
+    private func object(_ url: URL) throws -> [String: Any] {
+        var root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        root["exportedAt"] = nil
+        root["metadata"] = nil
+        return root
+    }
+
+    private func export(_ ctx: ModelContext) throws -> URL {
+        let url = try BackupSnapshotExporter.exportFullBackupJSON(modelContext: ctx, fileName: "byhand-\(UUID().uuidString).json").url
+        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+        return url
+    }
+
+    func test_theManualChoice_survivesExportRestoreExport() throws {
+        let source = try storeWithEveryState()
+        let first = try export(source)
+        let fresh = try BackupTestSupport.makeContainer()
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: first, modelContainer: fresh, applyingDeviceSideEffects: false)
+        let second = try export(ModelContext(fresh))
+        XCTAssertEqual(try states(ModelContext(fresh)), try states(source))
+        let a = try XCTUnwrap(try object(first)["sessions"] as? [[String: Any]])
+        let b = try XCTUnwrap(try object(second)["sessions"] as? [[String: Any]])
+        XCTAssertEqual(a.compactMap { $0["hkWorkoutSetByHand"] as? Bool }, [true, true])
+        XCTAssertEqual(NSArray(array: a.sorted { "\($0["id"] ?? "")" < "\($1["id"] ?? "")" }),
+                       NSArray(array: b.sorted { "\($0["id"] ?? "")" < "\($1["id"] ?? "")" }))
+    }
+
+    func test_aBackupWithoutTheKey_restoresAsNeverTouched() throws {
+        let source = try storeWithEveryState()
+        let url = try export(source)
+        var root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        root["sessions"] = try XCTUnwrap(root["sessions"] as? [[String: Any]]).map { session in
+            var s = session; s["hkWorkoutSetByHand"] = nil; return s
+        }
+        try JSONSerialization.data(withJSONObject: root).write(to: url)
+        let fresh = try BackupTestSupport.makeContainer()
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: url, modelContainer: fresh, applyingDeviceSideEffects: false)
+        XCTAssertTrue(try ModelContext(fresh).fetch(FetchDescriptor<Session>()).allSatisfy { $0.hkWorkoutSetByHand == nil })
+    }
+}
+
+// MARK: - Sources that write one reading every minute or two
+
+@MainActor
+final class HealthKitSparseSourceTests: XCTestCase {
+
+    private var container: ModelContainer!
+    private let end = Date(timeIntervalSince1970: 1_790_000_040)   // the start of a clock minute
+    private var mine: HKWorkout!
+
+    override func setUp() async throws {
+        mine = HKWorkout(activityType: .traditionalStrengthTraining, start: end.addingTimeInterval(-45 * 60), end: end)
+    }
+
+    private func makeContext() throws -> ModelContext {
+        container = try BackupTestSupport.makeContainer()
+        return ModelContext(container)
+    }
+
+    private func reading(_ offset: Double, _ bpm: Double, _ source: String = "a") -> HeartReading {
+        HeartReading(date: end.addingTimeInterval(offset), bpm: bpm, source: source)
+    }
+
+    private func every(_ step: Double, from: Double, through: Double, bpm: Double = 130, source: String = "a") -> [HeartReading] {
+        stride(from: from, through: through, by: step).map { reading($0, bpm, source) }
+    }
+
+    private func source(_ readings: [HeartReading]) -> FakeSource {
+        let s = FakeSource(workouts: [mine], samples: [])
+        s.readings = readings
+        return s
+    }
+
+    private func synced(_ ctx: ModelContext, _ readings: [HeartReading]) async -> Session {
+        let s = Session(date: end, status: .completed, weekIndex: 1, dayLabel: "Push", items: [])
+        s.startedAt = end.addingTimeInterval(-45 * 60); s.completedAt = end.addingTimeInterval(600)
+        ctx.insert(s)
+        await HealthKitWorkoutSummarySyncService.syncForCompletedSession(s, in: ctx, source: source(readings))
+        return s
+    }
+
+    private func refresh(_ ctx: ModelContext, _ source: FakeSource) async {
+        await HealthKitWorkoutSummarySyncService.refreshRecentLinked(in: ctx, now: end.addingTimeInterval(3600), source: source)
+    }
+
+    func test_aMinuteTwoSourcesReported_countsOnce_asTheirMean() {
+        let pair = HeartReadings.merged([reading(10, 100, "a"), reading(40, 120, "b"), reading(70, 90, "a")])
+        XCTAssertEqual(pair.map(\.bpm), [110, 90])
+        let dense = every(5, from: 0, through: 55, bpm: 140) + [reading(30, 120, "b")]
+        let merged = HeartReadings.merged(dense)
+        XCTAssertEqual(merged.count, 12, "the denser source keeps its readings")
+        XCTAssertEqual(Set(merged.map(\.bpm)), [130])
+        let one = every(5, from: 0, through: 55)
+        XCTAssertEqual(HeartReadings.merged(one), one, "one source is left as it is")
+    }
+
+    func test_theTypicalGap_isTheMedian() {
+        XCTAssertEqual(HeartReadings.typicalGap([0.0, 90, 180, 270, 900].map { reading($0, 1) }), 90)
+        XCTAssertEqual(HeartReadings.typicalGap([0.0, 60, 180].map { reading($0, 1) }), 90)
+        XCTAssertNil(HeartReadings.typicalGap([reading(0, 1)]))
+    }
+
+    func test_aSparseGraphWithinOneGapOfTheEnd_isComplete_andNotReadAgain() async throws {
+        let ctx = try makeContext()
+        let s = await synced(ctx, every(90, from: -2700, through: -90) + [reading(5, 120), reading(100, 100)])
+        XCTAssertEqual(s.hkGraphComplete, true, "90 seconds short, with a reading every 90 seconds")
+        XCTAssertEqual(s.hkRecoveryComplete, true)
+        let later = source(every(5, from: -2700, through: 120))
+        await refresh(ctx, later)
+        XCTAssertEqual(later.calls, [], "Health is not asked again")
+    }
+
+    func test_aSparseGraphMoreThanOneGapShort_isReadAgain() async throws {
+        let ctx = try makeContext()
+        let s = await synced(ctx, every(90, from: -2700, through: -180))
+        XCTAssertEqual(s.hkGraphComplete, false)
+    }
+
+    func test_aDenseGraphAMinuteShort_isReadAgain() async throws {
+        let ctx = try makeContext()
+        let s = await synced(ctx, every(5, from: -2700, through: -60))
+        XCTAssertEqual(s.hkGraphComplete, false)
+    }
+
+    func test_fewerThanSixReadingsAfterTheWorkout_areCounted_andNotDrawn() async throws {
+        let ctx = try makeContext()
+        let during = every(90, from: -2700, through: -90)
+        let s = await synced(ctx, during + [reading(10, 122), reading(100, 104)])
+        XCTAssertEqual(s.hkPostWorkoutHeartRateBPM, Array(repeating: 122, count: 12) + Array(repeating: 104, count: 9),
+                       "5-second points up to the last reading, at 100 seconds, and none after it")
+        XCTAssertEqual(s.hkPostWorkoutHeartRateStepSeconds, 5)
+        XCTAssertEqual(s.hkRecoverySampleCount, 2)
+        XCTAssertEqual(RecoveryDisplay.of(s), .notRecorded)
+
+        let five = await synced(try makeContext(), during + [1.0, 20, 40, 60, 80].map { reading($0, 110) })
+        XCTAssertEqual(RecoveryDisplay.of(five), .notRecorded)
+        let six = await synced(try makeContext(), during + [1.0, 20, 40, 60, 80, 100].map { reading($0, 110) })
+        XCTAssertEqual(RecoveryDisplay.of(six), .graph)
+        XCTAssertEqual(six.hkRecoverySampleCount, 6)
+    }
+
+    func test_twoSources_areCountedOnce_inWhatIsStored() async throws {
+        let ctx = try makeContext()
+        let during = every(60, from: -2700, through: -60, bpm: 140, source: "a") + every(60, from: -2690, through: -50, bpm: 120, source: "b")
+        let s = await synced(ctx, during + [reading(5, 100, "a"), reading(20, 80, "b")])
+        XCTAssertEqual(Set(s.hkHeartRateSeriesBPM), [130])
+        XCTAssertEqual(s.hkPostWorkoutHeartRateBPM, [90, 90])
+        XCTAssertEqual(s.hkRecoverySampleCount, 1)
+    }
+
+    func test_aRecoveryReReadWithFewerReadings_isNotTaken() async throws {
+        let ctx = try makeContext()
+        let during = every(5, from: -2700, through: -5)
+        let s = await synced(ctx, during + [1.0, 4, 7, 10].map { reading($0, 150) })
+        XCTAssertEqual(s.hkRecoveryComplete, false)
+        await refresh(ctx, source(during + [reading(1, 90), reading(60, 80)]))
+        XCTAssertEqual(s.hkPostWorkoutHeartRateBPM, [150, 150, 150])
+        await refresh(ctx, source(during + [1.0, 4, 7, 10, 117].map { reading($0, 140) }))
+        XCTAssertEqual(s.hkRecoverySampleCount, 5)
+        XCTAssertEqual(s.hkRecoveryComplete, true)
+    }
+
+    func test_whatTheRecoveryPartShows() {
+        func shows(_ series: [Double], counted: Int? = nil, after: Double = 3600) -> RecoveryDisplay {
+            RecoveryDisplay.of(series: series, step: 5, counted: counted, workoutEnd: end, now: end.addingTimeInterval(after))
+        }
+        XCTAssertEqual(shows([1, 2, 3, 4, 5, 6]), .graph, "stored before readings were counted: runs of equal values")
+        XCTAssertEqual(shows([1, 1, 1, 1, 2, 2, 2, 2]), .notRecorded)
+        XCTAssertEqual(shows([1, 1, 1, 1, 2, 2, 2, 2], counted: 8), .graph, "the count wins")
+        XCTAssertEqual(shows([]), .notRecorded)
+        XCTAssertEqual(shows([], after: 60), .nothing, "the two minutes are not over")
+    }
+}
+
+// MARK: - Health with no value to give
+
+@MainActor
+final class HealthKitNoValueTests: XCTestCase {
+
+    private var container: ModelContainer!
+    private let done = Date().addingTimeInterval(-3600)
+    private lazy var mine = HKWorkout(activityType: .traditionalStrengthTraining, start: done.addingTimeInterval(-45 * 60), end: done,
+                                      duration: 45 * 60, totalEnergyBurned: HKQuantity(unit: .kilocalorie(), doubleValue: 300),
+                                      totalDistance: nil, metadata: nil)
+
+    private func makeContext() throws -> ModelContext {
+        container = try BackupTestSupport.makeContainer()
+        return ModelContext(container)
+    }
+
+    private func session(_ ctx: ModelContext) -> Session {
+        let s = Session(date: done, status: .completed, weekIndex: 1, dayLabel: "Push", items: [])
+        s.startedAt = done.addingTimeInterval(-45 * 60); s.completedAt = done
+        ctx.insert(s)
+        return s
+    }
+
+    private func beats(_ from: Double, _ through: Double) -> [HeartReading] {
+        stride(from: from, through: through, by: 10).map { HeartReading(date: done.addingTimeInterval($0), bpm: 130, source: "a") }
+    }
+
+    /// A workout with heart rate through it and after it, and no resting heart rate in Health.
+    private func source(_ readings: [HeartReading]? = nil, restingHR: Double? = nil) -> FakeSource {
+        let s = FakeSource(workouts: [mine], samples: [], restingHR: restingHR)
+        s.readings = readings ?? beats(-2700, 120)
+        return s
+    }
+
+    private func zoneTotal(_ s: Session) -> Double {
+        s.hkZone1Seconds + s.hkZone2Seconds + s.hkZone3Seconds + s.hkZone4Seconds + s.hkZone5Seconds
+    }
+
+    private func assertAllRead(_ s: Session, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertEqual(s.hkWorkoutUUID, mine.uuid.uuidString, "linked", file: file, line: line)
+        XCTAssertFalse(s.hkHeartRateSeriesBPM.isEmpty, "graph", file: file, line: line)
+        XCTAssertGreaterThan(zoneTotal(s), 0, "zones", file: file, line: line)
+        XCTAssertFalse(s.hkPostWorkoutHeartRateBPM.isEmpty, "recovery", file: file, line: line)
+    }
+
+    func test_noRestingHeartRate_aChoiceByHandReadsEverything() async throws {
+        let ctx = try makeContext()
+        let s = session(ctx)
+        _ = try await HealthKitWorkoutSummarySyncService.link(mine, to: s, in: ctx, source: source())
+        assertAllRead(s)
+    }
+
+    func test_noRestingHeartRate_theAutomaticLinkReadsEverything() async throws {
+        let ctx = try makeContext()
+        let s = session(ctx)
+        await HealthKitWorkoutSummarySyncService.syncForCompletedSession(s, in: ctx, source: source())
+        assertAllRead(s)
+    }
+
+    func test_noRestingHeartRate_theRetryReadsEverything() async throws {
+        let ctx = try makeContext()
+        let s = session(ctx)
+        await HealthKitWorkoutSummarySyncService.retryRecentUnlinked(in: ctx, source: source())
+        assertAllRead(s)
+    }
+
+    func test_noRestingHeartRate_theRefreshFillsEverything() async throws {
+        let ctx = try makeContext()
+        let s = session(ctx)
+        s.hkWorkoutUUID = mine.uuid.uuidString
+        await HealthKitWorkoutSummarySyncService.refreshRecentLinked(in: ctx, source: source())
+        assertAllRead(s)
+    }
+
+    func test_noRestingHeartRate_givesThePercentOfMaxZones() async throws {
+        let ctx = try makeContext()
+        let s = session(ctx)
+        let src = FakeSource(workouts: [mine], samples: [], restingHR: nil, birth: DateComponents(year: 1990, month: 1, day: 1))
+        src.readings = beats(-2700, 120)
+        await HealthKitWorkoutSummarySyncService.syncForCompletedSession(s, in: ctx, source: src)
+        // Every reading is 130 against the stand-in maximum of 150 this source reports: 87%, zone 4.
+        XCTAssertEqual(s.hkZone4Seconds, zoneTotal(s))
+        XCTAssertGreaterThan(s.hkZone4Seconds, 0)
+    }
+
+    func test_neverAskedForRestingHeartRate_isNoValue() async throws {
+        let ctx = try makeContext()
+        let s = session(ctx)
+        let src = source(restingHR: 55)
+        src.notAsked = ["rhr"]
+        _ = try await HealthKitWorkoutSummarySyncService.link(mine, to: s, in: ctx, source: src)
+        assertAllRead(s)
+    }
+
+    func test_neverAskedForRestingEnergy_linksWithActiveCalories() async throws {
+        let ctx = try makeContext()
+        let s = session(ctx)
+        let src = source(restingHR: 55)
+        src.notAsked = ["basal"]
+        await HealthKitWorkoutSummarySyncService.syncForCompletedSession(s, in: ctx, source: src)
+        assertAllRead(s)
+        XCTAssertEqual([s.hkActiveCalories, s.hkTotalCalories], [300, 300])
+    }
+
+    func test_neverAskedForHeartRate_linksWithTheCalories() async throws {
+        let ctx = try makeContext()
+        let s = session(ctx)
+        let src = source(restingHR: 55)
+        src.notAsked = ["stats", "samples", "rhr"]
+        _ = try await HealthKitWorkoutSummarySyncService.link(mine, to: s, in: ctx, source: src)
+        XCTAssertEqual(s.hkWorkoutUUID, mine.uuid.uuidString)
+        XCTAssertEqual([s.hkActiveCalories, s.hkTotalCalories], [300, 420])
+        XCTAssertEqual(s.hkHeartRateSeriesBPM, [])
+    }
+
+    func test_aLockedPhone_isStillAFailedRead() async throws {
+        for read in ["basal", "stats", "samples", "rhr"] {
+            let ctx = try makeContext()
+            let s = session(ctx)
+            let src = source(restingHR: 55)
+            src.locked = [read]
+            do {
+                _ = try await HealthKitWorkoutSummarySyncService.link(mine, to: s, in: ctx, source: src)
+                XCTFail("\(read) could not be read")
+            } catch {}
+            XCTAssertNil(s.hkWorkoutUUID, read)
+        }
+    }
+
+    func test_tooFewReadingsForAGraph_stillGivesTheRecovery() async throws {
+        let ctx = try makeContext()
+        let s = session(ctx)
+        _ = try await HealthKitWorkoutSummarySyncService.link(mine, to: s, in: ctx, source: source(beats(10, 120), restingHR: 55))
+        XCTAssertEqual(s.hkHeartRateSeriesBPM, [])
+        XCTAssertFalse(s.hkPostWorkoutHeartRateBPM.isEmpty)
+    }
+
+    func test_aRereadWithNoRestingEnergy_keepsTheStoredTotal() async throws {
+        let ctx = try makeContext()
+        let s = session(ctx)
+        await HealthKitWorkoutSummarySyncService.syncForCompletedSession(s, in: ctx, source: source(beats(-2700, -600), restingHR: 55))
+        XCTAssertEqual(s.hkTotalCalories, 420)
+        XCTAssertEqual(s.hkGraphComplete, false)
+        let later = source(restingHR: 55)
+        later.basal = []
+        await HealthKitWorkoutSummarySyncService.refreshRecentLinked(in: ctx, source: later)
+        XCTAssertEqual(s.hkGraphComplete, true, "the graph was read again")
+        XCTAssertEqual(s.hkTotalCalories, 420)
     }
 }

@@ -248,6 +248,13 @@ final class Session {
     var hkGraphComplete: Bool? = nil
     var hkRecoveryComplete: Bool? = nil
 
+    /// How many real readings the recovery series was made from. nil: stored before they were counted, or none.
+    var hkRecoverySampleCount: Int? = nil
+
+    /// The lifter chose this session's workout by hand, or removed it (then there is no `hkWorkoutUUID`). The automatic
+    /// search leaves such a session's link as it is. nil: never touched by hand.
+    var hkWorkoutSetByHand: Bool? = nil
+
     init(
         id: UUID? = UUID(),
         createdAt: Date? = Date(),

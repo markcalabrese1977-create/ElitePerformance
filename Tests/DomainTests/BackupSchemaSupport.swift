@@ -197,6 +197,8 @@ enum PopulatedStoreBuilder {
         s.plannedDate = date.addingTimeInterval(-86_400)
         s.plannedDateExact = true
         s.hkGraphComplete = true; s.hkRecoveryComplete = true   // non-default: whether each heart-rate series reached its end
+        s.hkRecoverySampleCount = 3   // non-default: the readings behind the recovery series
+        s.hkWorkoutSetByHand = true   // non-default: the workout was chosen by hand
         s.skippedAt = date.addingTimeInterval(86_400)   // non-default: the overdue Skip action
         s.readinessReasonsRaw = [ReadinessReason.stressed.rawValue, ReadinessReason.poorSleep.rawValue]   // non-default: the readiness prompt
         s.shortOnTime = true; s.isReduced = true
