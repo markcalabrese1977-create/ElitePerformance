@@ -1176,5 +1176,7 @@ enum WorkCounter {
 #if DEBUG
     /// Sessions whose items were read to see whether anything was logged.
     nonisolated(unsafe) static var loggedSetReads = 0
+    /// Times the sessions before one session were put in order.
+    nonisolated(unsafe) static var orderingsBefore = 0
 #endif
 }

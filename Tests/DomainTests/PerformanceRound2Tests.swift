@@ -206,6 +206,15 @@ final class HistoryReadingTests: XCTestCase {
         XCTAssertEqual(captions.count, today.items.count)
     }
 
+    func test_theFillInPass_ordersTheSessionsBeforeEachTargetOnce() throws {
+        let (_, _, all) = try world()
+        let ahead = all.filter { $0.status == .planned }
+        XCTAssertGreaterThan(ahead.map(\.items.count).reduce(0, +), ahead.count, "several items a session")
+        WorkCounter.orderingsBefore = 0
+        _ = PlaceholderRefresh.plan(sessions: all, ctx: PlaceholderRefresh.Context(profile: nil, customExercises: [], policy: .shipped))
+        XCTAssertEqual(WorkCounter.orderingsBefore, ahead.count)
+    }
+
     // MARK: end of history-reading tests
 }
 
