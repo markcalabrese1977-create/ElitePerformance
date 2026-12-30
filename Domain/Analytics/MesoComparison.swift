@@ -221,18 +221,11 @@ enum MesoComparer {
         let prsC = Set(events.filter { curSessions.contains($0.sessionKey) }.map(\.sessionKey)).count
         let prsP = Set(events.filter { prevSessions.contains($0.sessionKey) }.map(\.sessionKey)).count
 
-        // Weekly sets per muscle: the last (up to 4) full weeks of each block, adherence-aware.
+        // Weekly sets per muscle: the last (up to 4) complete, counting weeks of each block, as Analytics averages them.
         let shares = MuscleVolume.customShares(from: customs)
         func muscleAverages(_ key: String) -> (avg: [FineMuscle: Double], weeks: Int) {
-            let weeks = MuscleVolume.weekly(in: snapshot, mesoKey: key, asOf: asOf, customShares: shares).filter(\.isComplete)
-            let last = Array(weeks.suffix(4))
-            var used = last.filter { !$0.isIncomplete && !$0.hasDeload }
-            if used.isEmpty { used = last }
-            var out: [FineMuscle: Double] = [:]
-            for m in FineMuscle.allCases {
-                out[m] = used.isEmpty ? 0 : used.map { $0.sets[m] ?? 0 }.reduce(0, +) / Double(used.count)
-            }
-            return (out, used.count)
+            let used = MuscleVolume.countingWeeks(MuscleVolume.weekly(in: snapshot, mesoKey: key, asOf: asOf, customShares: shares), last: 4)
+            return (MuscleVolume.averages(used), used.count)
         }
         let pm = muscleAverages(previous.key), cm = muscleAverages(current.key)
         let ranges = profile?.muscleSetRanges ?? MuscleVolumeRanges.defaults

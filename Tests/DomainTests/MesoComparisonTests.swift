@@ -10,12 +10,12 @@ final class MesoComparisonTests: XCTestCase {
     private var counter = 0
 
     private func sets(_ n: Int, _ id: String, load: Double, reps: [Int] = [8, 8, 8], meso: String, letter: String? = "a",
-                      label: String = "Push", coarse: MuscleGroup = .chest, name: String? = nil, key explicitKey: String? = nil) -> [SetRecord] {
+                      label: String = "Push", coarse: MuscleGroup = .chest, name: String? = nil, key explicitKey: String? = nil, week: Int = 1) -> [SetRecord] {
         counter += 1
         let key = explicitKey ?? "s\(n)-\(id)-\(counter)"
         return reps.enumerated().map { i, r in
             SetRecord(
-                sessionKey: key, sessionDate: day(n), status: .completed, weekIndex: 1, dayLabel: label, mesoKey: meso,
+                sessionKey: key, sessionDate: day(n), status: .completed, weekIndex: week, dayLabel: label, mesoKey: meso,
                 exerciseId: id, exerciseName: name ?? id, muscle: coarse, isBodyweight: false,
                 waveLetter: letter, isDeloadWaveItem: false, isInsertedDeload: false, isDeloadWeek: false, isMaintenance: false,
                 rowIndex: i, isTop: false, plannedReps: 8, plannedLoad: load, repMin: 6, repMax: 12, targetRIRMin: 1, targetRIRMax: 2,
@@ -29,9 +29,9 @@ final class MesoComparisonTests: XCTestCase {
         MesoInfo(key: key, name: key, startDate: day(start), isMaintenance: maint, previousKey: prev)
     }
 
-    private func rec(_ key: String, _ d: Int, meso: String, status: SessionStatus = .completed) -> SessionRecord {
+    private func rec(_ key: String, _ d: Int, meso: String, status: SessionStatus = .completed, week: Int = 1) -> SessionRecord {
         SessionRecord(key: key, date: day(d), plannedDate: day(d), plannedDateIsExact: true, completedAt: nil, status: status,
-                      weekIndex: 1, dayLabel: "Push", mesoKey: meso, mesoName: meso, isMaintenance: false, isInsertedDeload: false,
+                      weekIndex: week, dayLabel: "Push", mesoKey: meso, mesoName: meso, isMaintenance: false, isInsertedDeload: false,
                       isDeloadWeek: false, readiness: .normal, readinessStars: 0, hkDuration: 0)
     }
 
@@ -133,9 +133,14 @@ final class MesoComparisonTests: XCTestCase {
     func test_muscleAverages_andBelowRangeNote() throws {
         // previous block: leg extensions 12 sets/week for 4 weeks; new block: 6 sets/week
         var all: [SetRecord] = []
-        for w in 0..<4 { all += sets(7 + w * 7, "leg_extension", load: 100, reps: Array(repeating: 10, count: 12), meso: "old", label: "Legs", coarse: .quads) }
-        for w in 0..<4 { all += sets(107 + w * 7, "leg_extension", load: 100, reps: Array(repeating: 10, count: 6), meso: "new", label: "Legs", coarse: .quads) }
-        let c = try XCTUnwrap(compare(all, asOf: 300))
+        var sessions: [SessionRecord] = []
+        for w in 0..<4 {
+            all += sets(7 + w * 7, "leg_extension", load: 100, reps: Array(repeating: 10, count: 12), meso: "old", label: "Legs", coarse: .quads, week: w + 1)
+            all += sets(107 + w * 7, "leg_extension", load: 100, reps: Array(repeating: 10, count: 6), meso: "new", label: "Legs", coarse: .quads, week: w + 1)
+            sessions.append(rec("old\(w)", 7 + w * 7, meso: "old", week: w + 1))
+            sessions.append(rec("new\(w)", 107 + w * 7, meso: "new", week: w + 1))
+        }
+        let c = try XCTUnwrap(compare(all, sessions: sessions, asOf: 300))
         let quads = try XCTUnwrap(c.muscles.first { $0.muscle == .quads })
         XCTAssertEqual(quads.previousAverage, 12, accuracy: 1e-9)
         XCTAssertEqual(quads.currentAverage, 6, accuracy: 1e-9)
@@ -556,12 +561,13 @@ final class MesoComparisonTests: XCTestCase {
     }
 
     func test_mesoMuscleSection_emptyState_noCompleteWeek_andUnmappedSets() {
-        // one PARTIAL week (the asOf is mid-week) of a custom exercise: no complete week, so no weekly average
+        // one PARTIAL week (a session of it is still open) of a custom exercise: no complete week, so no weekly average
         let cs = sets(4, "custom_x", load: 100, reps: [8, 8, 8], meso: "m1", coarse: .back)
-        let sum = MuscleVolume.summary(snapshot: AnalyticsSnapshot(sessions: [rec("a", 4, meso: "m1")], sets: cs),
+        let sum = MuscleVolume.summary(snapshot: AnalyticsSnapshot(sessions: [rec("a", 4, meso: "m1"), rec("b", 6, meso: "m1", status: .planned)], sets: cs),
                                        customs: [], profile: nil, asOf: day(5), mesoKey: "m1", wholeBlock: true)
         XCTAssertEqual(sum.averagedWeeks, 0)
-        XCTAssertTrue(sum.isEmpty, "no complete week")
+        XCTAssertTrue(sum.weeks.isEmpty, "no complete week")
+        XCTAssertEqual(sum.current?.mesoWeek, 1, "the week in progress is shown on its own")
         XCTAssertEqual(sum.rows.allSatisfy { $0.average == 0 }, true)
         XCTAssertEqual(sum.unmapped.map(\.sets), [3], "the unmapped sets are still reported, with a way to map them")
         // and with no training at all
@@ -572,8 +578,12 @@ final class MesoComparisonTests: XCTestCase {
 
     func test_mesoMuscleSection_wholeBlockAveragesEveryCompleteWeek() {
         var all: [SetRecord] = []
-        for w in 0..<6 { all += sets(7 + w * 7, "leg_extension", load: 100, reps: Array(repeating: 10, count: 8), meso: "m1", coarse: .quads) }
-        let sum = MuscleVolume.summary(snapshot: AnalyticsSnapshot(sessions: [], sets: all), customs: [], profile: nil, asOf: day(90), mesoKey: "m1", wholeBlock: true)
+        var sessions: [SessionRecord] = []
+        for w in 0..<6 {
+            all += sets(7 + w * 7, "leg_extension", load: 100, reps: Array(repeating: 10, count: 8), meso: "m1", coarse: .quads, week: w + 1)
+            sessions.append(rec("w\(w)", 7 + w * 7, meso: "m1", week: w + 1))
+        }
+        let sum = MuscleVolume.summary(snapshot: AnalyticsSnapshot(sessions: sessions, sets: all), customs: [], profile: nil, asOf: day(90), mesoKey: "m1", wholeBlock: true)
         XCTAssertEqual(sum.averagedWeeks, 6, "all six complete weeks, not the last four")
         XCTAssertEqual(sum.rows.first { $0.muscle == .quads }?.average, 8)
         XCTAssertEqual(sum.rows.first { $0.muscle == .quads }?.status, .within)

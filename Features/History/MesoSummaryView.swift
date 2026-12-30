@@ -125,6 +125,10 @@ struct MesoSummaryView: View {
                     Button("Close") { dismiss() }
                 }
             }
+            .onReceive(DataChanges.shared.changes(of: context.container)) {
+                buildAnalysis()
+                remaining = MesoRemaining.of(meso)
+            }
             .onAppear {
                             buildAnalysis()
                             let r = MesoRemaining.of(meso)
@@ -166,6 +170,7 @@ struct MesoSummaryView: View {
     // MARK: - Build analysis
 
     private func buildAnalysis() {
+            RecomputeCounter.count("mesoSummary", context)
             let descriptor = FetchDescriptor<Session>(
                 sortBy: [SortDescriptor(\Session.date, order: .forward)]
             )
@@ -1044,9 +1049,11 @@ struct MesoComparisonSection: View {
             }
         }
         .task { load() }
+        .onReceive(DataChanges.shared.changes(of: context.container)) { load() }
     }
 
     private func load() {
+        RecomputeCounter.count("mesoComparison", context)
         let sessions = (try? context.fetch(FetchDescriptor<Session>())) ?? []
         let blocks = (try? context.fetch(FetchDescriptor<MesoBlock>())) ?? []
         let customs = (try? context.fetch(FetchDescriptor<CustomExercise>())) ?? []
@@ -1114,7 +1121,7 @@ struct MesoComparisonSection: View {
     }
 
     private func musclesGroup(_ c: MesoComparison) -> some View {
-        DisclosureGroup("Weekly sets per muscle (last \(c.previousWeeksAveraged) / \(c.currentWeeksAveraged) full weeks)") {
+        DisclosureGroup("Weekly sets per muscle (last \(c.previousWeeksAveraged) / \(c.currentWeeksAveraged) counting weeks)") {
             VStack(spacing: 4) {
                 ForEach(c.muscles, id: \.muscle) { m in
                     HStack {
@@ -1167,12 +1174,13 @@ struct MesoMuscleSection: View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Weekly hard sets by muscle").font(.subheadline.bold())
             if let s = summary {
-                if s.isEmpty || s.averagedWeeks == 0 {
-                    Text("No complete training week in this block yet, so there is no weekly average.")
+                if let week = s.current { ThisWeekSoFar(week: week) }
+                if s.averagedWeeks == 0 {
+                    Text("No complete, counting week in this block yet, so there is no weekly average.")
                         .font(.caption).foregroundStyle(.secondary)
                         .accessibilityIdentifier("mesoMuscleEmpty")
                 } else {
-                    Text("Average of \(s.averagedWeeks) complete week\(s.averagedWeeks == 1 ? "" : "s") (weeks under 70% of planned sessions and deload weeks are left out). A synergist counts 0.25–0.5 of a set.")
+                    Text(Self.averageCaption(s))
                         .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     ForEach(s.rows) { row in
                         HStack {
@@ -1199,9 +1207,15 @@ struct MesoMuscleSection: View {
         .padding()
         .background(RoundedRectangle(cornerRadius: 16).fill(Color(.systemBackground)).shadow(radius: 2, y: 1))
         .task(id: refresh) { load() }
+        // A session finished (or anything else saved) while the summary is up: read again.
+        .onReceive(DataChanges.shared.changes(of: context.container)) { load() }
         .sheet(isPresented: $showUnmapped, onDismiss: { refresh = UUID() }) {
             UnmappedExercisesSheet(items: summary?.unmapped ?? [])
         }
+    }
+
+    static func averageCaption(_ s: MuscleVolumeSummary) -> String {
+        "Average of the complete, counting weeks across this block (\(s.averagedWeeks) week\(s.averagedWeeks == 1 ? "" : "s")). Weeks under 70% of planned sessions, deload weeks and the week in progress are left out. A synergist counts 0.25–0.5 of a set."
     }
 
     private func color(_ s: MuscleVolume.Status) -> Color {
@@ -1209,12 +1223,18 @@ struct MesoMuscleSection: View {
     }
 
     private func load() {
+        RecomputeCounter.count("mesoMuscle", context)
+        summary = Self.summary(of: meso, in: context)
+    }
+
+    /// The table's numbers.
+    static func summary(of meso: MesoBlock, in context: ModelContext, asOf: Date = Date()) -> MuscleVolumeSummary {
         let sessions = (try? context.fetch(FetchDescriptor<Session>())) ?? []
         let customs = (try? context.fetch(FetchDescriptor<CustomExercise>())) ?? []
         let profile = try? context.fetch(FetchDescriptor<UserProfile>()).first
         let engine = AnalyticsEngine(sessions: sessions, customExercises: customs, bodyWeight: profile?.bodyWeight)
         let key = meso.id?.uuidString ?? "\(meso.persistentModelID)"
-        summary = MuscleVolume.summary(snapshot: engine.snapshot, customs: customs, profile: profile, asOf: Date(), mesoKey: key, wholeBlock: true)
+        return MuscleVolume.summary(snapshot: engine.snapshot, customs: customs, profile: profile, asOf: asOf, mesoKey: key, wholeBlock: true)
     }
 }
 
