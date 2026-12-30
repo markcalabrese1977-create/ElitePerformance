@@ -18,6 +18,28 @@ protocol HealthKitDataSource {
     func dateOfBirthComponents() throws -> DateComponents
 }
 
+/// The reads a session can do without. Health has two errors that only say it has no value to give: nothing in the range
+/// (the resting-heart-rate statistics query answers so), and a type it was never asked about. Both give nothing here; any
+/// other error, such as a locked phone, is still a failed read.
+extension HealthKitDataSource {
+    func basalIfAny(from start: Date, to end: Date) async throws -> [BasalEnergy.Sample] {
+        do { return try await basalSamples(from: start, to: end) } catch where meansNoValue(error) { return [] }
+    }
+    func heartRateStatsIfAny(from start: Date, to end: Date) async throws -> (avg: Double, max: Double) {
+        do { return try await heartRateStats(from: start, to: end) } catch where meansNoValue(error) { return (0, 0) }
+    }
+    func heartRateIfAny(from start: Date, to end: Date) async throws -> [HeartReading] {
+        do { return try await heartRateSamples(from: start, to: end) } catch where meansNoValue(error) { return [] }
+    }
+    func restingHeartRateIfAny(endingAt end: Date, lookbackDays: Int) async throws -> Double? {
+        do { return try await restingHeartRateAverage(endingAt: end, lookbackDays: lookbackDays) } catch where meansNoValue(error) { return nil }
+    }
+    private func meansNoValue(_ error: Error) -> Bool {
+        let code = (error as? HKError)?.code
+        return code == .errorNoData || code == .errorAuthorizationNotDetermined
+    }
+}
+
 /// One heart-rate reading, and which app or device wrote it.
 struct HeartReading: Equatable {
     let date: Date
@@ -321,16 +343,18 @@ enum HealthKitWorkoutSummarySyncService {
         reading.active = workout.totalEnergyBurned?.doubleValue(for: .kilocalorie()) ?? 0
 
         // v1: “Total Calories” approximation (active + basal in interval)
-        reading.total = reading.active + BasalEnergy.kilocalories(try await source.basalSamples(from: start, to: end), from: start, to: end)
-        (reading.avgHR, reading.maxHR) = try await source.heartRateStats(from: start, to: end)
+        reading.total = reading.active + BasalEnergy.kilocalories(try await source.basalIfAny(from: start, to: end), from: start, to: end)
+        (reading.avgHR, reading.maxHR) = try await source.heartRateStatsIfAny(from: start, to: end)
 
         do {
-            let samples = HeartReadings.merged(try await source.heartRateSamples(from: start, to: end))
-            guard samples.count >= 2 else { return reading }
+            let samples = HeartReadings.merged(try await source.heartRateIfAny(from: start, to: end))
             let gap = HeartReadings.typicalGap(samples)
-            reading.graph = downsampleHRSeries(samples: samples, start: start, end: end, maxPoints: 140, typicalGap: gap)
-            let birth = (try? context.fetch(FetchDescriptor<UserProfile>()))?.first?.birthDateOverride
-            reading.zones = try await zoneDurations(samples, workoutStart: start, maxHR: reading.maxHR, profileBirthDate: birth, source: source)
+            if samples.count >= 2 {
+                reading.graph = downsampleHRSeries(samples: samples, start: start, end: end, maxPoints: 140, typicalGap: gap)
+                let birth = (try? context.fetch(FetchDescriptor<UserProfile>()))?.first?.birthDateOverride
+                reading.zones = try await zoneDurations(samples, workoutStart: start, maxHR: reading.maxHR, profileBirthDate: birth, source: source)
+            }
+            // Read whether or not the workout itself has readings enough for a graph.
             reading.recovery = try await recoverySeries(after: end, typicalGap: gap, source: source)
         } catch {
             guard keepingWhatFails else { throw error }
@@ -494,7 +518,7 @@ enum HealthKitWorkoutSummarySyncService {
     /// it was made from decides whether it is drawn.
     private static func recoverySeries(after end: Date, typicalGap: TimeInterval?, source: HealthKitDataSource) async throws -> Recovery? {
         let until = end.addingTimeInterval(recoveryLength)
-        let samples = HeartReadings.merged(try await source.heartRateSamples(from: end, to: until))
+        let samples = HeartReadings.merged(try await source.heartRateIfAny(from: end, to: until))
         guard !samples.isEmpty else { return nil }
         return (downsampleHRSeries(samples: samples, start: end, end: until, maxPoints: 24, typicalGap: typicalGap), samples.count)
     }
@@ -524,7 +548,7 @@ enum HealthKitWorkoutSummarySyncService {
             // An empty series waits for the two minutes to be over; a partial one is read whenever asked.
             if needsRecovery,
                !session.hkPostWorkoutHeartRateBPM.isEmpty || now >= workout.endDate.addingTimeInterval(recoveryLength) {
-                let during = HeartReadings.merged(try await source.heartRateSamples(from: workout.startDate, to: workout.endDate))
+                let during = HeartReadings.merged(try await source.heartRateIfAny(from: workout.startDate, to: workout.endDate))
                 if let post = try await recoverySeries(after: workout.endDate, typicalGap: HeartReadings.typicalGap(during), source: source),
                    session.hkWorkoutUUID == id.uuidString,
                    // A re-read never shortens what is stored.
@@ -570,13 +594,17 @@ enum HealthKitWorkoutSummarySyncService {
         let active = workout.totalEnergyBurned?.doubleValue(for: .kilocalorie()) ?? 0
         var total = 0.0
         if replacing || session.hkTotalCalories == 0 {
-            total = active + BasalEnergy.kilocalories(try await source.basalSamples(from: start, to: end), from: start, to: end)
+            let basal = try await source.basalIfAny(from: start, to: end)
+            // With no resting energy to add, active calories alone never replace a stored total.
+            if !basal.isEmpty || session.hkTotalCalories == 0 {
+                total = active + BasalEnergy.kilocalories(basal, from: start, to: end)
+            }
         }
         var stats: (avg: Double, max: Double) = (0, 0)
         if replacing || session.hkAvgHeartRate == 0 || session.hkMaxHeartRate == 0 {
-            stats = try await source.heartRateStats(from: start, to: end)
+            stats = try await source.heartRateStatsIfAny(from: start, to: end)
         }
-        let samples = HeartReadings.merged(try await source.heartRateSamples(from: start, to: end))
+        let samples = HeartReadings.merged(try await source.heartRateIfAny(from: start, to: end))
         var series: HeartRateSeries?
         var zones: (z1: Double, z2: Double, z3: Double, z4: Double, z5: Double)?
         if samples.count >= 2 {
@@ -790,7 +818,7 @@ enum HealthKitWorkoutSummarySyncService {
     /// With no age there is no HRR model: the legacy %-of-max zones are used instead, never an assumed age.
     private static func zoneDurations(_ samples: [HeartReading], workoutStart: Date, maxHR: Double, profileBirthDate: Date?,
                                       source: HealthKitDataSource) async throws -> (z1: Double, z2: Double, z3: Double, z4: Double, z5: Double) {
-        let rhr30 = try await source.restingHeartRateAverage(endingAt: workoutStart, lookbackDays: 30)
+        let rhr30 = try await source.restingHeartRateIfAny(endingAt: workoutStart, lookbackDays: 30)
         let ageYears = HeartRateAge.ageYears(
             healthKitBirth: try? source.dateOfBirthComponents(),
             profileOverride: profileBirthDate,
