@@ -662,13 +662,20 @@ private struct HistoryDayDetailView: View {
                         )
                     }
 
-                    if !s.hkPostWorkoutHeartRateBPM.isEmpty, s.hkPostWorkoutHeartRateStepSeconds > 0 {
+                    switch RecoveryDisplay.of(s) {
+                    case .graph:
                         HeartRateSparklineView(
                             title: "Recovery (post-workout)",
                             series: s.hkPostWorkoutHeartRateBPM,
                             stepSeconds: s.hkPostWorkoutHeartRateStepSeconds,
                             height: 72
                         )
+                    case .notRecorded:
+                        Text("Recovery not recorded for this workout")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    case .nothing:
+                        EmptyView()
                     }
 
                     HStack {

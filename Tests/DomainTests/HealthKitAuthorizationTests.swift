@@ -54,10 +54,15 @@ private final class FakeSource: HealthKitDataSource {
     var samplesFail = false
     /// Runs while the sync is reading: what the lifter does in the meantime.
     var duringStats: (() -> Void)?
-    func heartRateSamples(from start: Date, to end: Date) async throws -> [HKQuantitySample] {
+    /// Readings with named sources, in place of `samples`.
+    var readings: [HeartReading]?
+    func heartRateSamples(from start: Date, to end: Date) async throws -> [HeartReading] {
         calls.append("samples")
         if samplesFail { throw Boom() }
-        return samples.filter { $0.startDate >= start && $0.startDate <= end }
+        let all = readings ?? samples.map {
+            HeartReading(date: $0.startDate, bpm: $0.quantity.doubleValue(for: HKUnit.count().unitDivided(by: .minute())), source: "watch")
+        }
+        return all.filter { $0.date >= start && $0.date <= end }
     }
     func restingHeartRateAverage(endingAt end: Date, lookbackDays: Int) async throws -> Double? { calls.append("rhr"); return restingHR }
     func dateOfBirthComponents() throws -> DateComponents {
@@ -635,7 +640,7 @@ final class HealthKitMeasuredSeriesTests: XCTestCase {
     }
 
     /// The workout's readings: stopping a minute short of the end, or reaching it.
-    private var cutOff: [HKQuantitySample] { [-2400.0, -1800, -1200, -600, -60].map { beat($0, 140) } }
+    private var cutOff: [HKQuantitySample] { stride(from: -2400.0, through: -60, by: 5).map { beat($0, 140) } }
     private var toTheEnd: [HKQuantitySample] { cutOff + [beat(-10, 120)] }
     /// Five readings in the first 14 seconds after the workout; then the rest of the two minutes.
     private var fiveReadings: [HKQuantitySample] { [(1.0, 150.0), (4, 148), (7, 146), (10, 144), (13, 142)].map { beat($0.0, $0.1) } }
@@ -1182,5 +1187,138 @@ final class WorkoutByHandTests: XCTestCase {
         let fresh = try BackupTestSupport.makeContainer()
         _ = try BackupSnapshotImporter.importFullBackupJSON(from: url, modelContainer: fresh, applyingDeviceSideEffects: false)
         XCTAssertTrue(try ModelContext(fresh).fetch(FetchDescriptor<Session>()).allSatisfy { $0.hkWorkoutSetByHand == nil })
+    }
+}
+
+// MARK: - Sources that write one reading every minute or two
+
+@MainActor
+final class HealthKitSparseSourceTests: XCTestCase {
+
+    private var container: ModelContainer!
+    private let end = Date(timeIntervalSince1970: 1_790_000_040)   // the start of a clock minute
+    private var mine: HKWorkout!
+
+    override func setUp() async throws {
+        mine = HKWorkout(activityType: .traditionalStrengthTraining, start: end.addingTimeInterval(-45 * 60), end: end)
+    }
+
+    private func makeContext() throws -> ModelContext {
+        container = try BackupTestSupport.makeContainer()
+        return ModelContext(container)
+    }
+
+    private func reading(_ offset: Double, _ bpm: Double, _ source: String = "a") -> HeartReading {
+        HeartReading(date: end.addingTimeInterval(offset), bpm: bpm, source: source)
+    }
+
+    private func every(_ step: Double, from: Double, through: Double, bpm: Double = 130, source: String = "a") -> [HeartReading] {
+        stride(from: from, through: through, by: step).map { reading($0, bpm, source) }
+    }
+
+    private func source(_ readings: [HeartReading]) -> FakeSource {
+        let s = FakeSource(workouts: [mine], samples: [])
+        s.readings = readings
+        return s
+    }
+
+    private func synced(_ ctx: ModelContext, _ readings: [HeartReading]) async -> Session {
+        let s = Session(date: end, status: .completed, weekIndex: 1, dayLabel: "Push", items: [])
+        s.startedAt = end.addingTimeInterval(-45 * 60); s.completedAt = end.addingTimeInterval(600)
+        ctx.insert(s)
+        await HealthKitWorkoutSummarySyncService.syncForCompletedSession(s, in: ctx, source: source(readings))
+        return s
+    }
+
+    private func refresh(_ ctx: ModelContext, _ source: FakeSource) async {
+        await HealthKitWorkoutSummarySyncService.refreshRecentLinked(in: ctx, now: end.addingTimeInterval(3600), source: source)
+    }
+
+    func test_aMinuteTwoSourcesReported_countsOnce_asTheirMean() {
+        let pair = HeartReadings.merged([reading(10, 100, "a"), reading(40, 120, "b"), reading(70, 90, "a")])
+        XCTAssertEqual(pair.map(\.bpm), [110, 90])
+        let dense = every(5, from: 0, through: 55, bpm: 140) + [reading(30, 120, "b")]
+        let merged = HeartReadings.merged(dense)
+        XCTAssertEqual(merged.count, 12, "the denser source keeps its readings")
+        XCTAssertEqual(Set(merged.map(\.bpm)), [130])
+        let one = every(5, from: 0, through: 55)
+        XCTAssertEqual(HeartReadings.merged(one), one, "one source is left as it is")
+    }
+
+    func test_theTypicalGap_isTheMedian() {
+        XCTAssertEqual(HeartReadings.typicalGap([0.0, 90, 180, 270, 900].map { reading($0, 1) }), 90)
+        XCTAssertEqual(HeartReadings.typicalGap([0.0, 60, 180].map { reading($0, 1) }), 90)
+        XCTAssertNil(HeartReadings.typicalGap([reading(0, 1)]))
+    }
+
+    func test_aSparseGraphWithinOneGapOfTheEnd_isComplete_andNotReadAgain() async throws {
+        let ctx = try makeContext()
+        let s = await synced(ctx, every(90, from: -2700, through: -90) + [reading(5, 120), reading(100, 100)])
+        XCTAssertEqual(s.hkGraphComplete, true, "90 seconds short, with a reading every 90 seconds")
+        XCTAssertEqual(s.hkRecoveryComplete, true)
+        let later = source(every(5, from: -2700, through: 120))
+        await refresh(ctx, later)
+        XCTAssertEqual(later.calls, [], "Health is not asked again")
+    }
+
+    func test_aSparseGraphMoreThanOneGapShort_isReadAgain() async throws {
+        let ctx = try makeContext()
+        let s = await synced(ctx, every(90, from: -2700, through: -180))
+        XCTAssertEqual(s.hkGraphComplete, false)
+    }
+
+    func test_aDenseGraphAMinuteShort_isReadAgain() async throws {
+        let ctx = try makeContext()
+        let s = await synced(ctx, every(5, from: -2700, through: -60))
+        XCTAssertEqual(s.hkGraphComplete, false)
+    }
+
+    func test_fewerThanSixReadingsAfterTheWorkout_areCounted_andNotDrawn() async throws {
+        let ctx = try makeContext()
+        let during = every(90, from: -2700, through: -90)
+        let s = await synced(ctx, during + [reading(10, 122), reading(100, 104)])
+        XCTAssertEqual(s.hkPostWorkoutHeartRateBPM, Array(repeating: 122, count: 12) + Array(repeating: 104, count: 9),
+                       "5-second points up to the last reading, at 100 seconds, and none after it")
+        XCTAssertEqual(s.hkPostWorkoutHeartRateStepSeconds, 5)
+        XCTAssertEqual(s.hkRecoverySampleCount, 2)
+        XCTAssertEqual(RecoveryDisplay.of(s), .notRecorded)
+
+        let five = await synced(try makeContext(), during + [1.0, 20, 40, 60, 80].map { reading($0, 110) })
+        XCTAssertEqual(RecoveryDisplay.of(five), .notRecorded)
+        let six = await synced(try makeContext(), during + [1.0, 20, 40, 60, 80, 100].map { reading($0, 110) })
+        XCTAssertEqual(RecoveryDisplay.of(six), .graph)
+        XCTAssertEqual(six.hkRecoverySampleCount, 6)
+    }
+
+    func test_twoSources_areCountedOnce_inWhatIsStored() async throws {
+        let ctx = try makeContext()
+        let during = every(60, from: -2700, through: -60, bpm: 140, source: "a") + every(60, from: -2690, through: -50, bpm: 120, source: "b")
+        let s = await synced(ctx, during + [reading(5, 100, "a"), reading(20, 80, "b")])
+        XCTAssertEqual(Set(s.hkHeartRateSeriesBPM), [130])
+        XCTAssertEqual(s.hkPostWorkoutHeartRateBPM, [90, 90])
+        XCTAssertEqual(s.hkRecoverySampleCount, 1)
+    }
+
+    func test_aRecoveryReReadWithFewerReadings_isNotTaken() async throws {
+        let ctx = try makeContext()
+        let during = every(5, from: -2700, through: -5)
+        let s = await synced(ctx, during + [1.0, 4, 7, 10].map { reading($0, 150) })
+        XCTAssertEqual(s.hkRecoveryComplete, false)
+        await refresh(ctx, source(during + [reading(1, 90), reading(60, 80)]))
+        XCTAssertEqual(s.hkPostWorkoutHeartRateBPM, [150, 150, 150])
+        await refresh(ctx, source(during + [1.0, 4, 7, 10, 117].map { reading($0, 140) }))
+        XCTAssertEqual(s.hkRecoverySampleCount, 5)
+        XCTAssertEqual(s.hkRecoveryComplete, true)
+    }
+
+    func test_whatTheRecoveryPartShows() {
+        func shows(_ series: [Double], counted: Int? = nil, after: Double = 3600) -> RecoveryDisplay {
+            RecoveryDisplay.of(series: series, step: 5, counted: counted, workoutEnd: end, now: end.addingTimeInterval(after))
+        }
+        XCTAssertEqual(shows([1, 2, 3, 4, 5, 6]), .graph, "stored before readings were counted: runs of equal values")
+        XCTAssertEqual(shows([1, 1, 1, 1, 2, 2, 2, 2]), .notRecorded)
+        XCTAssertEqual(shows([1, 1, 1, 1, 2, 2, 2, 2], counted: 8), .graph, "the count wins")
+        XCTAssertEqual(shows([]), .notRecorded)
+        XCTAssertEqual(shows([], after: 60), .nothing, "the two minutes are not over")
     }
 }

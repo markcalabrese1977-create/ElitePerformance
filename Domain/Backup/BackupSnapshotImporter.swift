@@ -205,6 +205,7 @@ enum BackupSnapshotImporter {
             session.readinessRaw = sessionDTO.readinessRaw ?? "normal"
             session.hkGraphComplete = sessionDTO.hkGraphComplete
             session.hkRecoveryComplete = sessionDTO.hkRecoveryComplete
+            session.hkRecoverySampleCount = sessionDTO.hkRecoverySampleCount
             session.hkWorkoutSetByHand = sessionDTO.hkWorkoutSetByHand
             // Old backups predate this key → nil (not an inserted deload).
             session.insertedDeload = sessionDTO.insertedDeload

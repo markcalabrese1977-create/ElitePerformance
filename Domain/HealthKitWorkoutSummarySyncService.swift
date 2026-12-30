@@ -13,10 +13,72 @@ protocol HealthKitDataSource {
     /// Every resting-energy sample that touches the interval, whole; `BasalEnergy` takes the part inside it.
     func basalSamples(from start: Date, to end: Date) async throws -> [BasalEnergy.Sample]
     func heartRateStats(from start: Date, to end: Date) async throws -> (avg: Double, max: Double)
-    func heartRateSamples(from start: Date, to end: Date) async throws -> [HKQuantitySample]
+    func heartRateSamples(from start: Date, to end: Date) async throws -> [HeartReading]
     func restingHeartRateAverage(endingAt end: Date, lookbackDays: Int) async throws -> Double?
     /// Throws when Health has no date of birth or access is denied.
     func dateOfBirthComponents() throws -> DateComponents
+}
+
+/// One heart-rate reading, and which app or device wrote it.
+struct HeartReading: Equatable {
+    let date: Date
+    let bpm: Double
+    let source: String
+}
+
+/// Heart rate as sources write it: some every few seconds, some every minute or two.
+enum HeartReadings {
+    /// Fewer real readings than this after a workout are not drawn as a recovery graph.
+    static let enoughForRecovery = 6
+
+    /// In time order, with a minute that two sources reported counted once: the readings of the source with the most in that
+    /// minute, each taken as the mean of the sources. A minute with one source is left as it is.
+    static func merged(_ readings: [HeartReading]) -> [HeartReading] {
+        let minutes = Dictionary(grouping: readings) { Int(($0.date.timeIntervalSinceReferenceDate / 60).rounded(.down)) }
+        return minutes.keys.sorted().flatMap { minute -> [HeartReading] in
+            let sources = Dictionary(grouping: minutes[minute, default: []].sorted { $0.date < $1.date }, by: \.source).values
+                .sorted { a, b in
+                    a.count != b.count ? a.count > b.count : (a[0].date, a[0].source) < (b[0].date, b[0].source)
+                }
+            guard let densest = sources.first, sources.count > 1 else { return sources.first ?? [] }
+            let others = sources.dropFirst().map { $0.reduce(0) { $0 + $1.bpm } / Double($0.count) }
+            return densest.map {
+                HeartReading(date: $0.date, bpm: ($0.bpm + others.reduce(0, +)) / Double(sources.count), source: $0.source)
+            }
+        }
+    }
+
+    /// The median time between one reading and the next; nil with fewer than two moments.
+    static func typicalGap(_ readings: [HeartReading]) -> TimeInterval? {
+        let gaps = zip(readings, readings.dropFirst()).map { $1.date.timeIntervalSince($0.date) }.filter { $0 > 0 }.sorted()
+        guard !gaps.isEmpty else { return nil }
+        let middle = gaps.count / 2
+        return gaps.count % 2 == 1 ? gaps[middle] : (gaps[middle - 1] + gaps[middle]) / 2
+    }
+
+    /// How many readings a stored series shows. For one stored before they were counted: its runs of equal values, since a
+    /// sparse source's few readings were spread over many points.
+    static func shown(in series: [Double], counted: Int?) -> Int {
+        counted ?? series.indices.filter { $0 == 0 || series[$0] != series[$0 - 1] }.count
+    }
+}
+
+/// What the recovery part of a linked session shows.
+enum RecoveryDisplay: Equatable {
+    case graph, notRecorded, nothing
+
+    static func of(series: [Double], step: Double, counted: Int?, workoutEnd: Date?, now: Date) -> RecoveryDisplay {
+        if HeartReadings.shown(in: series, counted: counted) >= HeartReadings.enoughForRecovery, step > 0 { return .graph }
+        // Not before the two minutes are over.
+        if let workoutEnd, now < workoutEnd.addingTimeInterval(HealthKitWorkoutSummarySyncService.recoveryLength) { return .nothing }
+        return .notRecorded
+    }
+
+    @MainActor
+    static func of(_ session: Session, now: Date = Date()) -> RecoveryDisplay {
+        of(series: session.hkPostWorkoutHeartRateBPM, step: session.hkPostWorkoutHeartRateStepSeconds,
+           counted: session.hkRecoverySampleCount, workoutEnd: session.hkWorkoutEnd, now: now)
+    }
 }
 
 /// Resting energy for a workout: only the part of each sample that falls inside the workout counts. A sample reaching back to
@@ -161,7 +223,7 @@ enum HealthKitWorkoutSummarySyncService {
         func heartRateStats(from start: Date, to end: Date) async throws -> (avg: Double, max: Double) {
             try await HealthKitWorkoutSummarySyncService.heartRateStats(from: start, to: end)
         }
-        func heartRateSamples(from start: Date, to end: Date) async throws -> [HKQuantitySample] {
+        func heartRateSamples(from start: Date, to end: Date) async throws -> [HeartReading] {
             try await HealthKitWorkoutSummarySyncService.fetchHeartRateSamples(from: start, to: end)
         }
         func restingHeartRateAverage(endingAt end: Date, lookbackDays: Int) async throws -> Double? {
@@ -243,7 +305,7 @@ enum HealthKitWorkoutSummarySyncService {
         var active = 0.0, total = 0.0, avgHR = 0.0, maxHR = 0.0
         var graph: HeartRateSeries?
         var zones: (z1: Double, z2: Double, z3: Double, z4: Double, z5: Double)?
-        var recovery: HeartRateSeries?
+        var recovery: Recovery?
     }
 
     /// Reads it all before anything is written. With `keepingWhatFails`, a failed heart-rate series read still gives the rest
@@ -260,12 +322,13 @@ enum HealthKitWorkoutSummarySyncService {
         (reading.avgHR, reading.maxHR) = try await source.heartRateStats(from: start, to: end)
 
         do {
-            let samples = try await source.heartRateSamples(from: start, to: end)
+            let samples = HeartReadings.merged(try await source.heartRateSamples(from: start, to: end))
             guard samples.count >= 2 else { return reading }
-            reading.graph = downsampleHRSeries(samples: samples, start: start, end: end, maxPoints: 140)
+            let gap = HeartReadings.typicalGap(samples)
+            reading.graph = downsampleHRSeries(samples: samples, start: start, end: end, maxPoints: 140, typicalGap: gap)
             let birth = (try? context.fetch(FetchDescriptor<UserProfile>()))?.first?.birthDateOverride
             reading.zones = try await zoneDurations(samples, workoutStart: start, maxHR: reading.maxHR, profileBirthDate: birth, source: source)
-            reading.recovery = try await recoverySeries(after: end, source: source)
+            reading.recovery = try await recoverySeries(after: end, typicalGap: gap, source: source)
         } catch {
             guard keepingWhatFails else { throw error }
             print("⚠️ HK HR series/zones failed: \(error)")
@@ -292,9 +355,14 @@ enum HealthKitWorkoutSummarySyncService {
         session.hkZone3Seconds = reading.zones?.z3 ?? 0
         session.hkZone4Seconds = reading.zones?.z4 ?? 0
         session.hkZone5Seconds = reading.zones?.z5 ?? 0
-        session.hkPostWorkoutHeartRateBPM = reading.recovery?.series ?? []
-        session.hkPostWorkoutHeartRateStepSeconds = reading.recovery?.step ?? 0
-        session.hkRecoveryComplete = reading.recovery?.complete
+        writeRecovery(reading.recovery, to: session)
+    }
+
+    private static func writeRecovery(_ recovery: Recovery?, to session: Session) {
+        session.hkPostWorkoutHeartRateBPM = recovery?.series.series ?? []
+        session.hkPostWorkoutHeartRateStepSeconds = recovery?.series.step ?? 0
+        session.hkRecoveryComplete = recovery?.series.complete
+        session.hkRecoverySampleCount = recovery?.readings
     }
 
     private static func clearWorkout(of session: Session) {
@@ -317,6 +385,7 @@ enum HealthKitWorkoutSummarySyncService {
         session.hkPostWorkoutHeartRateBPM = []
         session.hkPostWorkoutHeartRateStepSeconds = 0
         session.hkRecoveryComplete = nil
+        session.hkRecoverySampleCount = nil
     }
 
     // MARK: - By hand
@@ -410,17 +479,21 @@ enum HealthKitWorkoutSummarySyncService {
 
     static let recoveryLength: TimeInterval = 120
 
-    /// A heart-rate series holds measured readings only. It is complete when the last real reading falls within one step of the
-    /// window's end; until then it is read again (see `refreshLinked`).
+    /// A heart-rate series holds measured readings only. It is complete when the last real reading falls within one of the
+    /// workout's typical gaps between readings of the window's end (never asking for closer than one point of the graph); until
+    /// then it is read again (see `refreshLinked`). A sparse source can give nothing denser, so it is not asked for two days.
     typealias HeartRateSeries = (series: [Double], step: Double, complete: Bool)
 
-    /// Heart rate over the two minutes after a workout ended; nil with fewer than two points.
-    private static func recoverySeries(after end: Date, source: HealthKitDataSource) async throws -> HeartRateSeries? {
+    /// The recovery series and how many real readings it holds.
+    private typealias Recovery = (series: HeartRateSeries, readings: Int)
+
+    /// Heart rate over the two minutes after a workout ended, on the fixed step grid; nil with no reading. How many real readings
+    /// it was made from decides whether it is drawn.
+    private static func recoverySeries(after end: Date, typicalGap: TimeInterval?, source: HealthKitDataSource) async throws -> Recovery? {
         let until = end.addingTimeInterval(recoveryLength)
-        let samples = try await source.heartRateSamples(from: end, to: until)
-        guard samples.count >= 2 else { return nil }
-        let read = downsampleHRSeries(samples: samples, start: end, end: until, maxPoints: 24)
-        return read.series.count >= 2 ? read : nil
+        let samples = HeartReadings.merged(try await source.heartRateSamples(from: end, to: until))
+        guard !samples.isEmpty else { return nil }
+        return (downsampleHRSeries(samples: samples, start: end, end: until, maxPoints: 24, typicalGap: typicalGap), samples.count)
     }
 
     /// What Health did not have yet when an already linked session was synced, read from the linked workout. The link is never
@@ -447,15 +520,15 @@ enum HealthKitWorkoutSummarySyncService {
             guard session.hkWorkoutUUID == id.uuidString else { return }
             // An empty series waits for the two minutes to be over; a partial one is read whenever asked.
             if needsRecovery,
-               !session.hkPostWorkoutHeartRateBPM.isEmpty || now >= workout.endDate.addingTimeInterval(recoveryLength),
-               let post = try await recoverySeries(after: workout.endDate, source: source),
-               session.hkWorkoutUUID == id.uuidString,
-               // A re-read never shortens what is stored.
-               post.series.count >= measuredCount(session.hkPostWorkoutHeartRateBPM, recorded: session.hkRecoveryComplete != nil) {
-                session.hkPostWorkoutHeartRateBPM = post.series
-                session.hkPostWorkoutHeartRateStepSeconds = post.step
-                session.hkRecoveryComplete = post.complete
-                changed = true
+               !session.hkPostWorkoutHeartRateBPM.isEmpty || now >= workout.endDate.addingTimeInterval(recoveryLength) {
+                let during = HeartReadings.merged(try await source.heartRateSamples(from: workout.startDate, to: workout.endDate))
+                if let post = try await recoverySeries(after: workout.endDate, typicalGap: HeartReadings.typicalGap(during), source: source),
+                   session.hkWorkoutUUID == id.uuidString,
+                   // A re-read never shortens what is stored.
+                   keepsAll(post, of: session) {
+                    writeRecovery(post, to: session)
+                    changed = true
+                }
             }
             guard changed else { return }
             try context.save()
@@ -470,6 +543,13 @@ enum HealthKitWorkoutSummarySyncService {
     private static func measuredCount(_ series: [Double], recorded: Bool) -> Int {
         guard !recorded, let last = series.last else { return series.count }
         return series.count - series.reversed().prefix { $0 == last }.count
+    }
+
+    /// Whether a new recovery reading holds no less than the stored one: as many points, and as many real readings where
+    /// they were counted.
+    private static func keepsAll(_ new: Recovery, of session: Session) -> Bool {
+        new.series.series.count >= measuredCount(session.hkPostWorkoutHeartRateBPM, recorded: session.hkRecoveryComplete != nil)
+            && new.readings >= (session.hkRecoverySampleCount ?? 0)
     }
 
     private static func hasNoZones(_ s: Session) -> Bool {
@@ -493,11 +573,12 @@ enum HealthKitWorkoutSummarySyncService {
         if replacing || session.hkAvgHeartRate == 0 || session.hkMaxHeartRate == 0 {
             stats = try await source.heartRateStats(from: start, to: end)
         }
-        let samples = try await source.heartRateSamples(from: start, to: end)
+        let samples = HeartReadings.merged(try await source.heartRateSamples(from: start, to: end))
         var series: HeartRateSeries?
         var zones: (z1: Double, z2: Double, z3: Double, z4: Double, z5: Double)?
         if samples.count >= 2 {
-            series = downsampleHRSeries(samples: samples, start: start, end: end, maxPoints: 140)
+            series = downsampleHRSeries(samples: samples, start: start, end: end, maxPoints: 140,
+                                        typicalGap: HeartReadings.typicalGap(samples))
             if replacing || hasNoZones(session) {
                 let maxHR = stats.max > 0 ? stats.max : session.hkMaxHeartRate
                 let birth = (try? context.fetch(FetchDescriptor<UserProfile>()))?.first?.birthDateOverride
@@ -703,7 +784,7 @@ enum HealthKitWorkoutSummarySyncService {
 
     /// ✅ v2 Zones: HRR (Karvonen) using 30-day resting HR average and an age from HealthKit (or the Settings birthdate).
     /// With no age there is no HRR model: the legacy %-of-max zones are used instead, never an assumed age.
-    private static func zoneDurations(_ samples: [HKQuantitySample], workoutStart: Date, maxHR: Double, profileBirthDate: Date?,
+    private static func zoneDurations(_ samples: [HeartReading], workoutStart: Date, maxHR: Double, profileBirthDate: Date?,
                                       source: HealthKitDataSource) async throws -> (z1: Double, z2: Double, z3: Double, z4: Double, z5: Double) {
         let rhr30 = try await source.restingHeartRateAverage(endingAt: workoutStart, lookbackDays: 30)
         let ageYears = HeartRateAge.ageYears(
@@ -717,7 +798,7 @@ enum HealthKitWorkoutSummarySyncService {
         return computeZoneDurationsPercentMax(samples: samples, maxHR: maxHR > 0 ? maxHR : 180)
     }
 
-    private static func fetchHeartRateSamples(from start: Date, to end: Date) async throws -> [HKQuantitySample] {
+    private static func fetchHeartRateSamples(from start: Date, to end: Date) async throws -> [HeartReading] {
         guard let hrType = HKQuantityType.quantityType(forIdentifier: .heartRate) else { return [] }
 
         let predicate = HKQuery.predicateForSamples(withStart: start, end: end, options: [])
@@ -731,7 +812,10 @@ enum HealthKitWorkoutSummarySyncService {
                 sortDescriptors: [sort]
             ) { _, samples, error in
                 if let error { return continuation.resume(throwing: error) }
-                continuation.resume(returning: (samples as? [HKQuantitySample]) ?? [])
+                continuation.resume(returning: ((samples as? [HKQuantitySample]) ?? []).map {
+                    HeartReading(date: $0.startDate, bpm: $0.quantity.doubleValue(for: HKUnit.count().unitDivided(by: .minute())),
+                                 source: $0.sourceRevision.source.bundleIdentifier)
+                })
             }
 
             store.execute(query)
@@ -764,12 +848,13 @@ enum HealthKitWorkoutSummarySyncService {
     /// Downsample heart rate to <= maxPoints evenly spaced points, none past the last reading: it is never repeated out to the end
     /// of the window.
     private static func downsampleHRSeries(
-        samples: [HKQuantitySample],
+        samples: [HeartReading],
         start: Date,
         end: Date,
-        maxPoints: Int
+        maxPoints: Int,
+        typicalGap: TimeInterval?
     ) -> HeartRateSeries {
-        guard let lastReading = samples.last?.startDate else { return ([], 0, false) }
+        guard let lastReading = samples.last?.date else { return ([], 0, false) }
 
         let total = max(1, end.timeIntervalSince(start))
         let rawStep = total / Double(maxPoints)
@@ -782,7 +867,7 @@ enum HealthKitWorkoutSummarySyncService {
         var i = 0
 
         while targetTime <= min(end, lastReading) {
-            while i < samples.count && samples[i].startDate < targetTime {
+            while i < samples.count && samples[i].date < targetTime {
                 i += 1
             }
 
@@ -792,19 +877,19 @@ enum HealthKitWorkoutSummarySyncService {
             } else if i >= samples.count {
                 sampleIndex = samples.count - 1
             } else {
-                let prev = samples[i - 1].startDate
-                let next = samples[i].startDate
+                let prev = samples[i - 1].date
+                let next = samples[i].date
                 sampleIndex = (targetTime.timeIntervalSince(prev) <= next.timeIntervalSince(targetTime)) ? (i - 1) : i
             }
 
-            let bpm = samples[sampleIndex].quantity.doubleValue(for: HKUnit.count().unitDivided(by: .minute()))
+            let bpm = samples[sampleIndex].bpm
             series.append(bpm)
 
             targetTime = targetTime.addingTimeInterval(step)
             if series.count >= maxPoints { break }
         }
 
-        return (series, step, lastReading >= end.addingTimeInterval(-step))
+        return (series, step, lastReading >= end.addingTimeInterval(-max(step, typicalGap ?? 0)))
     }
 
     // MARK: - Zone calculation
@@ -812,7 +897,7 @@ enum HealthKitWorkoutSummarySyncService {
     /// v2: Zones based on HRR (Karvonen).
     /// Z1 <60%, Z2 60–70%, Z3 70–80%, Z4 80–90%, Z5 >=90% of HRR, offset by Resting HR.
     private static func computeZoneDurationsHRR(
-        samples: [HKQuantitySample],
+        samples: [HeartReading],
         hrMax: Double,
         restingHR: Double
     ) -> (z1: Double, z2: Double, z3: Double, z4: Double, z5: Double) {
@@ -840,10 +925,10 @@ enum HealthKitWorkoutSummarySyncService {
             let a = samples[idx]
             let b = samples[idx + 1]
 
-            let dt = max(0, b.startDate.timeIntervalSince(a.startDate))
+            let dt = max(0, b.date.timeIntervalSince(a.date))
             if dt == 0 { continue }
 
-            let hr = a.quantity.doubleValue(for: HKUnit.count().unitDivided(by: .minute()))
+            let hr = a.bpm
 
             switch hr {
             case ..<z1Upper: z1 += dt
@@ -860,7 +945,7 @@ enum HealthKitWorkoutSummarySyncService {
     /// Legacy v1 Zones based on % of max HR:
     /// Z1 <60%, Z2 60–70%, Z3 70–80%, Z4 80–90%, Z5 >=90%
     private static func computeZoneDurationsPercentMax(
-        samples: [HKQuantitySample],
+        samples: [HeartReading],
         maxHR: Double
     ) -> (z1: Double, z2: Double, z3: Double, z4: Double, z5: Double) {
 
@@ -881,10 +966,10 @@ enum HealthKitWorkoutSummarySyncService {
             let a = samples[idx]
             let b = samples[idx + 1]
 
-            let dt = max(0, b.startDate.timeIntervalSince(a.startDate))
+            let dt = max(0, b.date.timeIntervalSince(a.date))
             if dt == 0 { continue }
 
-            let hr = a.quantity.doubleValue(for: HKUnit.count().unitDivided(by: .minute()))
+            let hr = a.bpm
 
             switch hr {
             case ..<z1Upper: z1 += dt
