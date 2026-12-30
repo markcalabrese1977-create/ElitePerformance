@@ -1078,24 +1078,40 @@ final class WorkoutByHandTests: XCTestCase {
         XCTAssertEqual(fresh.hkActiveCalories, 300)
     }
 
-    private func twin(of w: HKWorkout, _ type: HKWorkoutActivityType) -> HKWorkout {
-        HKWorkout(activityType: type, start: w.startDate, end: w.endDate)
+    private func twin(of w: HKWorkout, _ type: HKWorkoutActivityType, endingAfter extra: Double = 0) -> HKWorkout {
+        HKWorkout(activityType: type, start: w.startDate, end: w.endDate.addingTimeInterval(extra))
     }
 
-    func test_oneWorkoutHeldTwice_isListedOnce_strengthFirst_thenTheLastAdded() async throws {
+    /// Two workouts alike in everything but their UUIDs: the first in UUID order first.
+    private func inUUIDOrder(_ a: HKWorkout, _ b: HKWorkout) -> [HKWorkout] {
+        [a, b].sorted { $0.uuid.uuidString < $1.uuid.uuidString }
+    }
+
+    func test_oneWorkoutHeldTwice_isListedOnce_strengthFirst_thenTheLaterEnd_thenUUID() async throws {
         let ctx = try makeContext()
         let s = session(ctx)
-        let strength = workout(), renamed = twin(of: strength, .walking)
-        let walk = twin(of: workout(endingAfter: 3 * 3600), .walking), ride = twin(of: walk, .cycling)
+        // Strength training wins though the other ends later.
+        let strength = workout(), renamed = twin(of: strength, .walking, endingAfter: 0.2)
+        // Neither is strength training: the later end.
+        let walk = twin(of: workout(endingAfter: 3 * 3600), .walking)
+        // Second in UUID order, so only its later end can put it first.
+        var ride = twin(of: walk, .cycling, endingAfter: 0.2)
+        while ride.uuid.uuidString < walk.uuid.uuidString { ride = twin(of: walk, .cycling, endingAfter: 0.2) }
+        let one = workout(endingAfter: 5 * 3600)
+        let pair = inUUIDOrder(one, twin(of: one, .traditionalStrengthTraining))
         let apart = workout(endingAfter: 3 * 3600 + 2)
-        let source = FakeSource(workouts: [strength, renamed, walk, ride, apart], samples: [])
-        let list = try await HealthKitWorkoutSummarySyncService.workoutChoices(for: s, in: ctx, source: source)
-        XCTAssertEqual(list.map(\.id), [strength.uuid, ride.uuid, apart.uuid], "two seconds later is another workout")
+        for workouts in [[strength, renamed, walk, ride, apart] + pair, ([strength, renamed, walk, ride, apart] + pair).reversed()] {
+            let list = try await HealthKitWorkoutSummarySyncService.workoutChoices(for: s, in: ctx,
+                                                                                  source: FakeSource(workouts: workouts, samples: []))
+            XCTAssertEqual(list.map(\.id), [strength.uuid, ride.uuid, apart.uuid, pair[0].uuid], "two seconds later is another workout")
+        }
     }
 
     func test_theTwinOfAHeldWorkout_isTheSameWorkout() async throws {
         let ctx = try makeContext()
-        let first = workout(), second = twin(of: first, .traditionalStrengthTraining)
+        let one = workout()
+        let pair = inUUIDOrder(one, twin(of: one, .traditionalStrengthTraining))
+        let second = pair[0], first = pair[1]   // the list shows `second`; the other session holds `first`
         let holder = session(ctx, label: "Pull"), s = session(ctx)
         _ = try await link(first, holder, ctx, FakeSource(workouts: [first], samples: []))
         let source = FakeSource(workouts: [first, second], samples: [])
@@ -1116,11 +1132,14 @@ final class WorkoutByHandTests: XCTestCase {
     }
 
     func test_theAutomaticMatch_takesTheTwinTheListWouldShow() async throws {
-        let ctx = try makeContext()
-        let s = session(ctx)
-        let older = workout(), newer = twin(of: older, .traditionalStrengthTraining)
-        await HealthKitWorkoutSummarySyncService.syncForCompletedSession(s, in: ctx, source: FakeSource(workouts: [older, newer], samples: []))
-        XCTAssertEqual(s.hkWorkoutUUID, newer.uuid.uuidString)
+        let one = workout()
+        let pair = inUUIDOrder(one, twin(of: one, .traditionalStrengthTraining))
+        for workouts in [pair, pair.reversed()] {
+            let ctx = try makeContext()
+            let s = session(ctx)
+            await HealthKitWorkoutSummarySyncService.syncForCompletedSession(s, in: ctx, source: FakeSource(workouts: workouts, samples: []))
+            XCTAssertEqual(s.hkWorkoutUUID, pair[0].uuid.uuidString)
+        }
     }
 
     func test_aRemovedWorkout_stillCountsForWhichSessionADayShows() {

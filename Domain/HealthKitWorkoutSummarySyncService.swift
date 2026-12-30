@@ -6,7 +6,6 @@ import SwiftData
 /// Authorization is deliberately not part of this: the sync never asks for it and works with
 /// whatever is already granted (see `HealthKitAuthorizationCoordinator`).
 protocol HealthKitDataSource {
-    /// The workouts touching the interval, in the order Health added them (oldest first).
     func workoutCandidates(from start: Date, to end: Date) async throws -> [HKWorkout]
     /// The one workout with this id, or nil if Health no longer has it.
     func workout(id: UUID) async throws -> HKWorkout?
@@ -156,8 +155,8 @@ enum SameWorkout {
         return second(start) == second(otherStart) && second(end) == second(otherEnd)
     }
 
-    /// Each workout once: of those with one start and end, strength training before anything else, then the one added last.
-    /// `workouts` is in the order added, and so is the result.
+    /// Each workout once: of those with one start and end, strength training before anything else, then the later end (they
+    /// can differ within the second), then the first in UUID order. The order Health gives them in does not matter.
     static func listedOnce(_ workouts: [HKWorkout]) -> [HKWorkout] {
         var kept: [HKWorkout] = []
         for w in workouts {
@@ -165,12 +164,16 @@ enum SameWorkout {
                 kept.append(w)
                 continue
             }
-            if strength(w.workoutActivityType) >= strength(kept[i].workoutActivityType) {
-                kept.remove(at: i)
-                kept.append(w)
-            }
+            if preferred(w, to: kept[i]) { kept[i] = w }
         }
         return kept
+    }
+
+    private static func preferred(_ a: HKWorkout, to b: HKWorkout) -> Bool {
+        let x = strength(a.workoutActivityType), y = strength(b.workoutActivityType)
+        if x != y { return x > y }
+        if a.endDate != b.endDate { return a.endDate > b.endDate }
+        return a.uuid.uuidString < b.uuid.uuidString
     }
 
     /// 2 traditional strength training, 1 functional, 0 anything else.
@@ -709,10 +712,11 @@ enum HealthKitWorkoutSummarySyncService {
         // Non-strict options so overlapping workouts still show up.
         let predicate = HKQuery.predicateForSamples(withStart: start, end: end, options: [])
 
-        // An anchored query gives them in the order they were added; Health has no date of adding to sort by.
         return try await withCheckedThrowingContinuation { continuation in
-            let query = HKAnchoredObjectQuery(type: HKObjectType.workoutType(), predicate: predicate, anchor: nil,
-                                              limit: HKObjectQueryNoLimit) { _, samples, _, _, error in
+            let sort = NSSortDescriptor(key: HKSampleSortIdentifierStartDate, ascending: false)
+
+            let query = HKSampleQuery(sampleType: HKObjectType.workoutType(), predicate: predicate, limit: HKObjectQueryNoLimit,
+                                      sortDescriptors: [sort]) { _, samples, error in
                 if let error { return continuation.resume(throwing: error) }
                 continuation.resume(returning: (samples as? [HKWorkout]) ?? [])
             }
