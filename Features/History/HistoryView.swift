@@ -631,7 +631,7 @@ private struct HistoryDayDetailView: View {
 
                         Button {
                             Task { @MainActor in
-                                await HealthKitWorkoutSummarySyncService.syncForCompletedSession(s, in: context)
+                                await HealthKitWorkoutSummarySyncService.linkFromHistory(s, in: context)
                                 HealthKitWorkoutSummarySyncService.scheduleReread(of: s, in: context)
                             }
                         } label: {
@@ -660,6 +660,16 @@ private struct HistoryDayDetailView: View {
                             stepSeconds: s.hkHeartRateSeriesStepSeconds,
                             height: 84
                         )
+                    }
+
+                    if let figure = RecoveryFigure.stored(on: s) {
+                        // The drop only where the line still fits with it.
+                        ViewThatFits(in: .horizontal) {
+                            Text(figure.line(withDrop: true)).lineLimit(1)
+                            Text(figure.line(withDrop: false))
+                        }
+                        .font(.subheadline)
+                        .accessibilityIdentifier("recoveryFigure")
                     }
 
                     switch RecoveryDisplay.of(s) {

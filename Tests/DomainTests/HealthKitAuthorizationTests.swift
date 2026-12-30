@@ -27,6 +27,22 @@ private struct Boom: Error {}
 
 /// A HealthKit with one strength workout and a heart-rate trace. `birth == nil` models a denied or
 /// missing date of birth (the real call throws).
+/// Every value stored from a workout, the recovery figure aside: what reading for a missing figure must leave alone.
+private func storedBesidesTheFigure(_ s: Session) -> [String] {
+    ["\(s.hkWorkoutUUID ?? "-") \(String(describing: s.hkWorkoutStart)) \(String(describing: s.hkWorkoutEnd)) \(s.hkDuration)",
+     "\(s.hkActiveCalories) \(s.hkTotalCalories) \(s.hkAvgHeartRate) \(s.hkMaxHeartRate)",
+     "\(s.hkZone1Seconds) \(s.hkZone2Seconds) \(s.hkZone3Seconds) \(s.hkZone4Seconds) \(s.hkZone5Seconds)",
+     "\(s.hkHeartRateSeriesBPM) \(s.hkHeartRateSeriesStepSeconds) \(String(describing: s.hkGraphComplete))",
+     "\(s.hkPostWorkoutHeartRateBPM) \(s.hkPostWorkoutHeartRateStepSeconds) \(String(describing: s.hkRecoveryComplete))",
+     "\(String(describing: s.hkRecoverySampleCount)) \(String(describing: s.hkWorkoutSetByHand))"]
+}
+
+/// One read for a missing recovery figure: the workout, its readings, and those after it.
+private let oneFigureRead = ["byID", "samples", "samples"]
+
+/// Past the 48 hours after completion and the 7 minutes of the later reading.
+private let pastTheFigureWindow: TimeInterval = 48 * 3600 + 7 * 60 + 1
+
 private final class FakeSource: HealthKitDataSource {
     let workouts: [HKWorkout]
     let samples: [HKQuantitySample]
@@ -556,10 +572,32 @@ final class HealthKitLinkKeptTests: XCTestCase {
                              start: done.addingTimeInterval(offset), end: done.addingTimeInterval(offset))
         }
         let source = FakeSource(workouts: [mine], samples: readings)
+        let late = done.addingTimeInterval(pastTheFigureWindow)
+        await HealthKitWorkoutSummarySyncService.refreshRecentLinked(in: ctx, now: late, source: source)
+        await HealthKitWorkoutSummarySyncService.syncForCompletedSession(s, in: ctx, now: late, source: source)
+        XCTAssertEqual(source.calls, [], "past the window Health is not asked")
+
+        // No figure yet: each of the two asks once more for it, and for nothing else.
+        let others = storedBesidesTheFigure(s)
         await HealthKitWorkoutSummarySyncService.refreshRecentLinked(in: ctx, source: source)
+        XCTAssertEqual(source.calls, oneFigureRead)
         await HealthKitWorkoutSummarySyncService.syncForCompletedSession(s, in: ctx, source: source)   // a second Complete
+        XCTAssertEqual(source.calls, oneFigureRead + oneFigureRead)
         XCTAssertEqual(everything(), before)
-        XCTAssertEqual(source.calls, [], "Health is not asked")
+        XCTAssertEqual(storedBesidesTheFigure(s), others)
+        XCTAssertNil(s.hkRecoveryStartBPM)
+
+        // The later reading arrives: once the figure is stored, Health is not asked.
+        let arrived = FakeSource(workouts: [mine], samples: readings + [
+            HKQuantitySample(type: HKQuantityType(.heartRate), quantity: HKQuantity(unit: HKUnit.count().unitDivided(by: .minute()), doubleValue: 101),
+                             start: done.addingTimeInterval(125), end: done.addingTimeInterval(125))])
+        await HealthKitWorkoutSummarySyncService.refreshRecentLinked(in: ctx, source: arrived)
+        XCTAssertEqual(s.hkRecoveryLaterBPM, 101)
+        await HealthKitWorkoutSummarySyncService.refreshRecentLinked(in: ctx, source: arrived)
+        await HealthKitWorkoutSummarySyncService.syncForCompletedSession(s, in: ctx, source: arrived)
+        XCTAssertEqual(arrived.calls, oneFigureRead)
+        XCTAssertEqual(everything(), before)
+        XCTAssertEqual(storedBesidesTheFigure(s), others)
     }
 
     func test_aSessionCompletedMoreThanTwoDaysAgo_getsNoGraphZonesOrCalories() async throws {
@@ -704,9 +742,23 @@ final class HealthKitMeasuredSeriesTests: XCTestCase {
         XCTAssertEqual(s.hkRecoveryComplete, true)
 
         let later = source(toTheEnd + [beat(5, 77), beat(116, 66)])
+        let others = storedBesidesTheFigure(s)
         await refresh(ctx, at: 7200, later)
         XCTAssertEqual(s.hkPostWorkoutHeartRateBPM.last, 100, "a complete series is final")
-        XCTAssertEqual(later.calls, [], "Health is not asked again")
+        // No figure yet: past the window nothing is asked; inside it, one more read for the figure, which changes nothing else.
+        let old = source(toTheEnd + [beat(5, 77), beat(116, 66)])
+        await refresh(ctx, at: pastTheFigureWindow + 14, old)
+        XCTAssertEqual(old.calls, [])
+        XCTAssertEqual(later.calls, oneFigureRead)
+        XCTAssertEqual(storedBesidesTheFigure(s), others)
+        XCTAssertNil(s.hkRecoveryStartBPM)
+
+        let arrived = source(toTheEnd + [beat(-3, 118), beat(5, 77), beat(125, 66)])
+        await refresh(ctx, at: 7300, arrived)
+        XCTAssertEqual(s.hkRecoveryLaterBPM, 66)
+        await refresh(ctx, at: 7400, arrived)
+        XCTAssertEqual(arrived.calls, oneFigureRead, "once the figure is stored Health is not asked")
+        XCTAssertEqual(storedBesidesTheFigure(s), others)
     }
 
     func test_readingsThatStopShort_areReadAgain_whateverTheTimeOfCompletion() async throws {
@@ -777,10 +829,23 @@ final class HealthKitMeasuredSeriesTests: XCTestCase {
         XCTAssertGreaterThan(s.hkZone1Seconds + s.hkZone2Seconds + s.hkZone3Seconds + s.hkZone4Seconds + s.hkZone5Seconds, zones)
         XCTAssertEqual([s.hkAvgHeartRate, s.hkMaxHeartRate, s.hkTotalCalories], [130, 150, 120])
 
-        let after = stored(s), later = source(toTheEnd + [beat(5, 77), beat(116, 66)])
+        let after = stored(s), others = storedBesidesTheFigure(s), later = source(toTheEnd + [beat(5, 77), beat(116, 66)])
         await refresh(ctx, at: 7200, later)
         XCTAssertEqual(stored(s), after)
-        XCTAssertEqual(later.calls, [])
+        // No figure yet: past the window nothing is asked; inside it, one more read for the figure, which changes nothing else.
+        let old = source(toTheEnd + [beat(5, 77), beat(116, 66)])
+        await refresh(ctx, at: pastTheFigureWindow + 14, old)
+        XCTAssertEqual(old.calls, [])
+        XCTAssertEqual(later.calls, oneFigureRead)
+        XCTAssertEqual(storedBesidesTheFigure(s), others)
+        XCTAssertNil(s.hkRecoveryStartBPM)
+
+        let arrived = source(toTheEnd + [beat(-3, 118), beat(5, 77), beat(125, 66)])
+        await refresh(ctx, at: 7300, arrived)
+        XCTAssertEqual(s.hkRecoveryLaterBPM, 66)
+        await refresh(ctx, at: 7400, arrived)
+        XCTAssertEqual(arrived.calls, oneFigureRead, "once the figure is stored Health is not asked")
+        XCTAssertEqual(storedBesidesTheFigure(s), others)
     }
 
     func test_anEmptyAverageAndMax_areFilled_andACompleteGraphIsKept() async throws {
@@ -1294,8 +1359,19 @@ final class HealthKitSparseSourceTests: XCTestCase {
         XCTAssertEqual(s.hkGraphComplete, true, "90 seconds short, with a reading every 90 seconds")
         XCTAssertEqual(s.hkRecoveryComplete, true)
         let later = source(every(5, from: -2700, through: 120))
+        let others = storedBesidesTheFigure(s)
+        XCTAssertNil(s.hkRecoveryStartBPM)
+        await HealthKitWorkoutSummarySyncService.refreshRecentLinked(in: ctx, now: end.addingTimeInterval(pastTheFigureWindow + 600), source: later)
+        XCTAssertEqual(later.calls, [], "past the window Health is not asked")
+
+        // One more read, for the figure; it is there, so nothing is asked after that.
         await refresh(ctx, later)
-        XCTAssertEqual(later.calls, [], "Health is not asked again")
+        XCTAssertEqual(later.calls, oneFigureRead)
+        XCTAssertEqual(s.hkRecoveryLaterSeconds, 120)
+        XCTAssertEqual(storedBesidesTheFigure(s), others)
+        await refresh(ctx, later)
+        XCTAssertEqual(later.calls, oneFigureRead, "Health is not asked again")
+        XCTAssertEqual(storedBesidesTheFigure(s), others)
     }
 
     func test_aSparseGraphMoreThanOneGapShort_isReadAgain() async throws {
@@ -1508,5 +1584,284 @@ final class HealthKitNoValueTests: XCTestCase {
         await HealthKitWorkoutSummarySyncService.refreshRecentLinked(in: ctx, source: later)
         XCTAssertEqual(s.hkGraphComplete, true, "the graph was read again")
         XCTAssertEqual(s.hkTotalCalories, 420)
+    }
+}
+
+// MARK: - The recovery figure in backups
+
+@MainActor
+final class RecoveryFigureBackupTests: XCTestCase {
+
+    private var container: ModelContainer!
+    private var sandbox: DefaultsSandbox!
+    private let keys = ["hkRecoveryStartBPM", "hkRecoveryLaterBPM", "hkRecoveryLaterSeconds"]
+
+    override func setUp() {
+        super.setUp()
+        sandbox = DefaultsSandbox()
+    }
+
+    override func tearDown() {
+        sandbox.restore()
+        super.tearDown()
+    }
+
+    /// Two sessions: the first with a figure, the second without.
+    private func store() throws -> ModelContext {
+        container = try BackupTestSupport.makeContainer()
+        let ctx = ModelContext(container)
+        for (i, label) in ["with", "without"].enumerated() {
+            let s = Session(date: Date(timeIntervalSince1970: 1_790_000_000 + Double(i) * 86_400), status: .completed,
+                            weekIndex: 1, dayLabel: label, items: [])
+            s.completedAt = s.date
+            if i == 0 { s.hkRecoveryStartBPM = 115; s.hkRecoveryLaterBPM = 107; s.hkRecoveryLaterSeconds = 140 }
+            ctx.insert(s)
+        }
+        try ctx.save()
+        return ctx
+    }
+
+    private func export(_ ctx: ModelContext) throws -> [[String: Any]] {
+        try exportFile(ctx).sessions
+    }
+
+    private func exportFile(_ ctx: ModelContext) throws -> (url: URL, sessions: [[String: Any]]) {
+        let url = try BackupSnapshotExporter.exportFullBackupJSON(modelContext: ctx, fileName: "figure-\(UUID().uuidString).json").url
+        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let sessions = try XCTUnwrap(root["sessions"] as? [[String: Any]])
+        return (url, sessions.sorted { "\($0["date"] ?? "")" < "\($1["date"] ?? "")" })
+    }
+
+    func test_theFigure_survivesExportRestoreExport() throws {
+        let first = try exportFile(try store())
+        let fresh = try BackupTestSupport.makeContainer()
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: first.url, modelContainer: fresh, applyingDeviceSideEffects: false)
+        let second = try export(ModelContext(fresh))
+        XCTAssertEqual(keys.map { second[0][$0] as? Double }, [115, 107, 140])
+        XCTAssertEqual(NSArray(array: first.sessions), NSArray(array: second))
+    }
+
+    func test_anUnsetFigure_isAbsentFromTheBackup() throws {
+        let sessions = try export(try store())
+        XCTAssertEqual(keys.map { sessions[0][$0] != nil }, [true, true, true])
+        XCTAssertEqual(keys.map { sessions[1][$0] != nil }, [false, false, false])
+    }
+}
+
+// MARK: - The recovery figure
+
+@MainActor
+final class HealthKitRecoveryFigureTests: XCTestCase {
+
+    private var container: ModelContainer!
+    /// The start of a clock minute, an hour ago: recent, with every window after it over.
+    private let end = Date(timeIntervalSinceReferenceDate: ((Date().timeIntervalSinceReferenceDate - 3600) / 60).rounded(.down) * 60)
+    private lazy var mine = workout(endingAt: end)
+
+    private func workout(endingAt stop: Date) -> HKWorkout {
+        HKWorkout(activityType: .traditionalStrengthTraining, start: stop.addingTimeInterval(-45 * 60), end: stop)
+    }
+
+    private func makeContext() throws -> ModelContext {
+        container = try BackupTestSupport.makeContainer()
+        return ModelContext(container)
+    }
+
+    private func reading(_ offset: Double, _ bpm: Double, _ source: String = "a") -> HeartReading {
+        HeartReading(date: end.addingTimeInterval(offset), bpm: bpm, source: source)
+    }
+
+    private func source(_ readings: [HeartReading], _ workouts: [HKWorkout]? = nil) -> FakeSource {
+        let s = FakeSource(workouts: workouts ?? [mine], samples: [])
+        s.readings = readings
+        return s
+    }
+
+    /// Every two minutes: the last inside the workout 1:40 before its end, then +0:20, +2:20 and +5:10.
+    private var sparse: [HeartReading] {
+        stride(from: -2500.0, through: -100, by: 120).map { reading($0, 115) }
+            + [reading(20, 111), reading(140, 107), reading(310, 99)]
+    }
+
+    private var dense: [HeartReading] {
+        stride(from: -2700.0, through: 0, by: 5).map { reading($0, 150) }
+            + stride(from: 5.0, through: 400, by: 5).map { reading($0, 150 - $0 / 5) }
+    }
+
+    private func session(_ ctx: ModelContext, completed: Date? = nil) -> Session {
+        let s = Session(date: end, status: .completed, weekIndex: 1, dayLabel: "Push", items: [])
+        s.startedAt = end.addingTimeInterval(-45 * 60); s.completedAt = completed ?? end.addingTimeInterval(60)
+        ctx.insert(s)
+        return s
+    }
+
+    private func synced(_ ctx: ModelContext, _ readings: [HeartReading]) async -> Session {
+        let s = session(ctx)
+        await HealthKitWorkoutSummarySyncService.syncForCompletedSession(s, in: ctx, source: source(readings))
+        return s
+    }
+
+    private func figure(_ s: Session) -> [Double?] { [s.hkRecoveryStartBPM, s.hkRecoveryLaterBPM, s.hkRecoveryLaterSeconds] }
+
+    private func refresh(_ ctx: ModelContext, _ src: FakeSource, now: Date? = nil) async {
+        await HealthKitWorkoutSummarySyncService.refreshRecentLinked(in: ctx, now: now ?? Date(), source: src)
+    }
+
+    func test_linkingFromHistory_readsTheFigureAtAnyAge() async throws {
+        let ctx = try makeContext()
+        let later = end.addingTimeInterval(30 * 86_400)
+        let automatic = session(ctx)
+        await HealthKitWorkoutSummarySyncService.syncForCompletedSession(automatic, in: ctx, now: later, source: source(sparse))
+        XCTAssertNotNil(automatic.hkWorkoutUUID)
+        XCTAssertEqual(figure(automatic), [nil, nil, nil], "not by itself")
+
+        let second = try makeContext()
+        let tapped = session(second)
+        await HealthKitWorkoutSummarySyncService.linkFromHistory(tapped, in: second, now: later, source: source(sparse))
+        XCTAssertEqual(figure(tapped), [115, 107, 240])
+    }
+
+    func test_theLinkButton_linksFromHistory() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let view = try String(contentsOf: root.appendingPathComponent("Features/History/HistoryView.swift"), encoding: .utf8)
+        let label = try XCTUnwrap(view.range(of: "Label(\"Link Apple Health metrics\""))
+        let button = try XCTUnwrap(view[..<label.lowerBound].range(of: "Button {", options: .backwards))
+        XCTAssertTrue(view[button.lowerBound..<label.lowerBound].contains("HealthKitWorkoutSummarySyncService.linkFromHistory(s, in: context)"))
+    }
+
+    func test_aReadingEveryTwoMinutes_takesTheFirstAtLeastTwoMinutesAfter() async throws {
+        let s = await synced(try makeContext(), sparse)
+        XCTAssertEqual(figure(s), [115, 107, 240])
+    }
+
+    func test_aDenseSource_takesTheReadingAtTwoMinutes() async throws {
+        let s = await synced(try makeContext(), dense)
+        XCTAssertEqual(figure(s), [150, 126, 120])
+    }
+
+    func test_nothingAfterTheEnd_givesNoFigure() async throws {
+        let s = await synced(try makeContext(), sparse.filter { $0.date <= end })
+        XCTAssertNotNil(s.hkWorkoutUUID)
+        XCTAssertEqual(figure(s), [nil, nil, nil])
+    }
+
+    func test_aLaterReadingPastSevenMinutes_givesNoFigure() {
+        XCTAssertNil(RecoveryFigure.of(during: [reading(-60, 120), reading(0, 120)], after: [reading(421, 100)], end: end))
+        XCTAssertNotNil(RecoveryFigure.of(during: [reading(-60, 120), reading(0, 120)], after: [reading(420, 100)], end: end))
+    }
+
+    func test_aLastReadingMoreThanOneGapBeforeTheEnd_givesNoFigure() {
+        let after = [reading(130, 100)]
+        XCTAssertNil(RecoveryFigure.of(during: [reading(-181, 120), reading(-121, 121)], after: after, end: end))
+        XCTAssertEqual(RecoveryFigure.of(during: [reading(-120, 120), reading(-60, 121)], after: after, end: end)?.start, 121)
+    }
+
+    func test_twoSourcesInOneMinute_countOnce_inTheFigure() async throws {
+        let s = await synced(try makeContext(), sparse + [reading(141, 117, "b")])
+        XCTAssertEqual(s.hkRecoveryLaterBPM, 112)
+    }
+
+    func test_theLaterReadingArrivingAfterwards_isTakenByTheRefresh_andIsThenFinal() async throws {
+        let ctx = try makeContext()
+        let s = await synced(ctx, sparse.filter { $0.date <= end })
+        await refresh(ctx, source(sparse))
+        XCTAssertEqual(figure(s), [115, 107, 240])
+        await refresh(ctx, source(sparse.map { HeartReading(date: $0.date, bpm: $0.bpm + 5, source: $0.source) }))
+        XCTAssertEqual(figure(s), [115, 107, 240], "once stored it is final")
+        await refresh(ctx, source([]))
+        XCTAssertEqual(figure(s), [115, 107, 240], "never replaced with nothing")
+    }
+
+    func test_theRefreshTakesTheFigure_evenWithBothSeriesComplete() async throws {
+        let ctx = try makeContext()
+        let s = await synced(ctx, dense)
+        XCTAssertEqual([s.hkGraphComplete, s.hkRecoveryComplete], [true, true])
+        s.hkRecoveryStartBPM = nil; s.hkRecoveryLaterBPM = nil; s.hkRecoveryLaterSeconds = nil
+        await refresh(ctx, source(dense))
+        XCTAssertEqual(figure(s), [150, 126, 120])
+    }
+
+    func test_theRetryOfAnUnlinkedSession_takesTheFigure() async throws {
+        let ctx = try makeContext()
+        let s = session(ctx)
+        await HealthKitWorkoutSummarySyncService.retryRecentUnlinked(in: ctx, source: source(sparse))
+        XCTAssertEqual(figure(s), [115, 107, 240])
+    }
+
+    func test_aSessionOlderThanTwoDays_getsTheFigureOnlyByHand() async throws {
+        let ctx = try makeContext()
+        let later = end.addingTimeInterval(72 * 3600)
+        let unlinked = session(ctx)
+        await HealthKitWorkoutSummarySyncService.syncForCompletedSession(unlinked, in: ctx, now: later, source: source(sparse))
+        XCTAssertNotNil(unlinked.hkWorkoutUUID, "linked as before")
+        XCTAssertEqual(figure(unlinked), [nil, nil, nil])
+        await HealthKitWorkoutSummarySyncService.refreshLinked(unlinked, in: ctx, now: later, source: source(sparse))
+        XCTAssertEqual(figure(unlinked), [nil, nil, nil])
+        _ = try await HealthKitWorkoutSummarySyncService.link(mine, to: unlinked, in: ctx, source: source(sparse))
+        XCTAssertEqual(figure(unlinked), [115, 107, 240])
+    }
+
+    func test_choosingTheSameWorkoutAgain_readsTheFigureAgain_andNeverLosesIt() async throws {
+        let ctx = try makeContext()
+        let s = await synced(ctx, sparse)
+        _ = try await HealthKitWorkoutSummarySyncService.link(mine, to: s, in: ctx, source: source(sparse.filter { $0.date <= end }))
+        XCTAssertEqual(figure(s), [115, 107, 240], "nothing to read: the stored figure stays")
+        _ = try await HealthKitWorkoutSummarySyncService.link(mine, to: s, in: ctx,
+            source: source(sparse.map { HeartReading(date: $0.date, bpm: $0.bpm + 5, source: $0.source) }))
+        XCTAssertEqual(figure(s), [120, 112, 240], "read again")
+    }
+
+    func test_choosingAnotherWorkout_dropsTheOldOnesFigure_andRemovingClearsIt() async throws {
+        let ctx = try makeContext()
+        let s = await synced(ctx, sparse)
+        let other = workout(endingAt: end.addingTimeInterval(-20 * 3600))
+        _ = try await HealthKitWorkoutSummarySyncService.link(other, to: s, in: ctx, source: source(sparse, [mine, other]))
+        XCTAssertEqual(figure(s), [nil, nil, nil])
+        _ = try await HealthKitWorkoutSummarySyncService.link(mine, to: s, in: ctx, source: source(sparse, [mine, other]))
+        try HealthKitWorkoutSummarySyncService.removeWorkout(from: s, in: ctx)
+        XCTAssertEqual(figure(s), [nil, nil, nil])
+    }
+}
+
+// MARK: - What History says about recovery
+
+@MainActor
+final class RecoveryFigureDisplayTests: XCTestCase {
+
+    private let end = Date(timeIntervalSince1970: 1_790_000_040)
+
+    func test_theLine_saysBothValuesAndTheTimeBetweenThem() {
+        let figure = RecoveryFigure(start: 115.4, later: 106.6, seconds: 140)
+        XCTAssertEqual(figure.line(withDrop: false), "Recovery: 115 → 107 bpm, 2:20 after")
+        XCTAssertEqual(figure.line(withDrop: true), "Recovery: 115 → 107 bpm (−8), 2:20 after")
+        XCTAssertEqual(RecoveryFigure(start: 100, later: 104, seconds: 305).line(withDrop: true), "Recovery: 100 → 104 bpm, 5:05 after")
+    }
+
+    private func shows(_ points: Int, after: Double, figure: Bool) -> RecoveryDisplay {
+        RecoveryDisplay.of(series: (0..<points).map(Double.init), step: 5, counted: points, workoutEnd: end,
+                           now: end.addingTimeInterval(after), hasFigure: figure)
+    }
+
+    func test_aDenseSourceKeepsItsGraph_aSparseOneWithAFigureHasNone() {
+        XCTAssertEqual(shows(24, after: 3600, figure: true), .graph)
+        XCTAssertEqual(shows(1, after: 3600, figure: true), .nothing)
+        XCTAssertEqual(shows(1, after: 3600, figure: false), .notRecorded)
+    }
+
+    func test_notRecorded_isNotSaidBeforeSevenMinutesAreOver() {
+        XCTAssertEqual(shows(1, after: 419, figure: false), .nothing)
+        XCTAssertEqual(shows(1, after: 420, figure: false), .notRecorded)
+    }
+
+    func test_aSessionsStoredFigure_isReadFromAllThreeValues() {
+        let s = Session(date: end, status: .completed, weekIndex: 1, dayLabel: "Push", items: [])
+        s.hkWorkoutEnd = end
+        s.hkRecoveryStartBPM = 115; s.hkRecoveryLaterBPM = 107
+        XCTAssertNil(RecoveryFigure.stored(on: s))
+        XCTAssertEqual(RecoveryDisplay.of(s, now: end.addingTimeInterval(3600)), .notRecorded)
+        s.hkRecoveryLaterSeconds = 140
+        XCTAssertEqual(RecoveryFigure.stored(on: s), RecoveryFigure(start: 115, later: 107, seconds: 140))
+        XCTAssertEqual(RecoveryDisplay.of(s, now: end.addingTimeInterval(3600)), .nothing)
     }
 }

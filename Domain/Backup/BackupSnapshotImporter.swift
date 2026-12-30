@@ -207,6 +207,9 @@ enum BackupSnapshotImporter {
             session.hkRecoveryComplete = sessionDTO.hkRecoveryComplete
             session.hkRecoverySampleCount = sessionDTO.hkRecoverySampleCount
             session.hkWorkoutSetByHand = sessionDTO.hkWorkoutSetByHand
+            session.hkRecoveryStartBPM = sessionDTO.hkRecoveryStartBPM
+            session.hkRecoveryLaterBPM = sessionDTO.hkRecoveryLaterBPM
+            session.hkRecoveryLaterSeconds = sessionDTO.hkRecoveryLaterSeconds
             // Old backups predate this key → nil (not an inserted deload).
             session.insertedDeload = sessionDTO.insertedDeload
             // Old backups predate this key → nil (unknown planned day). Overrides the init default (= date).

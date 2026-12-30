@@ -88,17 +88,63 @@ enum HeartReadings {
 enum RecoveryDisplay: Equatable {
     case graph, notRecorded, nothing
 
-    static func of(series: [Double], step: Double, counted: Int?, workoutEnd: Date?, now: Date) -> RecoveryDisplay {
+    static func of(series: [Double], step: Double, counted: Int?, workoutEnd: Date?, now: Date, hasFigure: Bool = false) -> RecoveryDisplay {
         if HeartReadings.shown(in: series, counted: counted) >= HeartReadings.enoughForRecovery, step > 0 { return .graph }
-        // Not before the two minutes are over.
-        if let workoutEnd, now < workoutEnd.addingTimeInterval(HealthKitWorkoutSummarySyncService.recoveryLength) { return .nothing }
+        // With a figure its line says it all: a sparse source has no graph to draw.
+        if hasFigure { return .nothing }
+        // Not before the time for the later reading is over.
+        if let workoutEnd, now < workoutEnd.addingTimeInterval(RecoveryFigure.latest) { return .nothing }
         return .notRecorded
     }
 
     @MainActor
     static func of(_ session: Session, now: Date = Date()) -> RecoveryDisplay {
         of(series: session.hkPostWorkoutHeartRateBPM, step: session.hkPostWorkoutHeartRateStepSeconds,
-           counted: session.hkRecoverySampleCount, workoutEnd: session.hkWorkoutEnd, now: now)
+           counted: session.hkRecoverySampleCount, workoutEnd: session.hkWorkoutEnd, now: now,
+           hasFigure: RecoveryFigure.stored(on: session) != nil)
+    }
+}
+
+/// One figure for every source: heart rate at the end of a workout and heart rate at least two minutes after it.
+struct RecoveryFigure: Equatable {
+    let start: Double
+    let later: Double
+    /// Between the two readings.
+    let seconds: Double
+
+    /// The later reading is the first one this long after the workout ended, and no later than `latest`.
+    static let earliest: TimeInterval = 120
+    static let latest: TimeInterval = 420
+
+    /// `during` and `after` are merged readings (a minute two sources reported counts once). The start value is the last reading
+    /// inside the workout, when it is within one typical gap of the end. nil without both values.
+    static func of(during: [HeartReading], after: [HeartReading], end: Date) -> RecoveryFigure? {
+        guard let gap = HeartReadings.typicalGap(during),
+              let first = during.last(where: { $0.date <= end }), end.timeIntervalSince(first.date) <= gap,
+              let second = after.first(where: { $0.date.timeIntervalSince(end) >= earliest }),
+              second.date.timeIntervalSince(end) <= latest
+        else { return nil }
+        return RecoveryFigure(start: first.bpm, later: second.bpm, seconds: second.date.timeIntervalSince(first.date))
+    }
+
+    /// The stored figure; nil unless all three are there.
+    static func stored(on session: Session) -> RecoveryFigure? {
+        guard let start = session.hkRecoveryStartBPM, let later = session.hkRecoveryLaterBPM,
+              let seconds = session.hkRecoveryLaterSeconds else { return nil }
+        return RecoveryFigure(start: start, later: later, seconds: seconds)
+    }
+
+    /// "Recovery: 115 → 107 bpm (−8), 2:20 after". The drop is left out when asked, or when the later value is not lower.
+    func line(withDrop: Bool) -> String {
+        let from = Int(start.rounded()), to = Int(later.rounded()), time = Int(seconds.rounded())
+        let drop = withDrop && from > to ? " (−\(from - to))" : ""
+        return "Recovery: \(from) → \(to) bpm\(drop), \(time / 60):\(String(format: "%02d", time % 60)) after"
+    }
+
+    func write(to session: Session) {
+        session.hkRecoveryStartBPM = start
+        session.hkRecoveryLaterBPM = later
+        session.hkRecoveryLaterSeconds = seconds
     }
 }
 
@@ -267,6 +313,8 @@ enum HealthKitWorkoutSummarySyncService {
     static func syncForCompletedSession(
         _ session: Session,
         in context: ModelContext,
+        now: Date = Date(),
+        figureAtAnyAge: Bool = false,
         source: HealthKitDataSource = LiveDataSource()
     ) async {
         do {
@@ -277,7 +325,7 @@ enum HealthKitWorkoutSummarySyncService {
 
             // A linked session keeps its link: a save, a second Complete or the launch auto-finish only fills in what is empty.
             if session.hkWorkoutUUID != nil {
-                await refreshLinked(session, in: context, source: source)
+                await refreshLinked(session, in: context, now: now, source: source)
                 return
             }
 
@@ -315,12 +363,21 @@ enum HealthKitWorkoutSummarySyncService {
             // The lifter may have chosen or removed a workout while Health was being read.
             guard session.hkWorkoutUUID == nil, session.hkWorkoutSetByHand != true else { return }
             write(reading, of: workout, to: session)
+            // An older session gets its recovery figure only when the lifter asks: a choice by hand, or the link button.
+            if figureAtAnyAge || isRecent(session, now: now) { reading.figure?.write(to: session) }
 
             try context.save()
             print("✅ HK workout summary synced to Session")
         } catch {
             print("⚠️ HK sync failed: \(error)")
         }
+    }
+
+    /// "Link Apple Health metrics": the lifter asked, so the recovery figure is read whatever the session's age.
+    @MainActor
+    static func linkFromHistory(_ session: Session, in context: ModelContext, now: Date = Date(),
+                                source: HealthKitDataSource = LiveDataSource()) async {
+        await syncForCompletedSession(session, in: context, now: now, figureAtAnyAge: true, source: source)
     }
 
     // MARK: - Reading a workout
@@ -331,6 +388,7 @@ enum HealthKitWorkoutSummarySyncService {
         var graph: HeartRateSeries?
         var zones: (z1: Double, z2: Double, z3: Double, z4: Double, z5: Double)?
         var recovery: Recovery?
+        var figure: RecoveryFigure?
     }
 
     /// Reads it all before anything is written. With `keepingWhatFails`, a failed heart-rate series read still gives the rest
@@ -356,6 +414,7 @@ enum HealthKitWorkoutSummarySyncService {
             }
             // Read whether or not the workout itself has readings enough for a graph.
             reading.recovery = try await recoverySeries(after: end, typicalGap: gap, source: source)
+            reading.figure = try await recoveryFigure(during: samples, end: end, source: source)
         } catch {
             guard keepingWhatFails else { throw error }
             print("⚠️ HK HR series/zones failed: \(error)")
@@ -413,6 +472,9 @@ enum HealthKitWorkoutSummarySyncService {
         session.hkPostWorkoutHeartRateStepSeconds = 0
         session.hkRecoveryComplete = nil
         session.hkRecoverySampleCount = nil
+        session.hkRecoveryStartBPM = nil
+        session.hkRecoveryLaterBPM = nil
+        session.hkRecoveryLaterSeconds = nil
     }
 
     // MARK: - By hand
@@ -474,7 +536,11 @@ enum HealthKitWorkoutSummarySyncService {
             clearWorkout(of: other)
             other.hkWorkoutSetByHand = true
         }
+        // The same workout read again keeps its figure when Health now gives none; another workout's figure goes.
+        let figure = reading.figure ?? (holds(session, workout) ? RecoveryFigure.stored(on: session) : nil)
+        clearWorkout(of: session)
         write(reading, of: workout, to: session)
+        figure?.write(to: session)
         session.hkWorkoutSetByHand = true
         try context.save()
         return .linked
@@ -523,20 +589,31 @@ enum HealthKitWorkoutSummarySyncService {
         return (downsampleHRSeries(samples: samples, start: end, end: until, maxPoints: 24, typicalGap: typicalGap), samples.count)
     }
 
+    private static func recoveryFigure(during: [HeartReading], end: Date, source: HealthKitDataSource) async throws -> RecoveryFigure? {
+        let after = HeartReadings.merged(try await source.heartRateIfAny(from: end, to: end.addingTimeInterval(RecoveryFigure.latest)))
+        return RecoveryFigure.of(during: during, after: after, end: end)
+    }
+
+    private static func isRecent(_ session: Session, now: Date) -> Bool {
+        session.completedAt.map { $0 >= now.addingTimeInterval(-recentAge) } ?? false
+    }
+
     /// What Health did not have yet when an already linked session was synced, read from the linked workout. The link is never
     /// changed. For a session completed within `recentAge`, a graph or recovery series that is not complete is read again, and a
     /// complete one is final; a series stored before completeness was recorded counts as not complete. Empty zones, average, max
-    /// and calories are filled in the same window. An empty recovery series is filled at any age.
+    /// and calories are filled in the same window, and so is a missing recovery figure. An empty recovery series is filled at any age.
     @MainActor
     static func refreshLinked(_ session: Session, in context: ModelContext, now: Date = Date(),
                               source: HealthKitDataSource = LiveDataSource()) async {
         guard let id = session.hkWorkoutUUID.flatMap(UUID.init(uuidString:)) else { return }
-        let recent = session.completedAt.map { $0 >= now.addingTimeInterval(-recentAge) } ?? false
+        let recent = isRecent(session, now: now)
+        // Once stored the figure is final.
+        let needsFigure = recent && RecoveryFigure.stored(on: session) == nil
         let graphIncomplete = recent && session.hkGraphComplete != true
         let needsSeries = graphIncomplete
             || (recent && (hasNoZones(session) || session.hkAvgHeartRate == 0 || session.hkMaxHeartRate == 0))
         let needsRecovery = session.hkPostWorkoutHeartRateBPM.isEmpty || (recent && session.hkRecoveryComplete != true)
-        guard needsSeries || needsRecovery else { return }
+        guard needsSeries || needsRecovery || needsFigure else { return }
         do {
             guard let workout = try await source.workout(id: id) else { return }
             var changed = false
@@ -554,6 +631,14 @@ enum HealthKitWorkoutSummarySyncService {
                    // A re-read never shortens what is stored.
                    keepsAll(post, of: session) {
                     writeRecovery(post, to: session)
+                    changed = true
+                }
+            }
+            if needsFigure, now >= workout.endDate.addingTimeInterval(RecoveryFigure.earliest) {
+                let during = HeartReadings.merged(try await source.heartRateIfAny(from: workout.startDate, to: workout.endDate))
+                if let figure = try await recoveryFigure(during: during, end: workout.endDate, source: source),
+                   session.hkWorkoutUUID == id.uuidString, RecoveryFigure.stored(on: session) == nil {
+                    figure.write(to: session)
                     changed = true
                 }
             }
@@ -671,7 +756,7 @@ enum HealthKitWorkoutSummarySyncService {
     @MainActor
     static func retryRecentUnlinked(in context: ModelContext, now: Date = Date(), source: HealthKitDataSource = LiveDataSource()) async {
         for session in recentlyCompleted(in: context, now: now) where session.hkWorkoutUUID == nil {
-            await syncForCompletedSession(session, in: context, source: source)
+            await syncForCompletedSession(session, in: context, now: now, source: source)
         }
     }
 
