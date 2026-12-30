@@ -62,21 +62,90 @@ struct DoubleTextField: View {
     }
 }
 
-/// A filled numeric field, on any screen: the tap that gives it the keyboard selects its text, so typing replaces it.
-/// Only that tap. While the field keeps the keyboard, another tap places the cursor as usual.
-private struct SelectsAllOnFocus: ViewModifier {
-    @FocusState private var focused: Bool
+/// Replace-on-first-input. What a numeric field held when it got the keyboard, until the first thing that happens to it.
+struct FreshFocus: Equatable {
+    /// The text at focus; nil once the field is no longer freshly focused.
+    private(set) var held: String?
 
+    var isFresh: Bool { held != nil }
+    mutating func focused(holding text: String) { held = text }
+    /// A second tap (the lifter is placing the cursor) or focus lost.
+    mutating func end() { held = nil }
+
+    /// The first edit since focus, `text` being what the field reads after it. Returns what it should read instead, or nil to leave it.
+    /// Characters added at the end of the old value are what the lifter typed to replace it: only they stay. Anything else (a
+    /// replaced selection, a deletion, a paste of something else) is left as it is. Every edit ends the freshness.
+    mutating func edited(to text: String) -> String? {
+        defer { held = nil }
+        guard let held, !held.isEmpty, text.count > held.count, text.hasPrefix(held) else { return nil }
+        return String(text.dropFirst(held.count))
+    }
+}
+
+/// One watcher for every numeric field. UIKit says "editing began" inside the tap itself, before any keystroke can be handled, so
+/// the rule does not depend on when the selection below lands.
+@MainActor
+final class NumericFieldInput: NSObject, UIGestureRecognizerDelegate {
+    static let shared = NumericFieldInput()
+
+    private var fresh = FreshFocus()
+    private weak var field: UITextField?
+    private var tap: UITapGestureRecognizer?
+
+    private override init() {
+        super.init()
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(began(_:)), name: UITextField.textDidBeginEditingNotification, object: nil)
+        center.addObserver(self, selector: #selector(changed(_:)), name: UITextField.textDidChangeNotification, object: nil)
+        center.addObserver(self, selector: #selector(ended(_:)), name: UITextField.textDidEndEditingNotification, object: nil)
+    }
+
+    @objc private func began(_ note: Notification) {
+        guard let f = note.object as? UITextField, f.keyboardType == .decimalPad || f.keyboardType == .numberPad else { return }
+        forget()
+        field = f
+        fresh.focused(holding: f.text ?? "")
+        // Added now, so the tap that focused the field is not one it hears: the next one is.
+        let t = UITapGestureRecognizer(target: self, action: #selector(tappedAgain))
+        t.cancelsTouchesInView = false
+        t.delegate = self
+        f.addGestureRecognizer(t)
+        tap = t
+        // The visual cue, after the tap has placed its cursor. Not once something has happened: it would select what was just typed.
+        DispatchQueue.main.async { [weak self, weak f] in
+            guard let self, let f, self.field === f, self.fresh.isFresh else { return }
+            f.selectAll(nil)
+        }
+    }
+
+    @objc private func changed(_ note: Notification) {
+        guard let f = note.object as? UITextField, f === field, let text = fresh.edited(to: f.text ?? "") else { return }
+        // Through the field's own input, so the screen's binding hears it as typing.
+        f.selectedTextRange = f.textRange(from: f.beginningOfDocument, to: f.endOfDocument)
+        f.insertText(text)
+    }
+
+    @objc private func ended(_ note: Notification) {
+        if let f = note.object as? UITextField, f === field { forget() }
+    }
+
+    @objc private func tappedAgain() { fresh.end() }
+
+    private func forget() {
+        fresh.end()
+        if let tap { tap.view?.removeGestureRecognizer(tap) }
+        tap = nil
+        field = nil
+    }
+
+    nonisolated func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool { true }
+}
+
+/// A filled numeric field, on any screen: what is typed first replaces what it held (`FreshFocus`), and the tap that gives it
+/// the keyboard selects its text to show that. A second tap places the cursor, and typing then adds to the value.
+private struct SelectsAllOnFocus: ViewModifier {
     func body(content: Content) -> some View {
-        content
-            .focused($focused)
-            .onChange(of: focused) { _, isFocused in
-                guard isFocused else { return }
-                // On the next turn of the run loop: the tap places its cursor as focus arrives, and the selection must come after it.
-                DispatchQueue.main.async {
-                    UIApplication.shared.sendAction(#selector(UIResponder.selectAll(_:)), to: nil, from: nil, for: nil)
-                }
-            }
+        content.onAppear { _ = NumericFieldInput.shared }
     }
 }
 

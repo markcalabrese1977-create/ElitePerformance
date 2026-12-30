@@ -691,6 +691,43 @@ final class SelectOnFocusTests: BlockRescheduleTestCase {
     }
 }
 
+// MARK: - What is typed first replaces what the field held
+
+final class FreshFocusTests: XCTestCase {
+
+    private func after(_ held: String, _ text: String, tappedAgain: Bool = false) -> String {
+        var f = FreshFocus()
+        f.focused(holding: held)
+        if tappedAgain { f.end() }
+        return f.edited(to: text) ?? text
+    }
+
+    func test_charactersAddedToTheOldValue_leaveOnlyThemselves() {
+        XCTAssertEqual(after("2", "21"), "1")
+        XCTAssertEqual(after("350", "3505"), "5")
+        XCTAssertEqual(after("2", "22"), "2")
+    }
+
+    func test_afterASecondTap_theCharactersAreAdded() {
+        XCTAssertEqual(after("350", "3505", tappedAgain: true), "3505")
+    }
+
+    func test_aDeletion_anEmptyField_andAPasteOfSomethingElse_areLeftAlone() {
+        XCTAssertEqual(after("350", "35"), "35")
+        XCTAssertEqual(after("", "5"), "5")
+        XCTAssertEqual(after("", "25"), "25")
+        XCTAssertEqual(after("350", "4005"), "4005")
+    }
+
+    func test_onlyTheFirstEditCounts_evenOneThatReadsTheSame() {
+        var f = FreshFocus()
+        f.focused(holding: "1")
+        XCTAssertNil(f.edited(to: "1"), "the selected 1 replaced by a typed 1")
+        XCTAssertNil(f.edited(to: "12"), "then a 2: part of the new number")
+        XCTAssertFalse(f.isFresh)
+    }
+}
+
 // MARK: - Every other numeric field selects its text too
 
 /// The real screens in a window, each numeric field focused as a tap focuses it: the whole value is selected, so the next keystroke
@@ -734,6 +771,50 @@ final class SelectOnFocusScreensTests: BlockRescheduleTestCase {
         let session = Session(date: Date(), status: .planned, weekIndex: 1, dayLabel: "Arms", items: [item])
         ctx.insert(session); try ctx.save()
         return (session, item)
+    }
+
+    /// The keystroke that beats the selection: the cursor still at the end of the old value, nothing selected.
+    private func typeAhead(_ window: UIWindow, _ old: String, _ typed: [String], reads: String,
+                           file: StaticString = #filePath, line: UInt = #line) async throws {
+        window.makeKey()
+        try await until("a field showing \(old)") { self.numeric(window).contains { $0.text == old } }
+        try await Task.sleep(nanoseconds: 500_000_000)
+        let field = try XCTUnwrap(numeric(window).first { $0.text == old }, file: file, line: line)
+        XCTAssertTrue(field.becomeFirstResponder(), file: file, line: line)
+        field.selectedTextRange = field.textRange(from: field.endOfDocument, to: field.endOfDocument)
+        for key in typed { field.insertText(key) }
+        try await Task.sleep(nanoseconds: 400_000_000)
+        XCTAssertEqual(field.text, reads, "typed \(typed) over \(old)", file: file, line: line)
+        field.resignFirstResponder()
+        try await Task.sleep(nanoseconds: 400_000_000)
+    }
+
+    func test_aDigitThatBeatsTheSelection_replacesTheValue_onTheProgramTab() async throws {
+        EffortTracking.mode = .detailed
+        let ctx = try context()
+        let (session, item) = try item(ctx)
+        let window = try show(NavigationStack { ProgramDayDetailView(session: session) }.modelContext(ctx))
+        defer { close(window) }
+        try await typeAhead(window, "115", ["1", "2", "0"], reads: "120")
+        try await typeAhead(window, "9", ["1", "0"], reads: "10")
+        try await typeAhead(window, "3", ["1"], reads: "1")
+        XCTAssertEqual(item.plannedLoadsBySet.first, 120)
+        XCTAssertEqual(item.plannedRepsBySet.first, 10)
+        XCTAssertEqual(item.plannedRIRsBySet.first, 1)
+    }
+
+    func test_aDigitThatBeatsTheSelection_replacesTheValue_onTheSessionScreen() async throws {
+        EffortTracking.mode = .detailed
+        let ctx = try context()
+        let (session, _) = try item(ctx)
+        let vm = SessionScreenViewModel(session: session)
+        let window = try show(SessionView(viewModel: vm).modelContext(ctx))
+        defer { close(window) }
+        try await typeAhead(window, "115", ["9", "5"], reads: "95")
+        XCTAssertEqual(vm.exercises[0].sets[0].actualLoadText, "95")
+        let reps = vm.exercises[0].sets[0].actualRepsText
+        try await typeAhead(window, reps, ["7"], reads: "7")
+        XCTAssertEqual(vm.exercises[0].sets[0].actualRepsText, "7")
     }
 
     func test_theProgramTabsPerSetPlan_loadRepsAndRIR() async throws {
