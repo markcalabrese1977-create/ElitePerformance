@@ -622,7 +622,7 @@ private struct HistoryDayDetailView: View {
                         metricBlock(title: d.label, value: RecapDuration.text(d.seconds))
                     }
                     if s.hkWorkoutSetByHand == true {
-                        Text("You removed this session's workout.").font(.caption).foregroundStyle(.secondary)
+                        Text("This session's workout was removed or moved.").font(.caption).foregroundStyle(.secondary)
                     } else {
                         Text("Not linked yet.").font(.caption).foregroundStyle(.secondary)
                         Text("Finish your Apple Watch workout, then tap below to pull in Apple Health metrics.")
