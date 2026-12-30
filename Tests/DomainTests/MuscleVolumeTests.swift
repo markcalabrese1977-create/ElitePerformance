@@ -176,12 +176,12 @@ final class MuscleVolumeTests: XCTestCase {
     private var counter = 0
 
     private func sets(_ n: Int, _ id: String, coarse: MuscleGroup? = nil, rows: Int = 3, meso: String = "m1", hard: Bool = true,
-                      deload: Bool = false, maint: Bool = false, status: SessionStatus = .completed) -> [SetRecord] {
+                      deload: Bool = false, maint: Bool = false, status: SessionStatus = .completed, week: Int = 1) -> [SetRecord] {
         counter += 1
         let key = "s\(n)-\(id)-\(counter)"
         return (0..<rows).map { i in
             SetRecord(
-                sessionKey: key, sessionDate: day(n), status: status, weekIndex: 1, dayLabel: "D", mesoKey: meso,
+                sessionKey: key, sessionDate: day(n), status: status, weekIndex: week, dayLabel: "D", mesoKey: meso,
                 exerciseId: id, exerciseName: id, muscle: coarse, isBodyweight: false,
                 waveLetter: "a", isDeloadWaveItem: false, isInsertedDeload: false, isDeloadWeek: deload, isMaintenance: maint,
                 rowIndex: i, isTop: false, plannedReps: 8, plannedLoad: 100, repMin: 6, repMax: 12, targetRIRMin: 1, targetRIRMax: 2,
@@ -275,15 +275,15 @@ final class MuscleVolumeTests: XCTestCase {
     // MARK: - Screen summary
 
     func test_summary_averagesFullWeeks_listsUnmapped_andChipText() {
-        func rec(_ key: String, _ d: Int, _ status: SessionStatus = .completed) -> SessionRecord {
+        func rec(_ key: String, _ d: Int, _ week: Int, _ status: SessionStatus = .completed) -> SessionRecord {
             SessionRecord(key: key, date: day(d), plannedDate: day(d), plannedDateIsExact: true, completedAt: nil, status: status,
-                          weekIndex: 1, dayLabel: nil, mesoKey: "m1", mesoName: "Block", isMaintenance: false, isInsertedDeload: false,
+                          weekIndex: week, dayLabel: nil, mesoKey: "m1", mesoName: "Block", isMaintenance: false, isInsertedDeload: false,
                           isDeloadWeek: false, readiness: .normal, readinessStars: 0, hkDuration: 0)
         }
-        // Mon-based weeks: day(4)=13 Oct, day(11)=20 Oct, day(18)=27 Oct. The middle week has 1 of 3 sessions done.
-        let sessions = [rec("a", 4), rec("b", 11), rec("c", 12, .planned), rec("d", 13, .planned), rec("e", 18)]
-        let all = sets(4, "leg_extension", rows: 10) + sets(11, "leg_extension", rows: 2) + sets(18, "leg_extension", rows: 12)
-            + sets(18, "custom_x", coarse: .back, rows: 4)
+        // Meso weeks 1, 2 and 3. The middle week has 1 of 3 sessions done.
+        let sessions = [rec("a", 4, 1), rec("b", 11, 2), rec("c", 12, 2, .planned), rec("d", 13, 2, .planned), rec("e", 18, 3)]
+        let all = sets(4, "leg_extension", rows: 10) + sets(11, "leg_extension", rows: 2, week: 2) + sets(18, "leg_extension", rows: 12, week: 3)
+            + sets(18, "custom_x", coarse: .back, rows: 4, week: 3)
         let sum = MuscleVolume.summary(snapshot: AnalyticsSnapshot(sessions: sessions, sets: all), customs: [], profile: nil, asOf: day(30))
         XCTAssertEqual(sum.weeks.count, 3)
         XCTAssertEqual(sum.averagedWeeks, 2, "the 1-of-3 week is held out")
