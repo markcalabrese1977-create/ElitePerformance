@@ -897,6 +897,14 @@ struct SetDraft: Codable, Equatable {
 }
 
 extension Session {
+    /// Every session with its items in the same query, for a pass that reads the items of all of them. Which sessions come
+    /// back, and in what order, is what the plain fetch gives.
+    static func everyWithItems(sortBy: [SortDescriptor<Session>] = []) -> FetchDescriptor<Session> {
+        var descriptor = FetchDescriptor<Session>(sortBy: sortBy)
+        descriptor.relationshipKeyPathsForPrefetching = [\.items]
+        return descriptor
+    }
+
     /// Finished or skipped: what was typed and never logged is dropped.
     func clearSetDrafts() {
         for item in items where item.setDrafts != nil { item.setDrafts = nil }

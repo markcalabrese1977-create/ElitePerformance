@@ -70,9 +70,7 @@ struct PlanMemoryEngine {
         let activeMesoIDs = inputs.activeMesoIDs
 
         // Fetch all sessions in chronological order
-        let descriptor = FetchDescriptor<Session>(
-            sortBy: [SortDescriptor(\Session.date, order: .forward)]
-        )
+        let descriptor = Session.everyWithItems(sortBy: [SortDescriptor(\Session.date, order: .forward)])
 
         guard let allSessions = try? context.fetch(descriptor),
               let currentIndex = allSessions.firstIndex(where: { $0.persistentModelID == session.persistentModelID }),

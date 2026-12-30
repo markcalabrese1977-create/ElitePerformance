@@ -245,6 +245,17 @@ final class HistoryReadingTests: XCTestCase {
         }
     }
 
+    /// The prefetch changes how the items are loaded and nothing about what is fetched.
+    func test_everySessionWithItems_asksForTheItems_andFetchesWhatThePlainFetchDoes() throws {
+        let (ctx, _, _) = try world()
+        let order = [SortDescriptor(\Session.date, order: .forward)]
+        XCTAssertEqual(Session.everyWithItems(sortBy: order).relationshipKeyPathsForPrefetching, [\Session.items])
+        let plain = try ctx.fetch(FetchDescriptor<Session>(sortBy: order))
+        let with = try ctx.fetch(Session.everyWithItems(sortBy: order))
+        XCTAssertEqual(with.map(\.persistentModelID), plain.map(\.persistentModelID))
+        XCTAssertEqual(with.map(\.items.count), plain.map(\.items.count))
+    }
+
     // MARK: end of history-reading tests
 }
 
