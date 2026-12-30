@@ -1,5 +1,6 @@
 import XCTest
 import SwiftData
+import SwiftUI
 @testable import ElitePerformance
 
 /// One definition of a week: meso weeks in a block, for every weekly figure.
@@ -7,9 +8,14 @@ import SwiftData
 final class MesoWeekTests: XCTestCase {
     private var keep: [ModelContainer] = []
     private var sandbox: DefaultsSandbox!
+    private var window: UIWindow?
 
     override func setUp() async throws { sandbox = DefaultsSandbox() }
-    override func tearDown() async throws { sandbox.restore() }
+    override func tearDown() async throws {
+        window?.isHidden = true
+        window = nil
+        sandbox.restore()
+    }
 
     // MARK: - Fixtures
 
@@ -248,5 +254,32 @@ final class MesoWeekTests: XCTestCase {
         try ctx.save()
         XCTAssertEqual(MuscleVolumeSection.averageCaption(card(ctx)), "Average of the last 4 complete, counting meso weeks.")
         XCTAssertTrue(MesoMuscleSection.averageCaption(table(ctx, b)).hasPrefix("Average of the complete, counting weeks across this block (5 weeks)."))
+    }
+
+    // MARK: - The Meso Summary reads again
+
+    func test_theMesoSummary_readsAgainWhenASessionIsFinished() async throws {
+        let ctx = try context()
+        let old = block(ctx, status: .archived, start: -120)
+        session(ctx, old, week: 1, on: -100)
+        let b = longBlock(ctx, sets: [8, 8])
+        try ctx.save()
+        RecomputeCounter.reset()
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let w = UIWindow(windowScene: scene)
+        // tall, so every section is built
+        w.frame = CGRect(x: 0, y: 0, width: 390, height: 6000)
+        w.rootViewController = UIHostingController(rootView: MesoSummaryView(meso: b, onNextBlock: { _ in }).injectLoadUnit().modelContainer(ctx.container))
+        w.makeKeyAndVisible()
+        window = w
+        try await Task.sleep(nanoseconds: 1_500_000_000)
+        func counts() -> [Int] { ["mesoSummary", "mesoMuscle", "mesoComparison"].map { RecomputeCounter.counts(for: ctx.container)[$0] ?? 0 } }
+        let before = counts()
+        XCTAssertTrue(before.allSatisfy { $0 > 0 }, "\(before)")
+        finish(try XCTUnwrap(b.sessions.first { $0.status == .planned }))
+        try ctx.save()
+        try await Task.sleep(nanoseconds: 1_500_000_000)
+        let after = counts()
+        XCTAssertTrue(zip(before, after).allSatisfy { $1 > $0 }, "\(before) then \(after)")
     }
 }

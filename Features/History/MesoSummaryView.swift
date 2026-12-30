@@ -125,6 +125,10 @@ struct MesoSummaryView: View {
                     Button("Close") { dismiss() }
                 }
             }
+            .onReceive(DataChanges.shared.changes(of: context.container)) {
+                buildAnalysis()
+                remaining = MesoRemaining.of(meso)
+            }
             .onAppear {
                             buildAnalysis()
                             let r = MesoRemaining.of(meso)
@@ -166,6 +170,7 @@ struct MesoSummaryView: View {
     // MARK: - Build analysis
 
     private func buildAnalysis() {
+            RecomputeCounter.count("mesoSummary", context)
             let descriptor = FetchDescriptor<Session>(
                 sortBy: [SortDescriptor(\Session.date, order: .forward)]
             )
@@ -1044,9 +1049,11 @@ struct MesoComparisonSection: View {
             }
         }
         .task { load() }
+        .onReceive(DataChanges.shared.changes(of: context.container)) { load() }
     }
 
     private func load() {
+        RecomputeCounter.count("mesoComparison", context)
         let sessions = (try? context.fetch(FetchDescriptor<Session>())) ?? []
         let blocks = (try? context.fetch(FetchDescriptor<MesoBlock>())) ?? []
         let customs = (try? context.fetch(FetchDescriptor<CustomExercise>())) ?? []
@@ -1200,6 +1207,8 @@ struct MesoMuscleSection: View {
         .padding()
         .background(RoundedRectangle(cornerRadius: 16).fill(Color(.systemBackground)).shadow(radius: 2, y: 1))
         .task(id: refresh) { load() }
+        // A session finished (or anything else saved) while the summary is up: read again.
+        .onReceive(DataChanges.shared.changes(of: context.container)) { load() }
         .sheet(isPresented: $showUnmapped, onDismiss: { refresh = UUID() }) {
             UnmappedExercisesSheet(items: summary?.unmapped ?? [])
         }
@@ -1214,6 +1223,7 @@ struct MesoMuscleSection: View {
     }
 
     private func load() {
+        RecomputeCounter.count("mesoMuscle", context)
         summary = Self.summary(of: meso, in: context)
     }
 
