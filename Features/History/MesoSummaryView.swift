@@ -1209,12 +1209,17 @@ struct MesoMuscleSection: View {
     }
 
     private func load() {
+        summary = Self.summary(of: meso, in: context)
+    }
+
+    /// The table's numbers.
+    static func summary(of meso: MesoBlock, in context: ModelContext, asOf: Date = Date()) -> MuscleVolumeSummary {
         let sessions = (try? context.fetch(FetchDescriptor<Session>())) ?? []
         let customs = (try? context.fetch(FetchDescriptor<CustomExercise>())) ?? []
         let profile = try? context.fetch(FetchDescriptor<UserProfile>()).first
         let engine = AnalyticsEngine(sessions: sessions, customExercises: customs, bodyWeight: profile?.bodyWeight)
         let key = meso.id?.uuidString ?? "\(meso.persistentModelID)"
-        summary = MuscleVolume.summary(snapshot: engine.snapshot, customs: customs, profile: profile, asOf: Date(), mesoKey: key, wholeBlock: true)
+        return MuscleVolume.summary(snapshot: engine.snapshot, customs: customs, profile: profile, asOf: asOf, mesoKey: key, wholeBlock: true)
     }
 }
 

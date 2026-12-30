@@ -78,7 +78,7 @@ extension MesoRemaining {
 /// The header of the Meso Summary: where the block stands.
 struct MesoHeader: Equatable {
     let name: String
-    /// The week the lifter is in: the week of today's or the next unfinished session, else the last week of the block.
+    /// The week the lifter is in: the week in progress (`TrainingWeek`), else the last week of the block.
     let currentWeek: Int
     let totalWeeks: Int
     /// Sessions completed, and sessions that were due up to and including today.
@@ -109,18 +109,25 @@ struct MesoHeader: Equatable {
     /// The header of a stored block. Its completed count is of performed sessions (`Session.isPerformed`); one completed with nothing
     /// logged, or skipped, still counts as due; a skipped one is not the session the lifter is at.
     static func of(_ meso: MesoBlock, now: Date = Date(), calendar: Calendar = .current) -> MesoHeader {
+        // The same week the muscle figures call "in progress".
+        let slots = meso.sessions.filter { $0.insertedDeload != true || $0.isPerformed }.map {
+            TrainingWeek.Slot(week: $0.weekIndex, date: $0.plannedDate ?? $0.date, isResolved: $0.status == .completed || $0.skippedAt != nil,
+                              isPerformed: $0.isPerformed, isAdded: $0.isAddedByLifter)
+        }
+        let current = TrainingWeek.inProgress(slots, flexible: meso.style == .flexible, blockFinished: meso.status == .archived,
+                                              asOf: now, calendar: calendar)
         if meso.style == .flexible {
-            // Done out of the block's total, at the next session in program order: nothing is due by a date.
+            // Done out of the block's total: nothing is due by a date.
             let program = meso.sessions.filter { !$0.isAddedByLifter }
             let weeks = max(meso.totalWeeks ?? program.map(\.weekIndex).max() ?? 1, 1)
-            let next = ProgramOrder.unfinished(in: meso).first
-            return MesoHeader(name: meso.name, currentWeek: min(next?.weekIndex ?? weeks, weeks), totalWeeks: weeks,
+            return MesoHeader(name: meso.name, currentWeek: min(current ?? weeks, weeks), totalWeeks: weeks,
                               completed: program.filter(\.isPerformed).count, planned: program.count)
         }
-        return compute(
+        let due = compute(
             name: meso.name, totalWeeks: meso.totalWeeks,
             sessions: meso.sessions.map { ($0.date, $0.plannedDate, $0.status, $0.weekIndex) },
-            completed: meso.sessions.filter(\.isPerformed).count,
-            open: meso.sessions.filter { $0.status != .completed && $0.skippedAt == nil }.map { ($0.date, $0.weekIndex) }, now: now, calendar: calendar)
+            completed: meso.sessions.filter(\.isPerformed).count, now: now, calendar: calendar)
+        return MesoHeader(name: due.name, currentWeek: min(current ?? due.totalWeeks, due.totalWeeks), totalWeeks: due.totalWeeks,
+                          completed: due.completed, planned: due.planned)
     }
 }

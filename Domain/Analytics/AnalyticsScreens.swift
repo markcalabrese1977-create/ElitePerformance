@@ -1,7 +1,8 @@
 // Domain/Analytics/AnalyticsScreens.swift
 import Foundation
 
-/// Weekly sets per muscle for the Analytics tab: the current block, the last four elapsed weeks vs the lifter's ranges.
+/// Weekly sets per muscle of a block: the average of its complete, counting weeks against the lifter's ranges (the last four on
+/// Analytics, all of them on the Meso Summary), and the week in progress on its own.
 struct MuscleVolumeSummary {
     struct Row: Identifiable {
         var id: FineMuscle { muscle }
@@ -25,14 +26,18 @@ struct MuscleVolumeSummary {
     }
 
     let blockName: String?
-    /// Elapsed weeks of the block, oldest first, at most `sparklineWeeks`; the last four are the averaging window.
+    /// Complete weeks of the block, oldest first (at most `sparklineWeeks` on Analytics).
     let weeks: [MuscleWeek]
     let rows: [Row]
     let unmapped: [Unmapped]
-    /// How many weeks the averages cover (the window's weeks that are neither under 70% adherence nor deload).
+    /// How many weeks the averages cover: complete ones, neither under 70% adherence nor deload.
     let averagedWeeks: Int
+    /// The week still being trained: in no average, and nothing is judged against a range until it is complete.
+    var current: MuscleWeek? = nil
+    /// The weeks are the block's meso weeks, not calendar weeks.
+    var byMesoWeek: Bool { (weeks.first ?? current)?.mesoWeek != nil }
     var windowWeeks: [MuscleWeek] { Array(weeks.suffix(4)) }
-    var isEmpty: Bool { weeks.isEmpty }
+    var isEmpty: Bool { weeks.isEmpty && current == nil }
     static let sparklineWeeks = 8
 }
 
@@ -41,7 +46,8 @@ extension MuscleVolume {
     /// The summary for the lifter's current block as of `asOf`.
     /// - Parameters:
     ///   - mesoKey: the block to summarise (nil: the lifter's current block).
-    ///   - wholeBlock: true averages EVERY complete week of the block (the Meso Summary); false the last four (the Analytics tab).
+    ///   - wholeBlock: true averages every complete, counting week of the block (the Meso Summary); false the last four of them
+    ///     (the Analytics tab). Nothing else differs.
     static func summary(snapshot: AnalyticsSnapshot, customs: [CustomExercise], profile: UserProfile?, asOf: Date,
                         mesoKey: String? = nil, wholeBlock: Bool = false) -> MuscleVolumeSummary {
         guard let meso = mesoKey ?? currentMesoKey(in: snapshot) else {
@@ -50,9 +56,7 @@ extension MuscleVolume {
         let all = weekly(in: snapshot, mesoKey: meso, asOf: asOf, customShares: customShares(from: customs))
         let completeWeeks = all.filter(\.isComplete)
         let elapsed = wholeBlock ? completeWeeks : Array(completeWeeks.suffix(MuscleVolumeSummary.sparklineWeeks))
-        let window = wholeBlock ? elapsed : Array(elapsed.suffix(4))
-        var counted = window.filter { !$0.isIncomplete && !$0.hasDeload }
-        if counted.isEmpty { counted = window }          // nothing clean to average: use what there is
+        let counted = countingWeeks(completeWeeks, last: wholeBlock ? nil : 4)
         let ranges = profile?.muscleSetRanges ?? MuscleVolumeRanges.defaults
         let rows = rows(counted: counted, elapsed: elapsed, ranges: ranges)
         // Unmapped: every exercise with hard sets in the block that has no built-in row and no saved mapping.
@@ -67,7 +71,7 @@ extension MuscleVolume {
             .sorted { ($1.sets, $0.name) < ($0.sets, $1.name) }
         return MuscleVolumeSummary(
             blockName: snapshot.sessions.first { $0.mesoKey == meso }?.mesoName, weeks: elapsed, rows: rows,
-            unmapped: unmapped, averagedWeeks: counted.count)
+            unmapped: unmapped, averagedWeeks: counted.count, current: all.first { !$0.isComplete })
     }
 }
 
