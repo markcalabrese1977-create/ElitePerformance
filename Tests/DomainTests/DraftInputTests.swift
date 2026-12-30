@@ -708,6 +708,19 @@ final class FreshFocusTests: XCTestCase {
         XCTAssertEqual(after("2", "22"), "2")
     }
 
+    func test_theCursorsPositionDoesNotMatter() {
+        XCTAssertEqual(after("35", "235"), "2", "at the start")
+        XCTAssertEqual(after("35", "325"), "2", "in the middle")
+        XCTAssertEqual(after("35", "352"), "2", "at the end")
+        XCTAssertEqual(after("35", "12035"), "120", "a run of several")
+        XCTAssertEqual(after("12", "1212"), "12", "readable two ways: the run at the end")
+    }
+
+    func test_afterASecondTap_theCursorInsertsAsUsual() {
+        XCTAssertEqual(after("35", "235", tappedAgain: true), "235")
+        XCTAssertEqual(after("35", "325", tappedAgain: true), "325")
+    }
+
     func test_afterASecondTap_theCharactersAreAdded() {
         XCTAssertEqual(after("350", "3505", tappedAgain: true), "3505")
     }
@@ -717,6 +730,7 @@ final class FreshFocusTests: XCTestCase {
         XCTAssertEqual(after("", "5"), "5")
         XCTAssertEqual(after("", "25"), "25")
         XCTAssertEqual(after("350", "4005"), "4005")
+        XCTAssertEqual(after("35", "4125"), "4125", "not one run put into the old value")
     }
 
     func test_onlyTheFirstEditCounts_evenOneThatReadsTheSame() {
@@ -774,14 +788,15 @@ final class SelectOnFocusScreensTests: BlockRescheduleTestCase {
     }
 
     /// The keystroke that beats the selection: the cursor still at the end of the old value, nothing selected.
-    private func typeAhead(_ window: UIWindow, _ old: String, _ typed: [String], reads: String,
+    private func typeAhead(_ window: UIWindow, _ old: String, _ typed: [String], reads: String, atStart: Bool = false,
                            file: StaticString = #filePath, line: UInt = #line) async throws {
         window.makeKey()
         try await until("a field showing \(old)") { self.numeric(window).contains { $0.text == old } }
         try await Task.sleep(nanoseconds: 500_000_000)
         let field = try XCTUnwrap(numeric(window).first { $0.text == old }, file: file, line: line)
         XCTAssertTrue(field.becomeFirstResponder(), file: file, line: line)
-        field.selectedTextRange = field.textRange(from: field.endOfDocument, to: field.endOfDocument)
+        let cursor = atStart ? field.beginningOfDocument : field.endOfDocument
+        field.selectedTextRange = field.textRange(from: cursor, to: cursor)
         for key in typed { field.insertText(key) }
         try await Task.sleep(nanoseconds: 400_000_000)
         XCTAssertEqual(field.text, reads, "typed \(typed) over \(old)", file: file, line: line)
@@ -801,6 +816,23 @@ final class SelectOnFocusScreensTests: BlockRescheduleTestCase {
         XCTAssertEqual(item.plannedLoadsBySet.first, 120)
         XCTAssertEqual(item.plannedRepsBySet.first, 10)
         XCTAssertEqual(item.plannedRIRsBySet.first, 1)
+    }
+
+    func test_aCursorLeftAtTheStart_stillReplaces_onBothScreens() async throws {
+        EffortTracking.mode = .detailed
+        let ctx = try context()
+        let (session, item) = try item(ctx)
+        let plan = try show(NavigationStack { ProgramDayDetailView(session: session) }.modelContext(ctx))
+        try await typeAhead(plan, "115", ["2"], reads: "2", atStart: true)
+        XCTAssertEqual(item.plannedLoadsBySet.first, 2)
+        close(plan)
+
+        let (other, _) = try self.item(ctx)
+        let vm = SessionScreenViewModel(session: other)
+        let logging = try show(SessionView(viewModel: vm).modelContext(ctx))
+        defer { close(logging) }
+        try await typeAhead(logging, "115", ["2"], reads: "2", atStart: true)
+        XCTAssertEqual(vm.exercises[0].sets[0].actualLoadText, "2")
     }
 
     func test_aDigitThatBeatsTheSelection_replacesTheValue_onTheSessionScreen() async throws {

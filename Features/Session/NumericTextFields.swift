@@ -73,12 +73,18 @@ struct FreshFocus: Equatable {
     mutating func end() { held = nil }
 
     /// The first edit since focus, `text` being what the field reads after it. Returns what it should read instead, or nil to leave it.
-    /// Characters added at the end of the old value are what the lifter typed to replace it: only they stay. Anything else (a
-    /// replaced selection, a deletion, a paste of something else) is left as it is. Every edit ends the freshness.
+    /// The old value with one run of characters put into it, wherever the cursor was, is what the lifter typed to replace it: only
+    /// that run stays. Anything else (a replaced selection, a deletion, a paste of something else) is left as it is. Every edit ends
+    /// the freshness.
     mutating func edited(to text: String) -> String? {
         defer { held = nil }
-        guard let held, !held.isEmpty, text.count > held.count, text.hasPrefix(held) else { return nil }
-        return String(text.dropFirst(held.count))
+        guard let held, !held.isEmpty, text.count > held.count else { return nil }
+        // Where the run starts: as near the end as the old value's opening characters allow, so a run that could be read two ways
+        // (a pasted "12" into "12") is the one at the end.
+        let start = zip(held, text).prefix(while: ==).count
+        let run = text.count - held.count
+        guard held.dropFirst(start) == text.dropFirst(start + run) else { return nil }
+        return String(text.dropFirst(start).prefix(run))
     }
 }
 
