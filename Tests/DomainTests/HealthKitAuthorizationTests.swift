@@ -1073,6 +1073,51 @@ final class WorkoutByHandTests: XCTestCase {
         XCTAssertEqual(fresh.hkActiveCalories, 300)
     }
 
+    private func twin(of w: HKWorkout, _ type: HKWorkoutActivityType) -> HKWorkout {
+        HKWorkout(activityType: type, start: w.startDate, end: w.endDate)
+    }
+
+    func test_oneWorkoutHeldTwice_isListedOnce_strengthFirst_thenTheLastAdded() async throws {
+        let ctx = try makeContext()
+        let s = session(ctx)
+        let strength = workout(), renamed = twin(of: strength, .walking)
+        let walk = twin(of: workout(endingAfter: 3 * 3600), .walking), ride = twin(of: walk, .cycling)
+        let apart = workout(endingAfter: 3 * 3600 + 2)
+        let source = FakeSource(workouts: [strength, renamed, walk, ride, apart], samples: [])
+        let list = try await HealthKitWorkoutSummarySyncService.workoutChoices(for: s, in: ctx, source: source)
+        XCTAssertEqual(list.map(\.id), [strength.uuid, ride.uuid, apart.uuid], "two seconds later is another workout")
+    }
+
+    func test_theTwinOfAHeldWorkout_isTheSameWorkout() async throws {
+        let ctx = try makeContext()
+        let first = workout(), second = twin(of: first, .traditionalStrengthTraining)
+        let holder = session(ctx, label: "Pull"), s = session(ctx)
+        _ = try await link(first, holder, ctx, FakeSource(workouts: [first], samples: []))
+        let source = FakeSource(workouts: [first, second], samples: [])
+
+        let list = try await HealthKitWorkoutSummarySyncService.workoutChoices(for: s, in: ctx, source: source)
+        XCTAssertEqual(list.map(\.id), [second.uuid])
+        XCTAssertEqual(list.first?.linkedElsewhere?.dayLabel, "Pull")
+        let mine = try await HealthKitWorkoutSummarySyncService.workoutChoices(for: holder, in: ctx, source: source)
+        XCTAssertEqual(mine.map(\.isCurrent), [true])
+
+        await HealthKitWorkoutSummarySyncService.syncForCompletedSession(s, in: ctx, source: source)
+        XCTAssertNil(s.hkWorkoutUUID, "the automatic search does not take the twin")
+        let asked = try await link(second, s, ctx, source)
+        XCTAssertEqual(asked, "held by Pull")
+        let moved = try await link(second, s, ctx, source, moving: true)
+        XCTAssertEqual(moved, "linked")
+        assertNoWorkout(holder)
+    }
+
+    func test_theAutomaticMatch_takesTheTwinTheListWouldShow() async throws {
+        let ctx = try makeContext()
+        let s = session(ctx)
+        let older = workout(), newer = twin(of: older, .traditionalStrengthTraining)
+        await HealthKitWorkoutSummarySyncService.syncForCompletedSession(s, in: ctx, source: FakeSource(workouts: [older, newer], samples: []))
+        XCTAssertEqual(s.hkWorkoutUUID, newer.uuid.uuidString)
+    }
+
     func test_aRemovedWorkout_stillCountsForWhichSessionADayShows() {
         let s = Session(date: end, status: .completed, weekIndex: 1, dayLabel: "Push", items: [])
         XCTAssertFalse(WorkoutMetricsVisibility.hasWorkoutMark(s))

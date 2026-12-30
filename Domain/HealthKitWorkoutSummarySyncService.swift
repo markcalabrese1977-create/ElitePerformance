@@ -6,6 +6,7 @@ import SwiftData
 /// Authorization is deliberately not part of this: the sync never asks for it and works with
 /// whatever is already granted (see `HealthKitAuthorizationCoordinator`).
 protocol HealthKitDataSource {
+    /// The workouts touching the interval, in the order Health added them (oldest first).
     func workoutCandidates(from start: Date, to end: Date) async throws -> [HKWorkout]
     /// The one workout with this id, or nil if Health no longer has it.
     func workout(id: UUID) async throws -> HKWorkout?
@@ -80,6 +81,42 @@ enum WorkoutMatch {
         return qualifying.max { a, b in
             let x = candidates[a], y = candidates[b]
             return (overlap(x), x.strength, y.start) < (overlap(y), y.strength, x.start)
+        }
+    }
+}
+
+/// Health can hold one workout twice, with the same start and end (an app that rewrites it after its activity type is edited).
+/// The two are one workout: listed once, and held by one session.
+enum SameWorkout {
+    static func times(_ start: Date?, _ end: Date?, _ otherStart: Date?, _ otherEnd: Date?) -> Bool {
+        guard let start, let end, let otherStart, let otherEnd else { return false }
+        func second(_ d: Date) -> Int { Int(d.timeIntervalSinceReferenceDate.rounded()) }
+        return second(start) == second(otherStart) && second(end) == second(otherEnd)
+    }
+
+    /// Each workout once: of those with one start and end, strength training before anything else, then the one added last.
+    /// `workouts` is in the order added, and so is the result.
+    static func listedOnce(_ workouts: [HKWorkout]) -> [HKWorkout] {
+        var kept: [HKWorkout] = []
+        for w in workouts {
+            guard let i = kept.firstIndex(where: { times($0.startDate, $0.endDate, w.startDate, w.endDate) }) else {
+                kept.append(w)
+                continue
+            }
+            if strength(w.workoutActivityType) >= strength(kept[i].workoutActivityType) {
+                kept.remove(at: i)
+                kept.append(w)
+            }
+        }
+        return kept
+    }
+
+    /// 2 traditional strength training, 1 functional, 0 anything else.
+    static func strength(_ type: HKWorkoutActivityType) -> Int {
+        switch type {
+        case .traditionalStrengthTraining: return 2
+        case .functionalStrengthTraining: return 1
+        default: return 0
         }
     }
 }
@@ -173,9 +210,11 @@ enum HealthKitWorkoutSummarySyncService {
                 print("   • type=\(wk.workoutActivityType.rawValue) start=\(wk.startDate) end=\(wk.endDate) min=\(String(format: "%.1f", wk.duration / 60)) source=\(wk.sourceRevision.source.name)")
             }
             // One workout, one session: one that another session holds is not offered to this one.
-            let taken = Set(linkedSessions(in: context, excluding: session).compactMap(\.hkWorkoutUUID))
-            let list = found.filter { !taken.contains($0.uuid.uuidString) }
-            let candidates = list.map { WorkoutMatch.Candidate(start: $0.startDate, end: $0.endDate, strength: strength($0.workoutActivityType)) }
+            let others = linkedSessions(in: context, excluding: session)
+            let list = SameWorkout.listedOnce(found).filter { w in !others.contains { holds($0, w) } }
+            let candidates = list.map {
+                WorkoutMatch.Candidate(start: $0.startDate, end: $0.endDate, strength: SameWorkout.strength($0.workoutActivityType))
+            }
             guard let chosen = WorkoutMatch.best(candidates, startedAt: session.startedAt, completedAt: session.completedAt) else {
                 print("ℹ️ No matching workout found.")
                 return
@@ -301,7 +340,8 @@ enum HealthKitWorkoutSummarySyncService {
         let day = calendar.startOfDay(for: session.startedAt ?? session.completedAt ?? session.date)
         guard let from = calendar.date(byAdding: .day, value: -1, to: day),
               let to = calendar.date(byAdding: .day, value: 2, to: day) else { return [] }
-        let found = try await source.workoutCandidates(from: from, to: to).filter { $0.startDate >= from && $0.startDate < to }
+        let found = SameWorkout.listedOnce(try await source.workoutCandidates(from: from, to: to))
+            .filter { $0.startDate >= from && $0.startDate < to }
         let window = WorkoutMatch.window(startedAt: session.startedAt, completedAt: session.completedAt)
         func overlap(_ w: HKWorkout) -> TimeInterval {
             guard let window else { return 0 }
@@ -314,9 +354,8 @@ enum HealthKitWorkoutSummarySyncService {
                 return x != y ? x > y : a.startDate < b.startDate
             }
             .map { w in
-                let id = w.uuid.uuidString
-                return WorkoutChoice(workout: w, overlaps: overlap(w) > 0, isCurrent: session.hkWorkoutUUID == id,
-                                     linkedElsewhere: others.first { $0.hkWorkoutUUID == id })
+                WorkoutChoice(workout: w, overlaps: overlap(w) > 0, isCurrent: holds(session, w),
+                              linkedElsewhere: others.first { holds($0, w) })
             }
     }
 
@@ -331,8 +370,7 @@ enum HealthKitWorkoutSummarySyncService {
     @MainActor
     static func link(_ workout: HKWorkout, to session: Session, in context: ModelContext, moving: Bool = false,
                      source: HealthKitDataSource = LiveDataSource()) async throws -> LinkOutcome {
-        let id = workout.uuid.uuidString
-        func holders() -> [Session] { linkedSessions(in: context, excluding: session).filter { $0.hkWorkoutUUID == id } }
+        func holders() -> [Session] { linkedSessions(in: context, excluding: session).filter { holds($0, workout) } }
         if !moving, let other = holders().first { return .heldBy(other) }
         let reading = try await read(workout, in: context, source: source, keepingWhatFails: false)
         for other in holders() {
@@ -352,6 +390,13 @@ enum HealthKitWorkoutSummarySyncService {
         clearWorkout(of: session)
         session.hkWorkoutSetByHand = true
         try context.save()
+    }
+
+    /// The session's workout is this one, or its twin in Health.
+    private static func holds(_ session: Session, _ workout: HKWorkout) -> Bool {
+        guard let id = session.hkWorkoutUUID else { return false }
+        return id == workout.uuid.uuidString
+            || SameWorkout.times(session.hkWorkoutStart, session.hkWorkoutEnd, workout.startDate, workout.endDate)
     }
 
     @MainActor
@@ -583,29 +628,15 @@ enum HealthKitWorkoutSummarySyncService {
         // Non-strict options so overlapping workouts still show up.
         let predicate = HKQuery.predicateForSamples(withStart: start, end: end, options: [])
 
+        // An anchored query gives them in the order they were added; Health has no date of adding to sort by.
         return try await withCheckedThrowingContinuation { continuation in
-            let sort = NSSortDescriptor(key: HKSampleSortIdentifierStartDate, ascending: false)
-
-            let query = HKSampleQuery(
-                sampleType: HKObjectType.workoutType(),
-                predicate: predicate,
-                limit: 50,
-                sortDescriptors: [sort]
-            ) { _, samples, error in
+            let query = HKAnchoredObjectQuery(type: HKObjectType.workoutType(), predicate: predicate, anchor: nil,
+                                              limit: HKObjectQueryNoLimit) { _, samples, _, _, error in
                 if let error { return continuation.resume(throwing: error) }
-                let workouts = (samples as? [HKWorkout]) ?? []
-                continuation.resume(returning: workouts)
+                continuation.resume(returning: (samples as? [HKWorkout]) ?? [])
             }
 
             store.execute(query)
-        }
-    }
-
-    private static func strength(_ type: HKWorkoutActivityType) -> Int {
-        switch type {
-        case .traditionalStrengthTraining: return 2
-        case .functionalStrengthTraining: return 1
-        default: return 0
         }
     }
 
