@@ -1114,7 +1114,7 @@ struct MesoComparisonSection: View {
     }
 
     private func musclesGroup(_ c: MesoComparison) -> some View {
-        DisclosureGroup("Weekly sets per muscle (last \(c.previousWeeksAveraged) / \(c.currentWeeksAveraged) full weeks)") {
+        DisclosureGroup("Weekly sets per muscle (last \(c.previousWeeksAveraged) / \(c.currentWeeksAveraged) counting weeks)") {
             VStack(spacing: 4) {
                 ForEach(c.muscles, id: \.muscle) { m in
                     HStack {
@@ -1167,12 +1167,13 @@ struct MesoMuscleSection: View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Weekly hard sets by muscle").font(.subheadline.bold())
             if let s = summary {
-                if s.isEmpty || s.averagedWeeks == 0 {
-                    Text("No complete training week in this block yet, so there is no weekly average.")
+                if let week = s.current { ThisWeekSoFar(week: week) }
+                if s.averagedWeeks == 0 {
+                    Text("No complete, counting week in this block yet, so there is no weekly average.")
                         .font(.caption).foregroundStyle(.secondary)
                         .accessibilityIdentifier("mesoMuscleEmpty")
                 } else {
-                    Text("Average of \(s.averagedWeeks) complete week\(s.averagedWeeks == 1 ? "" : "s") (weeks under 70% of planned sessions and deload weeks are left out). A synergist counts 0.25–0.5 of a set.")
+                    Text(Self.averageCaption(s))
                         .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     ForEach(s.rows) { row in
                         HStack {
@@ -1202,6 +1203,10 @@ struct MesoMuscleSection: View {
         .sheet(isPresented: $showUnmapped, onDismiss: { refresh = UUID() }) {
             UnmappedExercisesSheet(items: summary?.unmapped ?? [])
         }
+    }
+
+    static func averageCaption(_ s: MuscleVolumeSummary) -> String {
+        "Average of the complete, counting weeks across this block (\(s.averagedWeeks) week\(s.averagedWeeks == 1 ? "" : "s")). Weeks under 70% of planned sessions, deload weeks and the week in progress are left out. A synergist counts 0.25–0.5 of a set."
     }
 
     private func color(_ s: MuscleVolume.Status) -> Color {

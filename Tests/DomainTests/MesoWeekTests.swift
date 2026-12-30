@@ -133,7 +133,9 @@ final class MesoWeekTests: XCTestCase {
             XCTAssertEqual(quads(s), 9)
             XCTAssertEqual(s.current?.mesoWeek, 3)
             XCTAssertEqual(s.current?.sets[.quads], 2)
-            XCTAssertEqual(s.current?.completedSessions, 1); XCTAssertEqual(s.current?.plannedSessions, 2)
+            XCTAssertEqual(s.current.map(ThisWeekSoFar.sessionsLine), "1 of 2 sessions done")
+            let shown = s.current.map { week in ThisWeekSoFar.rows(week).map { row in row.sets } }
+            XCTAssertEqual(shown, ["2.0"])
         }
     }
 
@@ -238,6 +240,13 @@ final class MesoWeekTests: XCTestCase {
         let s = card(ctx)
         XCTAssertEqual(s.weeks.map(\.sessionsText), ["2/2"])
         XCTAssertEqual(s.current?.mesoWeek, 2)
-        XCTAssertEqual(s.current?.completedSessions, 1); XCTAssertEqual(s.current?.plannedSessions, 2)
+        XCTAssertEqual(s.current.map(ThisWeekSoFar.sessionsLine), "1 of 2 sessions done")
+    }
+
+    func test_theCaptionsSayWhichWeeks() throws {
+        let ctx = try context(), b = longBlock(ctx, sets: [6, 6, 6, 6, 6])
+        try ctx.save()
+        XCTAssertEqual(MuscleVolumeSection.averageCaption(card(ctx)), "Average of the last 4 complete, counting meso weeks.")
+        XCTAssertTrue(MesoMuscleSection.averageCaption(table(ctx, b)).hasPrefix("Average of the complete, counting weeks across this block (5 weeks)."))
     }
 }

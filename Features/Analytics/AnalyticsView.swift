@@ -293,8 +293,8 @@ struct AnalyticsView: View {
 
 // MARK: - Weekly sets per muscle
 
-/// "Weekly sets per muscle" (current block): the 4-week average vs the lifter's range, a per-week sparkline, adherence
-/// markers per week and the exercises that have no muscle mapping yet.
+/// "Weekly sets per muscle" (current block): the average of the last 4 complete, counting weeks vs the lifter's range, the week
+/// in progress on its own, a per-week sparkline, adherence markers per week and the exercises that have no muscle mapping yet.
 struct MuscleVolumeSection: View {
     let summary: MuscleVolumeSummary?
     @Binding var showUnmapped: Bool
@@ -303,8 +303,14 @@ struct MuscleVolumeSection: View {
     var body: some View {
         Section {
             if let s = summary, !s.isEmpty {
-                adherenceHeader(s)
-                ForEach(s.rows) { row in MuscleVolumeRow(row: row, weeks: s.weeks) }
+                if let week = s.current { ThisWeekSoFar(week: week) }
+                if !s.weeks.isEmpty { adherenceHeader(s) }
+                if s.averagedWeeks > 0 {
+                    ForEach(s.rows) { row in MuscleVolumeRow(row: row, weeks: s.weeks) }
+                } else {
+                    Text("No complete, counting week in this block yet, so there is no weekly average.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 Button { showUnmapped = true } label: {
                     HStack {
                         Text("Unmapped exercises: \(s.unmapped.count)")
@@ -329,9 +335,15 @@ struct MuscleVolumeSection: View {
             Text("Weekly sets per muscle")
         } footer: {
             if let s = summary, !s.isEmpty {
-                Text("Hard sets, current block\(s.blockName.map { " (\($0))" } ?? ""). Average of the last \(s.averagedWeeks) full week\(s.averagedWeeks == 1 ? "" : "s"); synergists count 0.25–0.5 of a set. Weeks with under 70% of planned sessions done (hollow points) and deload weeks are left out of the average. Ranges are adjustable in Settings.")
+                Text("Hard sets, current block\(s.blockName.map { " (\($0))" } ?? ""). \(Self.averageCaption(s)) Synergists count 0.25–0.5 of a set. Weeks with under 70% of planned sessions done (hollow points), deload weeks and the week in progress are left out of the average. Ranges are adjustable in Settings.")
             }
         }
+    }
+
+    static func averageCaption(_ s: MuscleVolumeSummary) -> String {
+        let kind = s.byMesoWeek ? "meso" : "calendar"
+        let now = s.averagedWeeks > 0 && s.averagedWeeks < 4 ? " (\(s.averagedWeeks) so far)" : ""
+        return "Average of the last 4 complete, counting \(kind) weeks\(now)."
     }
 
     private func adherenceHeader(_ s: MuscleVolumeSummary) -> some View {
@@ -341,7 +353,7 @@ struct MuscleVolumeSection: View {
             HStack(spacing: 8) {
                 ForEach(Array(s.windowWeeks.enumerated()), id: \.offset) { _, w in
                     VStack(spacing: 2) {
-                        Text(w.weekStart, format: .dateTime.month(.abbreviated).day()).font(.caption2)
+                        Text(w.mesoWeek.map { "Week \($0)" } ?? w.weekStart.formatted(.dateTime.month(.abbreviated).day())).font(.caption2)
                         Text(w.sessionsText)
                             .font(.caption2).fontWeight(.semibold)
                             .foregroundStyle(w.isIncomplete ? Color.orange : (w.hasDeload ? Color.blue : Color.green))
@@ -353,6 +365,42 @@ struct MuscleVolumeSection: View {
             }
         }
         .padding(.vertical, 2)
+    }
+}
+
+/// "This week so far": the week in progress, the same on Analytics and the Meso Summary. No below / within / above: the week is
+/// not over.
+struct ThisWeekSoFar: View {
+    let week: MuscleWeek
+
+    static func sessionsLine(_ week: MuscleWeek) -> String {
+        "\(week.completedSessions) of \(week.plannedSessions) session\(week.plannedSessions == 1 ? "" : "s") done"
+    }
+
+    static func rows(_ week: MuscleWeek) -> [(muscle: FineMuscle, sets: String)] {
+        FineMuscle.allCases.compactMap { m in
+            guard let sets = week.sets[m], sets > 0 else { return nil }
+            return (m, String(format: "%.1f", sets))
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text("This week so far").font(.caption.bold())
+                Spacer()
+                Text(Self.sessionsLine(week)).font(.caption).foregroundStyle(.secondary)
+            }
+            ForEach(Self.rows(week), id: \.muscle) { row in
+                HStack {
+                    Text(row.muscle.displayName).font(.caption)
+                    Spacer()
+                    Text(row.sets).font(.caption.bold())
+                }
+            }
+        }
+        .padding(.vertical, 2)
+        .accessibilityIdentifier("thisWeekSoFar")
     }
 }
 
