@@ -27,6 +27,9 @@ struct MuscleVolumeSummary {
         let isEditable: Bool
     }
 
+    /// Each muscle's range, as the rows use it.
+    var ranges: [FineMuscle: MuscleSetRange] { Dictionary(rows.map { ($0.muscle, $0.range) }, uniquingKeysWith: { a, _ in a }) }
+
     let blockName: String?
     /// Complete weeks of the block, oldest first (at most `sparklineWeeks` on Analytics).
     let weeks: [MuscleWeek]

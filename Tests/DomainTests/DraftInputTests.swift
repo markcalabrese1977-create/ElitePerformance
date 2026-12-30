@@ -691,6 +691,175 @@ final class SelectOnFocusTests: BlockRescheduleTestCase {
     }
 }
 
+// MARK: - What is typed first replaces what the field held
+
+final class FreshFocusTests: XCTestCase {
+
+    private func after(_ held: String, _ text: String, tappedAgain: Bool = false) -> String {
+        var f = FreshFocus()
+        f.focused(holding: held)
+        if tappedAgain { f.end() }
+        return f.edited(to: text) ?? text
+    }
+
+    func test_charactersAddedToTheOldValue_leaveOnlyThemselves() {
+        XCTAssertEqual(after("2", "21"), "1")
+        XCTAssertEqual(after("350", "3505"), "5")
+        XCTAssertEqual(after("2", "22"), "2")
+    }
+
+    func test_afterASecondTap_theCharactersAreAdded() {
+        XCTAssertEqual(after("350", "3505", tappedAgain: true), "3505")
+    }
+
+    func test_aDeletion_anEmptyField_andAPasteOfSomethingElse_areLeftAlone() {
+        XCTAssertEqual(after("350", "35"), "35")
+        XCTAssertEqual(after("", "5"), "5")
+        XCTAssertEqual(after("", "25"), "25")
+        XCTAssertEqual(after("350", "4005"), "4005")
+    }
+
+    func test_onlyTheFirstEditCounts_evenOneThatReadsTheSame() {
+        var f = FreshFocus()
+        f.focused(holding: "1")
+        XCTAssertNil(f.edited(to: "1"), "the selected 1 replaced by a typed 1")
+        XCTAssertNil(f.edited(to: "12"), "then a 2: part of the new number")
+        XCTAssertFalse(f.isFresh)
+    }
+}
+
+// MARK: - Every other numeric field selects its text too
+
+/// The real screens in a window, each numeric field focused as a tap focuses it: the whole value is selected, so the next keystroke
+/// replaces it.
+@MainActor
+final class SelectOnFocusScreensTests: BlockRescheduleTestCase {
+
+    private func fields(_ view: UIView) -> [UITextField] {
+        ((view as? UITextField).map { [$0] } ?? []) + view.subviews.flatMap(fields)
+    }
+
+    private func numeric(_ window: UIWindow) -> [UITextField] {
+        fields(window).filter { $0.keyboardType == .decimalPad || $0.keyboardType == .numberPad }
+    }
+
+    /// Focuses the field showing each of `shown` and checks the selection; then types over the first one.
+    private func check(_ window: UIWindow, shows shown: [String], file: StaticString = #filePath, line: UInt = #line) async throws {
+        window.makeKey()
+        try await until("fields showing \(shown)") { shown.allSatisfy { text in self.numeric(window).contains { $0.text == text } } }
+        try await Task.sleep(nanoseconds: 500_000_000)
+        for text in shown {
+            let field = try XCTUnwrap(numeric(window).first { $0.text == text }, "no field shows \(text)", file: file, line: line)
+            XCTAssertTrue(field.becomeFirstResponder(), text, file: file, line: line)
+            try await Task.sleep(nanoseconds: 300_000_000)
+            XCTAssertEqual(field.selectedTextRange.flatMap { field.text(in: $0) } ?? "", text, "all of it is selected", file: file, line: line)
+
+            // A cursor placed afterwards stays where it was put.
+            field.selectedTextRange = field.textRange(from: field.endOfDocument, to: field.endOfDocument)
+            try await Task.sleep(nanoseconds: 300_000_000)
+            XCTAssertEqual(field.selectedTextRange?.isEmpty, true, text, file: file, line: line)
+            field.resignFirstResponder()
+            try await Task.sleep(nanoseconds: 200_000_000)
+        }
+    }
+
+    private func close(_ window: UIWindow) { window.isHidden = true; window.rootViewController = nil }
+
+    private func item(_ ctx: ModelContext) throws -> (Session, SessionItem) {
+        let item = SessionItem(order: 1, exerciseId: "barbell_curl", targetReps: 8, targetSets: 1, targetRIR: 2, suggestedLoad: 115, repMin: 6, repMax: 10)
+        item.plannedRepsBySet = [9]; item.plannedLoadsBySet = [115]; item.plannedRIRsBySet = [3]
+        let session = Session(date: Date(), status: .planned, weekIndex: 1, dayLabel: "Arms", items: [item])
+        ctx.insert(session); try ctx.save()
+        return (session, item)
+    }
+
+    /// The keystroke that beats the selection: the cursor still at the end of the old value, nothing selected.
+    private func typeAhead(_ window: UIWindow, _ old: String, _ typed: [String], reads: String,
+                           file: StaticString = #filePath, line: UInt = #line) async throws {
+        window.makeKey()
+        try await until("a field showing \(old)") { self.numeric(window).contains { $0.text == old } }
+        try await Task.sleep(nanoseconds: 500_000_000)
+        let field = try XCTUnwrap(numeric(window).first { $0.text == old }, file: file, line: line)
+        XCTAssertTrue(field.becomeFirstResponder(), file: file, line: line)
+        field.selectedTextRange = field.textRange(from: field.endOfDocument, to: field.endOfDocument)
+        for key in typed { field.insertText(key) }
+        try await Task.sleep(nanoseconds: 400_000_000)
+        XCTAssertEqual(field.text, reads, "typed \(typed) over \(old)", file: file, line: line)
+        field.resignFirstResponder()
+        try await Task.sleep(nanoseconds: 400_000_000)
+    }
+
+    func test_aDigitThatBeatsTheSelection_replacesTheValue_onTheProgramTab() async throws {
+        EffortTracking.mode = .detailed
+        let ctx = try context()
+        let (session, item) = try item(ctx)
+        let window = try show(NavigationStack { ProgramDayDetailView(session: session) }.modelContext(ctx))
+        defer { close(window) }
+        try await typeAhead(window, "115", ["1", "2", "0"], reads: "120")
+        try await typeAhead(window, "9", ["1", "0"], reads: "10")
+        try await typeAhead(window, "3", ["1"], reads: "1")
+        XCTAssertEqual(item.plannedLoadsBySet.first, 120)
+        XCTAssertEqual(item.plannedRepsBySet.first, 10)
+        XCTAssertEqual(item.plannedRIRsBySet.first, 1)
+    }
+
+    func test_aDigitThatBeatsTheSelection_replacesTheValue_onTheSessionScreen() async throws {
+        EffortTracking.mode = .detailed
+        let ctx = try context()
+        let (session, _) = try item(ctx)
+        let vm = SessionScreenViewModel(session: session)
+        let window = try show(SessionView(viewModel: vm).modelContext(ctx))
+        defer { close(window) }
+        try await typeAhead(window, "115", ["9", "5"], reads: "95")
+        XCTAssertEqual(vm.exercises[0].sets[0].actualLoadText, "95")
+        let reps = vm.exercises[0].sets[0].actualRepsText
+        try await typeAhead(window, reps, ["7"], reads: "7")
+        XCTAssertEqual(vm.exercises[0].sets[0].actualRepsText, "7")
+    }
+
+    func test_theProgramTabsPerSetPlan_loadRepsAndRIR() async throws {
+        EffortTracking.mode = .detailed
+        let ctx = try context()
+        let (session, _) = try item(ctx)
+        let window = try show(NavigationStack { ProgramDayDetailView(session: session) }.modelContext(ctx))
+        defer { close(window) }
+        try await check(window, shows: ["115", "9", "3"])
+    }
+
+    func test_theSessionScreensRIRField() async throws {
+        EffortTracking.mode = .detailed
+        let ctx = try context()
+        let (session, _) = try item(ctx)
+        let vm = SessionScreenViewModel(session: session)
+        vm.updateActualRIR(exerciseID: vm.exercises[0].id, setIndex: 1, text: "4")
+        let window = try show(SessionView(viewModel: vm).modelContext(ctx))
+        defer { close(window) }
+        try await check(window, shows: ["4"])
+    }
+
+    func test_settings_theDefaultLoadStepAndBodyWeight() async throws {
+        let ctx = try context()
+        let profile = UserProfile()
+        profile.minLoadIncrement = 7.5; profile.bodyWeight = 183
+        ctx.insert(profile); try ctx.save()
+        let window = try show(SettingsView().modelContext(ctx))
+        defer { close(window) }
+        try await check(window, shows: ["7.5", "183"])
+    }
+
+    func test_theExerciseNoteSheet_maxLoadLoadStepAndBaseWeight() async throws {
+        let ctx = try context()
+        let profile = UserProfile()
+        profile.setMaxLoad(245, exerciseId: "barbell_curl")
+        profile.setLoadStep(2.5, exerciseId: "barbell_curl")
+        profile.setLoadBase(31, exerciseId: "barbell_curl")
+        ctx.insert(profile); try ctx.save()
+        let window = try show(ExerciseNoteSheet(exerciseId: "barbell_curl", exerciseName: "Barbell Curl", onClose: {}).modelContext(ctx))
+        defer { close(window) }
+        try await check(window, shows: ["245", "2.5", "31"])
+    }
+}
+
 // MARK: - Typing, then at once something else
 
 /// What is typed and then followed at once by an action, inside the pause. No test here waits the pause out or asks for a flush: the

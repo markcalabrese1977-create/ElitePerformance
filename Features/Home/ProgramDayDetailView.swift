@@ -857,12 +857,14 @@ private struct ProgramExercisePlanRow: View {
                         .textFieldStyle(.roundedBorder)
                         .keyboardType(.decimalPad)
                         .frame(width: 70)
+                        .selectsAllOnFocus()
 
                     // REPS
                     TextField("Reps", value: bindingForReps(at: idx), format: .number)
                         .textFieldStyle(.roundedBorder)
                         .keyboardType(.numberPad)
                         .frame(width: 60)
+                        .selectsAllOnFocus()
 
                     // RIR (per set override; blank = use targetRIR): a number (Detailed), a word menu (Simple), hidden (Off)
                     switch effortMode {
@@ -871,6 +873,7 @@ private struct ProgramExercisePlanRow: View {
                             .textFieldStyle(.roundedBorder)
                             .keyboardType(.numberPad)
                             .frame(width: 50)
+                            .selectsAllOnFocus()
                     case .simple:
                         let rirBinding = bindingForRIR(at: idx)
                         Menu {

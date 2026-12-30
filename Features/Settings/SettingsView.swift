@@ -198,6 +198,7 @@ struct SettingsView: View {
                                         set: { profile.minLoadIncrement = $0 }
                                     ), format: .number)
                                     .keyboardType(.decimalPad)
+                                    .selectsAllOnFocus()
                                     .multilineTextAlignment(.trailing)
                                     .frame(width: 60)
                                     Text(profile.loadUnit.label)

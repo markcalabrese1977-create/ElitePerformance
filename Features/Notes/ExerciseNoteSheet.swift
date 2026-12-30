@@ -234,6 +234,7 @@ private struct MaxLoadRow: View {
                     .frame(maxWidth: 90)
                     .textFieldStyle(.roundedBorder)
                     .focused($focused)
+                    .selectsAllOnFocus()
                     .onChange(of: unit) { _, newUnit in
                 if let cap = profile.maxLoad(for: exerciseId) { text = LoadFormatter(unit: newUnit).number(cap) }
             }
@@ -349,6 +350,7 @@ private struct LoadStepRow: View {
                     .multilineTextAlignment(.trailing)
                     .frame(maxWidth: 90)
                     .textFieldStyle(.roundedBorder)
+                    .selectsAllOnFocus()
                     .onChange(of: text) { _, newValue in commit(newValue) }
                 Text(unit.label).foregroundStyle(.secondary)
                 if !text.isEmpty {
@@ -403,6 +405,7 @@ private struct LoadBaseRow: View {
                     .multilineTextAlignment(.trailing)
                     .frame(maxWidth: 90)
                     .textFieldStyle(.roundedBorder)
+                    .selectsAllOnFocus()
                     .onChange(of: text) { _, newValue in commit(newValue) }
                 Text(unit.label).foregroundStyle(.secondary)
             }

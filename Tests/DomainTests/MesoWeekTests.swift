@@ -140,7 +140,7 @@ final class MesoWeekTests: XCTestCase {
             XCTAssertEqual(s.current?.mesoWeek, 3)
             XCTAssertEqual(s.current?.sets[.quads], 2)
             XCTAssertEqual(s.current.map(ThisWeekSoFar.sessionsLine), "1 of 2 sessions done")
-            let shown = s.current.map { week in ThisWeekSoFar.rows(week).map { row in row.sets } }
+            let shown = s.current.map { week in ThisWeekSoFar.rows(week, ranges: s.ranges).map { row in row.sets } }
             XCTAssertEqual(shown, ["2.0"])
         }
     }
@@ -292,6 +292,58 @@ final class MesoWeekTests: XCTestCase {
         session(ctx, b, week: 2, on: -14, done: false).programIndex = 3
         try ctx.save()
         XCTAssertEqual(card(ctx).weeks.map(\.sessionsText), ["2/2"])
+    }
+
+    // MARK: - The range and label on the week in progress
+
+    /// One complete week of 2 quad sets, then a week in progress with `sets` done, for a lifter whose quad range is 4–6.
+    private func weekInProgress(_ sets: Int) throws -> (card: MuscleVolumeSummary, table: MuscleVolumeSummary) {
+        let ctx = try context(), b = block(ctx)
+        let profile = UserProfile()
+        var ranges = MuscleVolumeRanges.defaults
+        ranges[.quads] = MuscleSetRange(min: 4, max: 6)
+        profile.muscleSetRanges = ranges
+        ctx.insert(profile)
+        session(ctx, b, week: 1, on: -7, sets: 2)
+        session(ctx, b, week: 2, on: -1, sets: sets)
+        session(ctx, b, week: 2, on: 2, done: false)
+        try ctx.save()
+        return (card(ctx), table(ctx, b))
+    }
+
+    private func soFar(_ s: MuscleVolumeSummary) throws -> [String] {
+        let week = try XCTUnwrap(s.current)
+        return ThisWeekSoFar.rows(week, ranges: s.ranges).filter { $0.muscle == .quads }
+            .map { "\($0.sets) \($0.range) \($0.status?.rawValue ?? "-")" }
+    }
+
+    private func check(_ sets: Int, reads expected: String, file: StaticString = #filePath, line: UInt = #line) throws {
+        let w = try weekInProgress(sets)
+        XCTAssertEqual(try soFar(w.card), [expected], "Analytics", file: file, line: line)
+        XCTAssertEqual(try soFar(w.table), [expected], "Meso Summary", file: file, line: line)
+    }
+
+    func test_soFar_underTheRange_showsTheRangeAndNoLabel() throws {
+        try check(3, reads: "3.0 4–6 -")
+    }
+
+    func test_soFar_insideTheRange_saysWithin_atBothEndsToo() throws {
+        try check(4, reads: "4.0 4–6 within")
+        try check(5, reads: "5.0 4–6 within")
+        try check(6, reads: "6.0 4–6 within")
+    }
+
+    func test_soFar_overTheRange_saysAbove() throws {
+        try check(7, reads: "7.0 4–6 above")
+    }
+
+    func test_aCompletedWeekUnderTheRange_stillSaysBelow_inTheAverage() throws {
+        let w = try weekInProgress(3)
+        for s in [w.card, w.table] {
+            let row = try XCTUnwrap(s.rows.first { $0.muscle == .quads })
+            XCTAssertEqual(row.average, 2)
+            XCTAssertEqual(row.status, .below)
+        }
     }
 
     // MARK: - The trend line

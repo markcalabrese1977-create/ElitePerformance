@@ -1174,7 +1174,7 @@ struct MesoMuscleSection: View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Weekly hard sets by muscle").font(.subheadline.bold())
             if let s = summary {
-                if let week = s.current { ThisWeekSoFar(week: week) }
+                if let week = s.current { ThisWeekSoFar(week: week, ranges: s.ranges) }
                 if s.averagedWeeks == 0 {
                     Text("No complete, counting week in this block yet, so there is no weekly average.")
                         .font(.caption).foregroundStyle(.secondary)
@@ -1187,8 +1187,8 @@ struct MesoMuscleSection: View {
                             Text(row.muscle.displayName).font(.caption)
                             Spacer()
                             Text(String(format: "%.1f", row.average)).font(.caption.bold())
-                            Text("\(Int(row.range.min))–\(Int(row.range.max))").font(.caption2).foregroundStyle(.secondary).frame(width: 48, alignment: .trailing)
-                            Text(row.status.rawValue).font(.caption2).foregroundStyle(color(row.status)).frame(width: 52, alignment: .trailing)
+                            Text(row.range.text).font(.caption2).foregroundStyle(.secondary).frame(width: 48, alignment: .trailing)
+                            Text(row.status.rawValue).font(.caption2).foregroundStyle(row.status.color).frame(width: 52, alignment: .trailing)
                         }
                     }
                 }
@@ -1216,10 +1216,6 @@ struct MesoMuscleSection: View {
 
     static func averageCaption(_ s: MuscleVolumeSummary) -> String {
         "Average of the complete, counting weeks across this block (\(s.averagedWeeks) week\(s.averagedWeeks == 1 ? "" : "s")). Weeks under 70% of planned sessions, deload weeks and the week in progress are left out. A synergist counts 0.25–0.5 of a set."
-    }
-
-    private func color(_ s: MuscleVolume.Status) -> Color {
-        switch s { case .below: return .orange; case .within: return .green; case .above: return .red }
     }
 
     private func load() {
