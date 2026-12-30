@@ -306,7 +306,7 @@ struct MuscleVolumeSection: View {
                 if let week = s.current { ThisWeekSoFar(week: week) }
                 if !s.weeks.isEmpty { adherenceHeader(s) }
                 if s.averagedWeeks > 0 {
-                    ForEach(s.rows) { row in MuscleVolumeRow(row: row, weeks: s.weeks) }
+                    ForEach(s.rows) { row in MuscleVolumeRow(row: row) }
                 } else {
                     Text("No complete, counting week in this block yet, so there is no weekly average.")
                         .font(.caption).foregroundStyle(.secondary)
@@ -335,7 +335,7 @@ struct MuscleVolumeSection: View {
             Text("Weekly sets per muscle")
         } footer: {
             if let s = summary, !s.isEmpty {
-                Text("Hard sets, current block\(s.blockName.map { " (\($0))" } ?? ""). \(Self.averageCaption(s)) Synergists count 0.25–0.5 of a set. Weeks with under 70% of planned sessions done (hollow points), deload weeks and the week in progress are left out of the average. Ranges are adjustable in Settings.")
+                Text("Hard sets, current block\(s.blockName.map { " (\($0))" } ?? ""). \(Self.averageCaption(s)) Synergists count 0.25–0.5 of a set. Weeks with under 70% of planned sessions done, deload weeks and the week in progress are left out of the average. On each line a solid point is a week in the average and a hollow one is not. Ranges are adjustable in Settings.")
             }
         }
     }
@@ -404,9 +404,8 @@ struct ThisWeekSoFar: View {
     }
 }
 
-private struct MuscleVolumeRow: View {
+struct MuscleVolumeRow: View {
     let row: MuscleVolumeSummary.Row
-    let weeks: [MuscleWeek]
 
     private var color: Color {
         switch row.status {
@@ -424,7 +423,7 @@ private struct MuscleVolumeRow: View {
                     .font(.caption2).foregroundStyle(.secondary)
             }
             Spacer(minLength: 4)
-            Sparkline(values: row.series, weeks: weeks, color: color)
+            Sparkline(values: row.series, solid: row.covered, color: color)
                 .frame(width: 72, height: 24)
             VStack(alignment: .trailing, spacing: 2) {
                 Text(String(format: "%.1f", row.average)).font(.subheadline).fontWeight(.semibold)
@@ -436,10 +435,10 @@ private struct MuscleVolumeRow: View {
     }
 }
 
-/// A tiny line per week; a week with under 70% of its sessions done (or a deload week) is a hollow point.
+/// A tiny line per complete week: a week the average covers is a solid point, any other a hollow one.
 private struct Sparkline: View {
     let values: [Double]
-    let weeks: [MuscleWeek]
+    let solid: [Bool]
     let color: Color
 
     var body: some View {
@@ -455,7 +454,7 @@ private struct Sparkline: View {
                 }
                 .stroke(color.opacity(0.7), lineWidth: 1.5)
                 ForEach(Array(pts.enumerated()), id: \.offset) { i, pt in
-                    let held = i < weeks.count && (weeks[i].isIncomplete || weeks[i].hasDeload)
+                    let held = !(i < solid.count && solid[i])
                     Circle()
                         .strokeBorder(color, lineWidth: 1.2)
                         .background(Circle().fill(held ? Color(.systemBackground) : color))

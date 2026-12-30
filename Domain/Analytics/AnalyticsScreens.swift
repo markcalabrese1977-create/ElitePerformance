@@ -15,6 +15,8 @@ struct MuscleVolumeSummary {
         let status: MuscleVolume.Status
         /// One value per week in `weeks` (oldest first), for the sparkline.
         let series: [Double]
+        /// For each value of `series`: the average covers that week.
+        let covered: [Bool]
     }
     struct Unmapped: Identifiable {
         let id: String

@@ -256,7 +256,7 @@ enum MuscleVolume {
             let direct = counted.isEmpty ? 0 : counted.map { $0.directSets[m] ?? 0 }.reduce(0, +) / Double(counted.count)
             let r = ranges[m] ?? MuscleVolumeRanges.defaults[m] ?? MuscleSetRange(min: 0, max: 0)
             return .init(muscle: m, range: r, average: avg, directAverage: direct, status: status(avg, range: r),
-                         series: elapsed.map { $0.sets[m] ?? 0 })
+                         series: elapsed.map { $0.sets[m] ?? 0 }, covered: elapsed.map { counted.contains($0) })
         }
     }
 

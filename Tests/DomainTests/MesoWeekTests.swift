@@ -294,6 +294,50 @@ final class MesoWeekTests: XCTestCase {
         XCTAssertEqual(card(ctx).weeks.map(\.sessionsText), ["2/2"])
     }
 
+    // MARK: - The trend line
+
+    /// Eight complete weeks (a deload and a short one among them) and a ninth in progress.
+    private func eightWeeksAndOne(_ ctx: ModelContext) throws -> MuscleVolumeSummary {
+        let b = block(ctx)
+        for w in 1...8 {
+            session(ctx, b, week: w, on: -7 * (9 - w), sets: 10, deload: w == 3)
+            if w == 4 { for d in [1, 2] { session(ctx, b, week: w, on: -7 * (9 - w) + d, done: false) } }
+        }
+        session(ctx, b, week: 9, on: -1, sets: 2)
+        session(ctx, b, week: 9, on: 1, done: false)
+        try ctx.save()
+        return card(ctx)
+    }
+
+    func test_theTrendLine_hasTheCompleteWeeks_andKnowsWhichTheAverageCovers() throws {
+        let ctx = try context()
+        let row = try XCTUnwrap(try eightWeeksAndOne(ctx).rows.first { $0.muscle == .quads })
+        XCTAssertEqual(row.series.count, 8, "no point for the week in progress")
+        XCTAssertEqual(row.covered, [false, false, false, false, true, true, true, true],
+                       "weeks 1 and 2 are older than the last four, 3 is a deload, 4 is short")
+    }
+
+    func test_theTrendLine_drawsCoveredWeeksSolid_andTheOthersHollow() throws {
+        let ctx = try context()
+        let row = try XCTUnwrap(try eightWeeksAndOne(ctx).rows.first { $0.muscle == .quads })
+        let width: CGFloat = 300, scale: CGFloat = 4
+        let renderer = ImageRenderer(content: MuscleVolumeRow(row: row).frame(width: width).background(Color.white).environment(\.colorScheme, .light))
+        renderer.scale = scale
+        let image = try XCTUnwrap(renderer.cgImage)
+        var pixels = [UInt8](repeating: 0, count: image.width * image.height * 4)
+        let drawing = try XCTUnwrap(CGContext(data: &pixels, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: image.width * 4,
+                                              space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        drawing.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        // the line is 72 x 24, before the 52-wide value column and its 10 of spacing, centred in the row
+        let left = width - 52 - 10 - 72, top = (CGFloat(image.height) / scale - 24) / 2, peak = max(row.series.max() ?? 0, 1)
+        let solid = row.series.enumerated().map { i, v -> Bool in
+            let x = left + 72 * CGFloat(i) / CGFloat(row.series.count - 1), y = top + 24 * (1 - CGFloat(v / peak)) * 0.9 + 2
+            let at = (Int(y * scale) * image.width + Int(x * scale)) * 4
+            return !(pixels[at] > 245 && pixels[at + 1] > 245 && pixels[at + 2] > 245)
+        }
+        XCTAssertEqual(solid, row.covered)
+    }
+
     // MARK: - The Meso Summary reads again
 
     func test_theMesoSummary_readsAgainWhenASessionIsFinished() async throws {
