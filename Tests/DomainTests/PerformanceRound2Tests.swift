@@ -215,6 +215,36 @@ final class HistoryReadingTests: XCTestCase {
         XCTAssertEqual(WorkCounter.orderingsBefore, ahead.count)
     }
 
+    func test_carryForward_readsTheItemsForItsLiftsOnce() throws {
+        let (ctx, today, _) = try world()
+        for i in today.items { i.actualReps = [8, 8, 8]; i.actualLoads = [100, 100, 100]; i.actualRIRs = [2, 2, 2] }
+        today.status = .completed
+        try ctx.save()
+        WorkCounter.liftIndexings = 0
+        PlanMemoryEngine(context: ctx).carryForwardPlans(from: today)
+        XCTAssertEqual(WorkCounter.liftIndexings, 1)
+    }
+
+    /// Sessions dated ahead are in the index too: the projection and the count leave them out themselves.
+    func test_oneLiftsSessions_giveWhatEverySessionGives() throws {
+        let (ctx, _, all) = try world()
+        for (n, s) in all.prefix(60).enumerated() where n % 7 == 0 { for i in s.items { i.actualReps = [8, 8, 3] } }
+        try ctx.save()
+        let lifts = LoadProjectionService.LiftSessions(all)
+        let active = LoadProjectionService.activeMesoSessionIDs(from: ctx)
+        let now = Date()
+        for lift in days.flatMap({ $0 }) {
+            XCTAssertLessThan(lifts.holding(lift).count, all.count)
+            func project(_ sessions: [Session]) -> String {
+                String(describing: LoadProjectionService.project(exerciseId: lift, targetReps: 8, targetRIR: 2, repMin: 6, repMax: 10, currentWaveRaw: "a",
+                                                                 allSessions: sessions, activeMesoSessionIDs: active, referenceDate: now))
+            }
+            XCTAssertEqual(project(lifts.holding(lift)), project(all), lift)
+            XCTAssertEqual(LoadProjectionService.consecutiveCleanCount(exerciseId: lift, waveRaw: "a", repMin: 6, allSessions: lifts.holding(lift)),
+                           LoadProjectionService.consecutiveCleanCount(exerciseId: lift, waveRaw: "a", repMin: 6, allSessions: all), lift)
+        }
+    }
+
     // MARK: end of history-reading tests
 }
 

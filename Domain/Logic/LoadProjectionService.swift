@@ -112,6 +112,30 @@ enum LoadProjectionService {
         }
     }
 
+    /// Each lift's sessions out of one set of sessions, found in one reading of their items and kept for every lift asked after.
+    /// A projection or a clean count reads nothing but the sessions that hold its lift, so it gives the same answer from these.
+    /// For one pass over the history: which lifts a session holds must not change while it is kept.
+    final class LiftSessions {
+        private let all: [Session]
+        private var byLift: [String: [Session]]?
+
+        init(_ sessions: [Session]) { all = sessions }
+
+        func holding(_ exerciseId: String) -> [Session] {
+            if byLift == nil {
+#if DEBUG
+                WorkCounter.liftIndexings += 1
+#endif
+                var found: [String: [Session]] = [:]
+                for s in all {
+                    for lift in Set(s.items.map { ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) }) { found[lift, default: []].append(s) }
+                }
+                byLift = found
+            }
+            return byLift?[ExerciseCatalog.canonicalExerciseId(for: exerciseId)] ?? []
+        }
+    }
+
     /// The session's entry for this lift (the first in the session's order when it holds two). Its week letter is the session's, for this lift.
     static func entry(of canonicalId: String, in session: Session) -> SessionItem? {
         session.items

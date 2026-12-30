@@ -83,6 +83,9 @@ struct PlanMemoryEngine {
 
         let targetable = unfinishedTargetsOnly ? allSessions.filter { $0 === session || $0.status != .completed } : allSessions
 
+        // Each lift's sessions, read once for all the lifts of this session.
+        let lifts = LoadProjectionService.LiftSessions(allSessions)
+
         for sourceItem in session.items {
             // A plan with no load at all (a block the lifter wrote, a lift swapped in mid-block) has no baseline for the coach to
             // judge against: the load actually lifted becomes it, so the next session is written from what was done.
@@ -143,7 +146,8 @@ struct PlanMemoryEngine {
                     customExercises: customExercises,
                     progressionEnabled: progressionEnabled,
                     isProgressionExempt: isProgressionExempt,
-                    now: now
+                    now: now,
+                    lifts: lifts
                 )
                 continue
             }
@@ -217,7 +221,7 @@ struct PlanMemoryEngine {
                 repMin: targetItem.repMin ?? targetItem.targetReps,
                 repMax: targetItem.repMax ?? targetItem.targetReps,
                 currentWaveRaw: targetItem.waveRaw,
-                allSessions: allSessions,
+                allSessions: lifts.holding(targetItem.exerciseId),
                 activeMesoSessionIDs: activeMesoIDs,
                 loadIncrement: loadIncrement,
                 unit: unit,
@@ -277,7 +281,7 @@ struct PlanMemoryEngine {
                 exerciseId: sourceItem.exerciseId,
                 waveRaw: sourceItem.waveRaw,
                 repMin: sourceItem.repMin ?? sourceItem.targetReps,
-                allSessions: allSessions,
+                allSessions: lifts.holding(sourceItem.exerciseId),
                 referenceDate: session.date,
                 ratingsUninformative: CoachingEngine.lifterRatingsUninformative(asOf: session, allSessions: allSessions, policy: policy)
             )
@@ -671,21 +675,22 @@ struct PlanMemoryEngine {
         customExercises: [CustomExercise],
         progressionEnabled: Bool,
         isProgressionExempt: Bool,
-        now: Date = Date()
+        now: Date = Date(),
+        lifts: LoadProjectionService.LiftSessions? = nil
     ) {
         var backOff: Double?
         if case .write(let load) = propagationDecision(
             sourceItem: sourceItem, targetItem: targetItem, session: session,
             allSessions: allSessions, activeMesoIDs: activeMesoIDs, loadIncrement: loadIncrement,
             bodyWeight: bodyWeight, customExercises: customExercises,
-            progressionEnabled: progressionEnabled, isProgressionExempt: isProgressionExempt, now: now
+            progressionEnabled: progressionEnabled, isProgressionExempt: isProgressionExempt, now: now, lifts: lifts
         ) { backOff = load }
         var top: Double?
         if case .write(let load) = topPropagationDecision(
             sourceItem: sourceItem, targetItem: targetItem, session: session,
             allSessions: allSessions, activeMesoIDs: activeMesoIDs, loadIncrement: loadIncrement,
             bodyWeight: bodyWeight, customExercises: customExercises,
-            progressionEnabled: progressionEnabled, isProgressionExempt: isProgressionExempt, now: now
+            progressionEnabled: progressionEnabled, isProgressionExempt: isProgressionExempt, now: now, lifts: lifts
         ) { top = load }
         guard backOff != nil || top != nil else { return }
         Self.applyPropagatedLoad(backOff, top: top, to: targetItem)
@@ -708,7 +713,8 @@ struct PlanMemoryEngine {
         customExercises: [CustomExercise],
         progressionEnabled: Bool,
         isProgressionExempt: Bool,
-        now: Date = Date()
+        now: Date = Date(),
+        lifts: LoadProjectionService.LiftSessions? = nil
     ) -> PropagationDecision {
         guard progressionEnabled else { return .skip("progression disabled") }
         guard sourceItem.hasTopSet, targetItem.hasTopSet else { return .skip("no top set on source or target") }
@@ -733,7 +739,7 @@ struct PlanMemoryEngine {
             repMin: targetItem.repMin ?? targetItem.targetReps,
             repMax: targetItem.repMax ?? targetItem.targetReps,
             currentWaveRaw: targetItem.waveRaw,
-            allSessions: allSessions,
+            allSessions: lifts?.holding(targetItem.exerciseId) ?? allSessions,
             activeMesoSessionIDs: activeMesoIDs,
             loadIncrement: loadIncrement,
             unit: currentProfile()?.loadUnit ?? .lb,
@@ -746,7 +752,7 @@ struct PlanMemoryEngine {
             exerciseId: sourceItem.exerciseId,
             waveRaw: sourceItem.waveRaw,
             repMin: sourceItem.repMin ?? sourceItem.targetReps,
-            allSessions: allSessions,
+            allSessions: lifts?.holding(sourceItem.exerciseId) ?? allSessions,
             referenceDate: session.date,
             ratingsUninformative: CoachingEngine.lifterRatingsUninformative(asOf: session, allSessions: allSessions, policy: policy)
         )
@@ -793,7 +799,8 @@ struct PlanMemoryEngine {
         customExercises: [CustomExercise],
         progressionEnabled: Bool,
         isProgressionExempt: Bool,
-        now: Date = Date()
+        now: Date = Date(),
+        lifts: LoadProjectionService.LiftSessions? = nil
     ) -> PropagationDecision {
         guard progressionEnabled else { return .skip("progression disabled") }
         guard !targetItem.planEdited else { return .skip("target plan edited by the user") }
@@ -824,7 +831,7 @@ struct PlanMemoryEngine {
             repMin: targetItem.repMin ?? targetItem.targetReps,
             repMax: targetItem.repMax ?? targetItem.targetReps,
             currentWaveRaw: targetItem.waveRaw,
-            allSessions: allSessions,
+            allSessions: lifts?.holding(targetItem.exerciseId) ?? allSessions,
             activeMesoSessionIDs: activeMesoIDs,
             loadIncrement: loadIncrement,
             unit: currentProfile()?.loadUnit ?? .lb,
@@ -838,7 +845,7 @@ struct PlanMemoryEngine {
             exerciseId: sourceItem.exerciseId,
             waveRaw: sourceItem.waveRaw,
             repMin: sourceItem.repMin ?? sourceItem.targetReps,
-            allSessions: allSessions,
+            allSessions: lifts?.holding(sourceItem.exerciseId) ?? allSessions,
             referenceDate: session.date,
             ratingsUninformative: CoachingEngine.lifterRatingsUninformative(asOf: session, allSessions: allSessions, policy: policy)
         )

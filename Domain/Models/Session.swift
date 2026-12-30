@@ -1178,5 +1178,7 @@ enum WorkCounter {
     nonisolated(unsafe) static var loggedSetReads = 0
     /// Times the sessions before one session were put in order.
     nonisolated(unsafe) static var orderingsBefore = 0
+    /// Times every session's items were read to find each lift's sessions.
+    nonisolated(unsafe) static var liftIndexings = 0
 #endif
 }
