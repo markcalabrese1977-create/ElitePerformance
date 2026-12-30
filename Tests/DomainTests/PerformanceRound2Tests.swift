@@ -143,6 +143,63 @@ final class CoachInputsTests: XCTestCase {
     }
 }
 
+// MARK: - How much history a lookup reads
+
+/// The lookups that keep a few sessions out of the whole history read no more of it than they need, and find what reading it all finds.
+@MainActor
+final class HistoryReadingTests: XCTestCase {
+    private var keep: [ModelContainer] = []
+    private var sandbox: DefaultsSandbox!
+
+    override func setUp() async throws { sandbox = DefaultsSandbox(); EffortTracking.mode = .detailed }
+    override func tearDown() async throws { sandbox.restore() }
+
+    private func day(_ n: Int) -> Date { Calendar.current.date(byAdding: .day, value: n, to: Calendar.current.startOfDay(for: Date()))! }
+    private let days = [["bench_press", "barbell_curl"], ["lat_pulldown", "back_squat"], ["overhead_press", "barbell_row"]]
+
+    /// Sixty completed sessions of a three-day rotation, then today's and four planned ones.
+    private func world() throws -> (ModelContext, Session, [Session]) {
+        let c = try ModelContainer(for: AppSchema.makeSchema(), configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none))
+        keep.append(c)
+        let ctx = c.mainContext
+        let block = MesoBlock(name: "Synthetic", startDate: day(-80), status: .active)
+        ctx.insert(block)
+        for n in 0..<65 {
+            let done = n < 60
+            let items = days[n % 3].enumerated().map { order, id -> SessionItem in
+                let i = SessionItem(order: order + 1, exerciseId: id, targetReps: 8, targetSets: 3, targetRIR: 2, suggestedLoad: 100, repMin: 6, repMax: 10)
+                i.plannedRepsBySet = [8, 8, 8]; i.plannedLoadsBySet = [100, 100, 100]; i.plannedRIRsBySet = [2, 2, 2]
+                i.waveRaw = "a"
+                if done { i.actualReps = [8, 8, 8]; i.actualLoads = [100, 100, 100]; i.actualRIRs = [2, 2, 2]; i.isCompleted = true }
+                return i
+            }
+            let s = Session(date: day(n - 60), status: done ? .completed : .planned, weekIndex: n / 3 + 1, dayLabel: "Day \(n % 3 + 1)", items: items)
+            s.meso = block; s.programIndex = n + 1
+            ctx.insert(s)
+        }
+        try ctx.save()
+        let all = try ctx.fetch(FetchDescriptor<Session>(sortBy: [SortDescriptor(\Session.date)]))
+        return (ctx, all[60], all)
+    }
+
+    func test_theTwoLatestPerformedSessions_areFoundWithoutReadingTheRest() throws {
+        let (ctx, today, all) = try world()
+        all[59].isReduced = true                                    // the newest counts for nothing,
+        for i in all[58].items { i.actualReps = [] }                // the one before has nothing logged,
+        all[56].date = all[57].date                                 // and two share a moment
+        try ctx.save()
+        let everyOne = Array(all.filter { $0 !== today && $0.isPerformed && $0.countsAsPerformance && $0.date <= today.date }
+            .sorted { $0.date > $1.date }.prefix(2))
+
+        WorkCounter.loggedSetReads = 0
+        let found = CoachingEngine.performedBefore(today, in: all)
+        XCTAssertLessThanOrEqual(WorkCounter.loggedSetReads, 3, "the two that qualify and the empty one before them")
+        XCTAssertEqual(found.map(\.persistentModelID), everyOne.map(\.persistentModelID))
+    }
+
+    // MARK: end of history-reading tests
+}
+
 // MARK: - Analytics list order
 
 @MainActor

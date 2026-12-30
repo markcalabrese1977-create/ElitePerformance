@@ -168,7 +168,12 @@ final class Session {
     var countsAsPerformance: Bool { isReduced != true }
 
     /// At least one set was logged (reps recorded), on any lift. A skipped set is not a logged one.
-    var hasLoggedSet: Bool { items.contains { $0.actualReps.contains { $0 > 0 } } }
+    var hasLoggedSet: Bool {
+#if DEBUG
+        WorkCounter.loggedSetReads += 1
+#endif
+        return items.contains { $0.actualReps.contains { $0 > 0 } }
+    }
 
     /// Completed with at least one logged set: the ONE test for counting sessions and for comparing with an earlier one. A session
     /// completed with every set skipped (stored by earlier versions; Finish skips it now) is history, not a workout.
@@ -1164,4 +1169,12 @@ enum AddedSessionLabel {
         while taken.contains("\(base) \(n)".lowercased()) { n += 1 }
         return "\(base) \(n)"
     }
+}
+
+/// How much of the history a piece of work read. Counted in Debug builds only, for the tests that keep it from growing.
+enum WorkCounter {
+#if DEBUG
+    /// Sessions whose items were read to see whether anything was logged.
+    nonisolated(unsafe) static var loggedSetReads = 0
+#endif
 }
