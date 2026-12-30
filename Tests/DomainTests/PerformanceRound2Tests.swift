@@ -182,6 +182,7 @@ final class HistoryReadingTests: XCTestCase {
         return (ctx, all[60], all)
     }
 
+#if DEBUG       // the counter it reads is in debug builds only
     func test_theTwoLatestPerformedSessions_areFoundWithoutReadingTheRest() throws {
         let (ctx, today, all) = try world()
         all[59].isReduced = true                                    // the newest counts for nothing,
@@ -196,7 +197,9 @@ final class HistoryReadingTests: XCTestCase {
         XCTAssertLessThanOrEqual(WorkCounter.loggedSetReads, 3, "the two that qualify and the empty one before them")
         XCTAssertEqual(found.map(\.persistentModelID), everyOne.map(\.persistentModelID))
     }
+#endif
 
+#if DEBUG       // the counter it reads is in debug builds only
     func test_theLastLetterCaptions_readOnlyTheSameDaysSessions() throws {
         let (_, today, all) = try world()
         let sameDay = all.filter { $0.dayLabel == today.dayLabel && $0.date < today.date }.count
@@ -205,7 +208,9 @@ final class HistoryReadingTests: XCTestCase {
         XCTAssertLessThanOrEqual(WorkCounter.loggedSetReads, sameDay * today.items.count)
         XCTAssertEqual(captions.count, today.items.count)
     }
+#endif
 
+#if DEBUG       // the counter it reads is in debug builds only
     func test_theFillInPass_ordersTheSessionsBeforeEachTargetOnce() throws {
         let (_, _, all) = try world()
         let ahead = all.filter { $0.status == .planned }
@@ -214,7 +219,9 @@ final class HistoryReadingTests: XCTestCase {
         _ = PlaceholderRefresh.plan(sessions: all, ctx: PlaceholderRefresh.Context(profile: nil, customExercises: [], policy: .shipped))
         XCTAssertEqual(WorkCounter.orderingsBefore, ahead.count)
     }
+#endif
 
+#if DEBUG       // the counter it reads is in debug builds only
     func test_carryForward_readsTheItemsForItsLiftsOnce() throws {
         let (ctx, today, _) = try world()
         for i in today.items { i.actualReps = [8, 8, 8]; i.actualLoads = [100, 100, 100]; i.actualRIRs = [2, 2, 2] }
@@ -224,6 +231,7 @@ final class HistoryReadingTests: XCTestCase {
         PlanMemoryEngine(context: ctx).carryForwardPlans(from: today)
         XCTAssertEqual(WorkCounter.liftIndexings, 1)
     }
+#endif
 
     /// Sessions dated ahead are in the index too: the projection and the count leave them out themselves.
     func test_oneLiftsSessions_giveWhatEverySessionGives() throws {
