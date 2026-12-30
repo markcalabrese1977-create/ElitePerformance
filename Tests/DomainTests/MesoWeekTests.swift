@@ -256,6 +256,44 @@ final class MesoWeekTests: XCTestCase {
         XCTAssertTrue(MesoMuscleSection.averageCaption(table(ctx, b)).hasPrefix("Average of the complete, counting weeks across this block (5 weeks)."))
     }
 
+    func test_aWeekInProgress_thatIsMostlyDone_isInNoBlockComparison() throws {
+        let ctx = try context()
+        let old = block(ctx, status: .archived, start: -120)
+        for w in 1...2 { session(ctx, old, week: w, on: -100 + 7 * w, sets: 9) }
+        let b = block(ctx)
+        for w in 1...2 { session(ctx, b, week: w, on: -7 * (3 - w), sets: 10) }
+        for d in [-3, -2, -1] { session(ctx, b, week: 3, on: d, sets: 2) }        // 3 of 4: past the 70% mark, not over
+        session(ctx, b, week: 3, on: 1, done: false)
+        try ctx.save()
+        let engine = AnalyticsEngine(sessions: try ctx.fetch(FetchDescriptor<Session>()), customExercises: [], bodyWeight: nil)
+        let c = try XCTUnwrap(engine.mesoComparison(blocks: [old, b], customs: [], profile: nil, currentKey: b.id!.uuidString))
+        let row = try XCTUnwrap(c.muscles.first { $0.muscle == .quads })
+        XCTAssertEqual(c.currentWeeksAveraged, 2)
+        XCTAssertEqual(row.currentAverage, 10)
+        XCTAssertEqual(row.currentAverage, quads(card(ctx)))
+    }
+
+    func test_aWeekTrainedAhead_movesTheHeaderOn_thoughASessionIsStillDueToday() throws {
+        let ctx = try context(), b = block(ctx)
+        session(ctx, b, week: 1, on: -2)
+        session(ctx, b, week: 1, on: 0, done: false)
+        finish(session(ctx, b, week: 2, on: 1, done: false))                      // done ahead of its day
+        session(ctx, b, week: 2, on: 2, done: false)
+        try ctx.save()
+        XCTAssertEqual(table(ctx, b).current?.mesoWeek, 2)
+        XCTAssertEqual(MesoHeader.of(b).currentWeek, 2)
+    }
+
+    func test_aFlexiblePass_doesNotPlanASessionTheLifterAdded() throws {
+        let ctx = try context(), b = block(ctx, style: .flexible)
+        for (n, d) in [-20, -18].enumerated() { session(ctx, b, week: 1, on: d).programIndex = n }
+        session(ctx, b, week: 1, on: -17)                                         // added by the lifter
+        session(ctx, b, week: 2, on: -16).programIndex = 2
+        session(ctx, b, week: 2, on: -14, done: false).programIndex = 3
+        try ctx.save()
+        XCTAssertEqual(card(ctx).weeks.map(\.sessionsText), ["2/2"])
+    }
+
     // MARK: - The Meso Summary reads again
 
     func test_theMesoSummary_readsAgainWhenASessionIsFinished() async throws {
