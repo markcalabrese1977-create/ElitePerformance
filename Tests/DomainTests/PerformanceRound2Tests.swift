@@ -228,7 +228,9 @@ final class HistoryReadingTests: XCTestCase {
     /// Sessions dated ahead are in the index too: the projection and the count leave them out themselves.
     func test_oneLiftsSessions_giveWhatEverySessionGives() throws {
         let (ctx, _, all) = try world()
-        for (n, s) in all.prefix(60).enumerated() where n % 7 == 0 { for i in s.items { i.actualReps = [8, 8, 3] } }
+        for (n, s) in all.prefix(60).enumerated() {      // loads rise, so a session left out changes the answer
+            for i in s.items { i.actualLoads = Array(repeating: Double(100 + 5 * n), count: 3); if n % 7 == 0 { i.actualReps = [8, 8, 3] } }
+        }
         try ctx.save()
         let lifts = LoadProjectionService.LiftSessions(all)
         let active = LoadProjectionService.activeMesoSessionIDs(from: ctx)
