@@ -192,6 +192,9 @@ enum BackupSnapshotExporter {
                     hkRecoveryComplete: session.hkRecoveryComplete,
                     hkRecoverySampleCount: session.hkRecoverySampleCount,
                     hkWorkoutSetByHand: session.hkWorkoutSetByHand,
+                    hkRecoveryStartBPM: session.hkRecoveryStartBPM,
+                    hkRecoveryLaterBPM: session.hkRecoveryLaterBPM,
+                    hkRecoveryLaterSeconds: session.hkRecoveryLaterSeconds,
                     items: session.items
                         .sorted { $0.order < $1.order }
                         .map { item in

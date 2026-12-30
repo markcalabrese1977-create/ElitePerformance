@@ -222,6 +222,9 @@ nonisolated struct SessionBackupDTO: Codable {
     var hkRecoverySampleCount: Int? = nil
     /// Optional so older backups decode with nil (never touched by hand); older builds ignore it.
     var hkWorkoutSetByHand: Bool? = nil
+    var hkRecoveryStartBPM: Double? = nil
+    var hkRecoveryLaterBPM: Double? = nil
+    var hkRecoveryLaterSeconds: Double? = nil
 
     let items: [SessionItemBackupDTO]
 }

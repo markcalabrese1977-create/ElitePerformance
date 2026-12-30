@@ -255,6 +255,12 @@ final class Session {
     /// search leaves such a session's link as it is. nil: never touched by hand.
     var hkWorkoutSetByHand: Bool? = nil
 
+    /// The recovery figure (`RecoveryFigure`): heart rate at the end of the workout, heart rate at least two minutes after it,
+    /// and the seconds between those two readings. All three together or none. Once stored it is final.
+    var hkRecoveryStartBPM: Double? = nil
+    var hkRecoveryLaterBPM: Double? = nil
+    var hkRecoveryLaterSeconds: Double? = nil
+
     init(
         id: UUID? = UUID(),
         createdAt: Date? = Date(),

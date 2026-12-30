@@ -1510,3 +1510,65 @@ final class HealthKitNoValueTests: XCTestCase {
         XCTAssertEqual(s.hkTotalCalories, 420)
     }
 }
+
+// MARK: - The recovery figure in backups
+
+@MainActor
+final class RecoveryFigureBackupTests: XCTestCase {
+
+    private var container: ModelContainer!
+    private var sandbox: DefaultsSandbox!
+    private let keys = ["hkRecoveryStartBPM", "hkRecoveryLaterBPM", "hkRecoveryLaterSeconds"]
+
+    override func setUp() {
+        super.setUp()
+        sandbox = DefaultsSandbox()
+    }
+
+    override func tearDown() {
+        sandbox.restore()
+        super.tearDown()
+    }
+
+    /// Two sessions: the first with a figure, the second without.
+    private func store() throws -> ModelContext {
+        container = try BackupTestSupport.makeContainer()
+        let ctx = ModelContext(container)
+        for (i, label) in ["with", "without"].enumerated() {
+            let s = Session(date: Date(timeIntervalSince1970: 1_790_000_000 + Double(i) * 86_400), status: .completed,
+                            weekIndex: 1, dayLabel: label, items: [])
+            s.completedAt = s.date
+            if i == 0 { s.hkRecoveryStartBPM = 115; s.hkRecoveryLaterBPM = 107; s.hkRecoveryLaterSeconds = 140 }
+            ctx.insert(s)
+        }
+        try ctx.save()
+        return ctx
+    }
+
+    private func export(_ ctx: ModelContext) throws -> [[String: Any]] {
+        try exportFile(ctx).sessions
+    }
+
+    private func exportFile(_ ctx: ModelContext) throws -> (url: URL, sessions: [[String: Any]]) {
+        let url = try BackupSnapshotExporter.exportFullBackupJSON(modelContext: ctx, fileName: "figure-\(UUID().uuidString).json").url
+        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let sessions = try XCTUnwrap(root["sessions"] as? [[String: Any]])
+        return (url, sessions.sorted { "\($0["date"] ?? "")" < "\($1["date"] ?? "")" })
+    }
+
+    func test_theFigure_survivesExportRestoreExport() throws {
+        let first = try exportFile(try store())
+        let fresh = try BackupTestSupport.makeContainer()
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: first.url, modelContainer: fresh, applyingDeviceSideEffects: false)
+        let second = try export(ModelContext(fresh))
+        XCTAssertEqual(keys.map { second[0][$0] as? Double }, [115, 107, 140])
+        XCTAssertEqual(NSArray(array: first.sessions), NSArray(array: second))
+    }
+
+    func test_anUnsetFigure_isAbsentFromTheBackup() throws {
+        let sessions = try export(try store())
+        XCTAssertEqual(keys.map { sessions[0][$0] != nil }, [true, true, true])
+        XCTAssertEqual(keys.map { sessions[1][$0] != nil }, [false, false, false])
+    }
+}
