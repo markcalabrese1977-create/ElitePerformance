@@ -43,6 +43,7 @@ struct StoredLoadField: View {
     var body: some View {
         TextField(placeholder, text: $text)
             .keyboardType(.decimalPad)
+            .selectsAllOnFocus()
             .onAppear {
                 text = stored.map { LoadFormatter(unit: unit).number($0) } ?? ""
                 seeded = true

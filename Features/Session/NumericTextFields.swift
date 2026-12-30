@@ -62,7 +62,7 @@ struct DoubleTextField: View {
     }
 }
 
-/// A filled Load or Reps field on the session screen: the tap that gives it the keyboard selects its text, so typing replaces it.
+/// A filled numeric field, on any screen: the tap that gives it the keyboard selects its text, so typing replaces it.
 /// Only that tap. While the field keeps the keyboard, another tap places the cursor as usual.
 private struct SelectsAllOnFocus: ViewModifier {
     @FocusState private var focused: Bool

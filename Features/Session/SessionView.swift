@@ -1294,6 +1294,7 @@ private struct SessionSetRowView: View {
                         .keyboardType(.numberPad)
                         .textFieldStyle(.roundedBorder)
                         .frame(width: optionalRIRWidth)
+                        .selectsAllOnFocus()
                         .accessibilityLabel("RIR, optional")
                         .accessibilityHint("Reps you could still have done. Leave empty to skip.")
                         .disabled(isLocked)
