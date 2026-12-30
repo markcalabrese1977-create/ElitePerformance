@@ -88,17 +88,20 @@ enum HeartReadings {
 enum RecoveryDisplay: Equatable {
     case graph, notRecorded, nothing
 
-    static func of(series: [Double], step: Double, counted: Int?, workoutEnd: Date?, now: Date) -> RecoveryDisplay {
+    static func of(series: [Double], step: Double, counted: Int?, workoutEnd: Date?, now: Date, hasFigure: Bool = false) -> RecoveryDisplay {
         if HeartReadings.shown(in: series, counted: counted) >= HeartReadings.enoughForRecovery, step > 0 { return .graph }
-        // Not before the two minutes are over.
-        if let workoutEnd, now < workoutEnd.addingTimeInterval(HealthKitWorkoutSummarySyncService.recoveryLength) { return .nothing }
+        // With a figure its line says it all: a sparse source has no graph to draw.
+        if hasFigure { return .nothing }
+        // Not before the time for the later reading is over.
+        if let workoutEnd, now < workoutEnd.addingTimeInterval(RecoveryFigure.latest) { return .nothing }
         return .notRecorded
     }
 
     @MainActor
     static func of(_ session: Session, now: Date = Date()) -> RecoveryDisplay {
         of(series: session.hkPostWorkoutHeartRateBPM, step: session.hkPostWorkoutHeartRateStepSeconds,
-           counted: session.hkRecoverySampleCount, workoutEnd: session.hkWorkoutEnd, now: now)
+           counted: session.hkRecoverySampleCount, workoutEnd: session.hkWorkoutEnd, now: now,
+           hasFigure: RecoveryFigure.stored(on: session) != nil)
     }
 }
 
@@ -129,6 +132,13 @@ struct RecoveryFigure: Equatable {
         guard let start = session.hkRecoveryStartBPM, let later = session.hkRecoveryLaterBPM,
               let seconds = session.hkRecoveryLaterSeconds else { return nil }
         return RecoveryFigure(start: start, later: later, seconds: seconds)
+    }
+
+    /// "Recovery: 115 → 107 bpm (−8), 2:20 after". The drop is left out when asked, or when the later value is not lower.
+    func line(withDrop: Bool) -> String {
+        let from = Int(start.rounded()), to = Int(later.rounded()), time = Int(seconds.rounded())
+        let drop = withDrop && from > to ? " (−\(from - to))" : ""
+        return "Recovery: \(from) → \(to) bpm\(drop), \(time / 60):\(String(format: "%02d", time % 60)) after"
     }
 
     func write(to session: Session) {

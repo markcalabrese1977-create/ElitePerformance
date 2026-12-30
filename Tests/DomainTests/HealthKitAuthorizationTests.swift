@@ -1725,3 +1725,45 @@ final class HealthKitRecoveryFigureTests: XCTestCase {
         XCTAssertEqual(figure(s), [nil, nil, nil])
     }
 }
+
+// MARK: - What History says about recovery
+
+@MainActor
+final class RecoveryFigureDisplayTests: XCTestCase {
+
+    private let end = Date(timeIntervalSince1970: 1_790_000_040)
+
+    func test_theLine_saysBothValuesAndTheTimeBetweenThem() {
+        let figure = RecoveryFigure(start: 115.4, later: 106.6, seconds: 140)
+        XCTAssertEqual(figure.line(withDrop: false), "Recovery: 115 → 107 bpm, 2:20 after")
+        XCTAssertEqual(figure.line(withDrop: true), "Recovery: 115 → 107 bpm (−8), 2:20 after")
+        XCTAssertEqual(RecoveryFigure(start: 100, later: 104, seconds: 305).line(withDrop: true), "Recovery: 100 → 104 bpm, 5:05 after")
+    }
+
+    private func shows(_ points: Int, after: Double, figure: Bool) -> RecoveryDisplay {
+        RecoveryDisplay.of(series: (0..<points).map(Double.init), step: 5, counted: points, workoutEnd: end,
+                           now: end.addingTimeInterval(after), hasFigure: figure)
+    }
+
+    func test_aDenseSourceKeepsItsGraph_aSparseOneWithAFigureHasNone() {
+        XCTAssertEqual(shows(24, after: 3600, figure: true), .graph)
+        XCTAssertEqual(shows(1, after: 3600, figure: true), .nothing)
+        XCTAssertEqual(shows(1, after: 3600, figure: false), .notRecorded)
+    }
+
+    func test_notRecorded_isNotSaidBeforeSevenMinutesAreOver() {
+        XCTAssertEqual(shows(1, after: 419, figure: false), .nothing)
+        XCTAssertEqual(shows(1, after: 420, figure: false), .notRecorded)
+    }
+
+    func test_aSessionsStoredFigure_isReadFromAllThreeValues() {
+        let s = Session(date: end, status: .completed, weekIndex: 1, dayLabel: "Push", items: [])
+        s.hkWorkoutEnd = end
+        s.hkRecoveryStartBPM = 115; s.hkRecoveryLaterBPM = 107
+        XCTAssertNil(RecoveryFigure.stored(on: s))
+        XCTAssertEqual(RecoveryDisplay.of(s, now: end.addingTimeInterval(3600)), .notRecorded)
+        s.hkRecoveryLaterSeconds = 140
+        XCTAssertEqual(RecoveryFigure.stored(on: s), RecoveryFigure(start: 115, later: 107, seconds: 140))
+        XCTAssertEqual(RecoveryDisplay.of(s, now: end.addingTimeInterval(3600)), .nothing)
+    }
+}

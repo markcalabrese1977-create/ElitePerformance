@@ -662,6 +662,16 @@ private struct HistoryDayDetailView: View {
                         )
                     }
 
+                    if let figure = RecoveryFigure.stored(on: s) {
+                        // The drop only where the line still fits with it.
+                        ViewThatFits(in: .horizontal) {
+                            Text(figure.line(withDrop: true)).lineLimit(1)
+                            Text(figure.line(withDrop: false))
+                        }
+                        .font(.subheadline)
+                        .accessibilityIdentifier("recoveryFigure")
+                    }
+
                     switch RecoveryDisplay.of(s) {
                     case .graph:
                         HeartRateSparklineView(
