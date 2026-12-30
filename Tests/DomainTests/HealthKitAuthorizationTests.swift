@@ -51,10 +51,12 @@ private final class FakeSource: HealthKitDataSource {
     }
     func workout(id: UUID) async throws -> HKWorkout? { calls.append("byID"); return workouts.first { $0.uuid == id } }
     var statsFail = false
+    var samplesFail = false
     /// Runs while the sync is reading: what the lifter does in the meantime.
     var duringStats: (() -> Void)?
     func heartRateSamples(from start: Date, to end: Date) async throws -> [HKQuantitySample] {
         calls.append("samples")
+        if samplesFail { throw Boom() }
         return samples.filter { $0.startDate >= start && $0.startDate <= end }
     }
     func restingHeartRateAverage(endingAt end: Date, lookbackDays: Int) async throws -> Double? { calls.append("rhr"); return restingHR }
@@ -1046,6 +1048,29 @@ final class WorkoutByHandTests: XCTestCase {
             XCTFail("the read failed")
         } catch {}
         XCTAssertEqual([values(s), values(holder)], before)
+    }
+
+    func test_heartRateThatCannotBeRead_stopsAChoice_butNotTheAutomaticLink() async throws {
+        let ctx = try makeContext()
+        let old = workout(), new = workout(endingAfter: 3600)
+        let s = session(ctx)
+        _ = try await link(old, s, ctx, FakeSource(workouts: [old], samples: beats(through: old, bpm: 130)))
+        let before = values(s)
+        let source = FakeSource(workouts: [new], samples: [])
+        source.samplesFail = true
+        do {
+            _ = try await link(new, s, ctx, source)
+            XCTFail("the heart rate could not be read")
+        } catch {}
+        XCTAssertEqual(values(s), before)
+
+        let fresh = session(ctx, label: "Pull")
+        let during = workout(minutes: 30)
+        let failing = FakeSource(workouts: [during], samples: [])
+        failing.samplesFail = true
+        await HealthKitWorkoutSummarySyncService.syncForCompletedSession(fresh, in: ctx, source: failing)
+        XCTAssertEqual(fresh.hkWorkoutUUID, during.uuid.uuidString, "as before: the link and calories are kept")
+        XCTAssertEqual(fresh.hkActiveCalories, 300)
     }
 
     func test_aRemovedWorkout_stillCountsForWhichSessionADayShows() {
