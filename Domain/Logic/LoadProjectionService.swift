@@ -571,9 +571,7 @@ enum LastSameLetterPerformance {
     /// the lifter added (`Session.addedName`) belongs to no block's program, so it also matches its namesake in any earlier block. The card line (`find`)
     /// and the recap comparison (`lastSession`) both use it.
     static func isEarlierCompletedSameSlot(_ candidate: Session, of session: Session, mesoID: PersistentIdentifier?, day: String) -> Bool {
-        candidate.isPerformed
-            && candidate.countsAsPerformance
-            && candidate.persistentModelID != session.persistentModelID
+        candidate.persistentModelID != session.persistentModelID
             && candidate.date < session.date
             && isSameSlot(candidate, as: session, mesoID: mesoID, day: day)
     }
@@ -581,6 +579,8 @@ enum LastSameLetterPerformance {
     private static func isSameSlot(_ candidate: Session, as session: Session, mesoID: PersistentIdentifier?, day: String) -> Bool {
         (candidate.dayLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines) == day
             && (candidate.meso?.persistentModelID == mesoID || (session.addedName == day && candidate.addedName == day))
+            && candidate.countsAsPerformance
+            && candidate.isPerformed        // last: it reads the session's items
     }
 
     /// Every session that can come before `session`, the nearest first. Fixed days: by date. A Flexible block: by program order.

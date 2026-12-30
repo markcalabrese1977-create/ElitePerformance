@@ -197,6 +197,15 @@ final class HistoryReadingTests: XCTestCase {
         XCTAssertEqual(found.map(\.persistentModelID), everyOne.map(\.persistentModelID))
     }
 
+    func test_theLastLetterCaptions_readOnlyTheSameDaysSessions() throws {
+        let (_, today, all) = try world()
+        let sameDay = all.filter { $0.dayLabel == today.dayLabel && $0.date < today.date }.count
+        WorkCounter.loggedSetReads = 0
+        let captions = LastSameLetterPerformance.captions(for: today, allSessions: all)
+        XCTAssertLessThanOrEqual(WorkCounter.loggedSetReads, sameDay * today.items.count)
+        XCTAssertEqual(captions.count, today.items.count)
+    }
+
     // MARK: end of history-reading tests
 }
 
