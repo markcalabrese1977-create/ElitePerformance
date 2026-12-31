@@ -260,7 +260,8 @@ enum BackupSnapshotExporter {
                                 loadEverWritten: item.loadEverWritten,
                                 loadSizedAt: item.loadSizedAt,
                                 sessionNote: item.sessionNote,
-                                replacedExerciseId: item.replacedExerciseId
+                                replacedExerciseId: item.replacedExerciseId,
+                                sized: item.sizedRecord
                             )
                         }
                 )

@@ -328,7 +328,7 @@ enum PreparedProgramSeeder {
         let unit = profile?.loadUnit ?? .lb
         let opening = OpeningLoads(previous: previous, history: history, startDate: fresh.startDate, profile: profile, customExercises: custom)
 
-        var cache: [String: Double] = [:]
+        var cache: [String: (load: Double, row: SizedRecord.Row?)] = [:]
         var sources: [LoadSource] = []
         var summary = LoadSummary()
         // The exercise each slot of each day has in the template: an item holding another exercise was swapped by the lifter, which is a
@@ -361,26 +361,29 @@ enum PreparedProgramSeeder {
                 let isDeload = item.waveRaw?.lowercased() == "deload"
                 let reps = isDeload ? (item.repMin ?? item.targetReps) : item.targetReps
                 let key = "\(canonical)|\(reps)|\(item.targetRIR)|\(isDeload)"
-                let load: Double
+                let load: Double, row: SizedRecord.Row?
                 if let hit = cache[key] {
-                    load = hit
+                    (load, row) = hit
                 } else {
                     let step = UserProfile.loadStep(for: item.exerciseId, profile: profile, unit: unit)
                     if isDeload {
                         let z = DeloadRule.sizing(exerciseId: item.exerciseId, repMin: reps, in: history, profile: profile, unit: unit,
                                                   customExercises: custom, referenceDate: now)
                         load = z.load
+                        row = z.record(writing: load)
                         sources.append(LoadSource(exerciseId: item.exerciseId, reps: reps, rir: item.targetRIR, isDeload: true, load: load,
                                                   source: z.basis.rawValue, workingLoad: z.workingLoad, capLoad: z.capLoad))
                     } else {
                         let z = opening.size(for: item.exerciseId, goalReps: reps, targetRIR: item.targetRIR)
                         load = z.load
+                        row = z.record(writing: load)
                         sources.append(LoadSource(exerciseId: item.exerciseId, reps: reps, rir: item.targetRIR, isDeload: false, load: load,
                                                   source: z.source.label(factor: z.factor), workingLoad: nil, capLoad: nil))
                     }
-                    cache[key] = load
+                    cache[key] = (load, row)
                 }
                 if load > 0 {
+                    item.sizedRecord = SizedRecord(exerciseId: item.exerciseId, backOff: row)
                     item.suggestedLoad = load
                     item.plannedLoadsBySet = resized(item.plannedLoadsBySet, to: load, sets: item.targetSets)
                     summary.sized += 1

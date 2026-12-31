@@ -102,6 +102,8 @@ extension SessionItemEditService {
         let topCount: Int
         let topRepMin: Int?, topRepMax: Int?, topRIR: Int?
         let topSeed: Double
+        /// What `seed` and `topSeed` were sized from, stored on the item.
+        var sized: SizedRecord? = nil
         let isBodyweight: Bool
         /// The latest session item this one was taken from.
         let templateItem: SessionItem
@@ -379,7 +381,7 @@ extension SessionItemEditService {
         lazy var verdicts: [String: ExercisePerformanceSummary] = Dictionary(MesoPerformanceAnalyzer.analyze(
             meso: meso, allPriorSessions: allSessions.filter { $0.meso?.persistentModelID != meso.persistentModelID }, bodyWeight: profile?.bodyWeight)?
             .exerciseSummaries.map { ($0.exerciseId, $0) } ?? [], uniquingKeysWith: { a, _ in a })
-        typealias Seed = (load: Double, source: HistorySeedLoad.SeedSource, factor: Double, reason: String?)
+        typealias Seed = (load: Double, source: HistorySeedLoad.SeedSource, factor: Double, reason: String?, row: SizedRecord.Row?)
         var deloadCache: [String: Seed] = [:]
         func deloadSeed(_ exerciseId: String, reps: Int, rir: Int, role: HistorySeedLoad.Role) -> Seed {
             let key = "\(role)|\(ExerciseCatalog.canonicalExerciseId(for: exerciseId))|\(reps)|\(rir)"
@@ -393,15 +395,17 @@ extension SessionItemEditService {
                 factor: gate.factor, customExercises: custom, referenceDate: now, role: role
             )
             // A max load caps the seed (a fixed-load exercise or one without a max is unchanged).
-            let seed: Seed = (UserProfile.clampedLoad(r.load, exerciseId: exerciseId, profile: profile, customExercises: custom), r.source,
-                              gate.factor, r.source == .peak ? gate.reason : nil)
+            let load = UserProfile.clampedLoad(r.load, exerciseId: exerciseId, profile: profile, customExercises: custom)
+            let seed: Seed = (load, r.source, gate.factor, r.source == .peak ? gate.reason : nil,
+                              load > 0 ? SizedRecord.Row(load: load, rule: "deload-\(r.source.rawValue)",
+                                                         verdictFactor: r.source == .peak ? gate.factor : nil) : nil)
             deloadCache[key] = seed
             return seed
         }
         func seed(_ exerciseId: String, reps: Int, rir: Int, role: HistorySeedLoad.Role = .backOff, isDeload: Bool) -> Seed {
             if isDeload { return deloadSeed(exerciseId, reps: reps, rir: rir, role: role) }
             let z = opening.size(for: exerciseId, goalReps: reps, targetRIR: rir, role: role)
-            return (z.load, z.source, z.factor, opening.reason(for: exerciseId, z))
+            return (z.load, z.source, z.factor, opening.reason(for: exerciseId, z), z.record(writing: z.load))
         }
 
         // Layout
@@ -470,6 +474,7 @@ extension SessionItemEditService {
                 let topReps = topSource?.topRepMin ?? t.targetReps
                 let topRIRValue = topSource?.topRIR ?? t.targetRIR
                 let isBW = ExerciseCatalog.isBodyweight(exerciseId: t.exerciseId, customExercises: custom)
+                let top: Seed? = topN > 0 && !isBW ? seed(t.exerciseId, reps: topReps, rir: topRIRValue, role: .top, isDeload: isDeload) : nil
                 return NextMesoItem(
                     order: t.order, exerciseId: t.exerciseId,
                     exerciseName: t.exerciseNameSnapshot ?? ExerciseCatalog.displayName(for: t.exerciseId),
@@ -487,7 +492,8 @@ extension SessionItemEditService {
                     seedFactor: r.source == .peak ? r.factor : nil,
                     seedReason: r.reason,
                     topCount: topN, topRepMin: topSource?.topRepMin, topRepMax: topSource?.topRepMax, topRIR: topSource?.topRIR,
-                    topSeed: topN > 0 && !isBW ? seed(t.exerciseId, reps: topReps, rir: topRIRValue, role: .top, isDeload: isDeload).load : 0,
+                    topSeed: top?.load ?? 0,
+                    sized: SizedRecord(exerciseId: t.exerciseId, backOff: r.row, top: top?.row),
                     isBodyweight: isBW,
                     templateItem: t
                 )
@@ -646,6 +652,7 @@ extension SessionItemEditService {
                     item.setRolesBySet = SessionItem.roles(backOffs: ip.targetSets, tops: ip.topCount)
                     item.topRepMin = ip.topRepMin; item.topRepMax = ip.topRepMax; item.topRIR = ip.topRIR
                 }
+                item.sizedRecord = ip.sized
                 item.planEdited = false
                 return item
             }

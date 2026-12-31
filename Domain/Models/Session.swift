@@ -425,6 +425,14 @@ final class SessionItem {
     /// Optional: additive, lightweight migration; absent in backups when unset and in old backups.
     var replacedExerciseId: String? = nil
 
+    /// What the opening load was sized to and from (`SizedRecord`, encoded). Nil when the app never sized it; no decision reads it.
+    var sizedRecordData: Data? = nil
+
+    var sizedRecord: SizedRecord? {
+        get { sizedRecordData.flatMap { try? JSONDecoder().decode(SizedRecord.self, from: $0) } }
+        set { sizedRecordData = newValue.flatMap { try? JSONEncoder().encode($0) } }
+    }
+
     /// An optional free-text note for THIS exercise in THIS session (1.4). Not carried forward: no copy path (carry-forward, next meso,
     /// plan propagation, re-add) reads it. Shown in the session's history and the exercise history sheet. Optional: additive, lightweight
     /// migration, and absent in old backups.

@@ -1,6 +1,52 @@
 import Foundation
 import SwiftData
 
+/// What the app sized an item's opening load to, and what from. Written only where a sizing rule writes that load (new block, Start next
+/// meso, the prepared wave block, swap, Replace), so a hand edit or a coach write leaves it as it is. Nothing reads it to decide a load.
+nonisolated struct SizedRecord: Codable, Equatable {
+    struct Row: Codable, Equatable {
+        /// The load as sized (stored lb).
+        var load: Double
+        /// Which rule: "peak", "history", "fixed", "lastLogged", "maintenance", "anchor", "deload-…".
+        var rule: String
+        /// The performed set it was sized from, where the rule has one. A "history" or "anchor" load blends several sessions: the newest.
+        var sourceDate: Date? = nil
+        var sourceLoad: Double? = nil
+        var sourceReps: Int? = nil
+        /// The RIR the source set was read at.
+        var sourceRIR: Int? = nil
+        var verdictFactor: Double? = nil
+        var timeFactor: Double? = nil
+    }
+
+    /// The lift sized. A record whose lift is not the item's lift is left over from before the item was changed.
+    var exerciseId: String
+    var backOff: Row? = nil
+    var top: Row? = nil
+    var build: String
+
+    init?(exerciseId: String, backOff: Row?, top: Row? = nil, build: String = SizedRecord.currentBuild) {
+        guard backOff != nil || top != nil else { return nil }
+        self.exerciseId = ExerciseCatalog.canonicalExerciseId(for: exerciseId)
+        self.backOff = backOff
+        self.top = top
+        self.build = build
+    }
+
+    static var currentBuild: String { "\(BuildInfo.version) (\(BuildInfo.build)) \(BuildInfo.commit)" }
+}
+
+extension OpeningLoad.Sizing {
+    /// This sizing as the record of a written `load`; nil when no load was written.
+    func record(writing load: Double) -> SizedRecord.Row? {
+        guard load > 0 else { return nil }
+        let set = sets.max { $0.date < $1.date }
+        let cut = source == .peak || source == .history
+        return SizedRecord.Row(load: load, rule: source.rawValue, sourceDate: set?.date, sourceLoad: set?.load, sourceReps: set?.reps,
+                               sourceRIR: set?.rir, verdictFactor: cut ? verdictFactor : nil, timeFactor: cut ? timeFactor : nil)
+    }
+}
+
 /// The one opening-load rule: the load a lift starts a new block at, from what the lifter performed.
 ///
 /// Used, through `OpeningLoads`, by "Start next meso" (main sets and top set) and by the prepared wave block (schedule, start today,

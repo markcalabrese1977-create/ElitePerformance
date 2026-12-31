@@ -184,7 +184,7 @@ enum ScheduledBlockService {
         let shift = held ? (late + 6) / 7 * 7 : 0
         let previous = PreviousBlock.resolve(excluding: d, in: context)
         // What the opening-load sizing will edit, so a failed save can put it back (rollback() does not revert property edits).
-        let loadsBefore = d.sessions.flatMap(\.items).map { ($0, $0.suggestedLoad, $0.plannedLoadsBySet) }
+        let loadsBefore = d.sessions.flatMap(\.items).map { ($0, $0.suggestedLoad, $0.plannedLoadsBySet, $0.sizedRecordData) }
 
         // Every store change, in memory, then ONE save. Nothing outside the store (bookkeeping, notice) is written before it succeeds.
         let draftsBefore = toSkip.flatMap(\.items).map { ($0, $0.setDrafts) }
@@ -214,7 +214,7 @@ enum ScheduledBlockService {
             d.status = .draft
             d.startDate = draftStart
             for (s, date, planned) in datesBefore { s.date = date; s.plannedDate = planned }
-            for (item, load, plan) in loadsBefore { item.suggestedLoad = load; item.plannedLoadsBySet = plan }
+            for (item, load, plan, sized) in loadsBefore { item.suggestedLoad = load; item.plannedLoadsBySet = plan; item.sizedRecordData = sized }
             context.rollback()
             return Activation(outcome: .failed, notice: "\(d.name) couldn't start because your data couldn't be saved. Nothing was changed; it will try again.")
         }

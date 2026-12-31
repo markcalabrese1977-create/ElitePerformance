@@ -40,17 +40,32 @@ enum DeloadRule {
         let rirLoad: Double?
         /// 0.95 x workingLoad rounded down to the step (nil when there is no working load).
         let capLoad: Double?
+        /// The performed set `workingLoad` was read from. For the record of a written load only.
+        var workingSet: WorkingSet? = nil
+
+        /// This sizing as the record of a written `load`; nil when no load was written.
+        func record(writing load: Double) -> SizedRecord.Row? {
+            guard load > 0 else { return nil }
+            return SizedRecord.Row(load: load, rule: "deload-\(basis)", sourceDate: workingSet?.date, sourceLoad: workingSet?.load,
+                                   sourceReps: workingSet?.reps)
+        }
     }
+
+    struct WorkingSet: Equatable { let date: Date; let load: Double; let reps: Int }
 
     /// The most recent completed, non-deload, non-inserted-deload session's heaviest working (back-off) set of
     /// `exerciseId`: the load the lifter last trained with. Nil when there is none.
     static func latestWorkingLoad(for exerciseId: String, in sessions: [Session]) -> Double? {
+        latestWorkingSet(for: exerciseId, in: sessions)?.load
+    }
+
+    static func latestWorkingSet(for exerciseId: String, in sessions: [Session]) -> WorkingSet? {
         let canonical = ExerciseCatalog.canonicalExerciseId(for: exerciseId)
         for s in sessions.filter({ $0.status == .completed && $0.countsAsPerformance && $0.insertedDeload != true }).sorted(by: { $0.date > $1.date }) {
             guard let item = s.items.first(where: { ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) == canonical }) else { continue }
             if item.waveRaw?.trimmingCharacters(in: .whitespaces).lowercased() == "deload" { continue }
             let rows = WorkingSetFilter.droppingWarmups(WorkingSetFilter.qualifyingRows(of: item, role: .backOff))
-            if let heaviest = rows.map(\.load).max(), heaviest > 0 { return heaviest }
+            if let heaviest = rows.max(by: { $0.load < $1.load }), heaviest.load > 0 { return WorkingSet(date: s.date, load: heaviest.load, reps: heaviest.reps) }
         }
         return nil
     }
@@ -79,15 +94,16 @@ enum DeloadRule {
         ), rirLoad > 0 else {
             return Sizing(load: 0, basis: .noHistory, workingLoad: latestWorkingLoad(for: exerciseId, in: sessions), rirLoad: nil, capLoad: nil)
         }
-        guard let working = latestWorkingLoad(for: exerciseId, in: sessions) else {
+        guard let workingSet = latestWorkingSet(for: exerciseId, in: sessions) else {
             let load = UserProfile.clampedLoad(rirLoad, exerciseId: exerciseId, profile: profile, customExercises: customExercises)
             return Sizing(load: load, basis: .rir, workingLoad: nil, rirLoad: rirLoad, capLoad: nil)
         }
+        let working = workingSet.load
         let cap = UnitAwareRounding.round(working * workingLoadShare, increment: step, unit: unit, mode: .down,
                                           base: UserProfile.loadBase(for: exerciseId, profile: profile))
         let chosen = min(rirLoad, cap)
         let load = UserProfile.clampedLoad(chosen, exerciseId: exerciseId, profile: profile, customExercises: customExercises)
-        return Sizing(load: load, basis: cap < rirLoad ? .cap : .rir, workingLoad: working, rirLoad: rirLoad, capLoad: cap)
+        return Sizing(load: load, basis: cap < rirLoad ? .cap : .rir, workingLoad: working, rirLoad: rirLoad, capLoad: cap, workingSet: workingSet)
     }
 
     /// Context-free convenience for callers that already hold the profile and lists.

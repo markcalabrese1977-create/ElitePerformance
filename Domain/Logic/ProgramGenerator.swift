@@ -26,9 +26,15 @@ enum ProgramGenerator {
     /// item's reps and RIR, rounded to the lifter's step. nil with nothing to size from. `sessions` excludes maintenance blocks.
     static func maintenanceLoad(for exerciseId: String, reps targetReps: Int, rir: Int, in sessions: [Session], profile: UserProfile?,
                                 referenceDate: Date = Date()) -> Double? {
+        maintenanceSizing(for: exerciseId, reps: targetReps, rir: rir, in: sessions, profile: profile, referenceDate: referenceDate)?.load
+    }
+
+    /// `maintenanceLoad` with the newest of the best sets it blended, for the record of a written load.
+    static func maintenanceSizing(for exerciseId: String, reps targetReps: Int, rir: Int, in sessions: [Session], profile: UserProfile?,
+                                  referenceDate: Date = Date()) -> (load: Double, date: Date, setLoad: Double, setReps: Int)? {
         let unit = profile?.loadUnit ?? .lb
         let canonicalId = ExerciseCatalog.canonicalExerciseId(for: exerciseId)
-        let candidates = sessions.compactMap { s -> (e1rm: Double, date: Date)? in
+        let candidates = sessions.compactMap { s -> (e1rm: Double, date: Date, load: Double, reps: Int)? in
             guard let match = s.items.first(where: {
                 ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) == canonicalId
             }) else { return nil }
@@ -36,7 +42,7 @@ enum ProgramGenerator {
             let setCount = min(match.actualLoads.count, match.actualReps.count)
             guard setCount > 0 else { return nil }
 
-            var bestE1RM = 0.0
+            var bestE1RM = 0.0, bestLoad = 0.0, bestReps = 0
             for idx in 0..<setCount {
                 let reps = match.actualReps[idx]
                 guard reps > 0 else { continue }
@@ -46,14 +52,15 @@ enum ProgramGenerator {
                     bodyWeight: profile?.bodyWeight
                 )
                 guard load > 0 else { continue }
-                bestE1RM = max(bestE1RM, E1RMCalculator.e1RM(load: load, reps: reps))
+                let e1rm = E1RMCalculator.e1RM(load: load, reps: reps)
+                if e1rm > bestE1RM { bestE1RM = e1rm; bestLoad = match.actualLoads[idx]; bestReps = reps }
             }
             guard bestE1RM > 0 else { return nil }
-            return (e1rm: bestE1RM, date: s.date)
+            return (e1rm: bestE1RM, date: s.date, load: bestLoad, reps: bestReps)
         }
         guard !candidates.isEmpty else { return nil }
 
-        let decayWeighted = E1RMCalculator.decayWeightedE1RM(from: candidates, referenceDate: referenceDate)
+        let decayWeighted = E1RMCalculator.decayWeightedE1RM(from: candidates.map { ($0.e1rm, $0.date) }, referenceDate: referenceDate)
         guard decayWeighted > 0 else { return nil }
 
         let rawLoad = E1RMCalculator.load(for: decayWeighted, reps: targetReps, targetRIR: rir)
@@ -61,7 +68,8 @@ enum ProgramGenerator {
             E1RMCalculator.rounded(rawLoad, increment: UserProfile.loadStep(for: exerciseId, profile: profile, unit: unit), unit: unit),
             exerciseId: exerciseId, profile: profile
         )
-        return anchored > 0 ? anchored : nil
+        guard anchored > 0, let newest = candidates.max(by: { $0.date < $1.date }) else { return nil }
+        return (anchored, newest.date, newest.load, newest.reps)
     }
 
     static func anchorLoadsForNewMeso(mesoBlock: MesoBlock, context: ModelContext, savesWhenDone: Bool = true) {
@@ -88,9 +96,12 @@ enum ProgramGenerator {
                 guard item.suggestedLoad == 0 else { continue }
                 guard !ExerciseCatalog.isBodyweight(exerciseId: item.exerciseId, customExercises: customExercises) else { continue }
 
-                guard let anchored = maintenanceLoad(for: item.exerciseId, reps: item.targetReps, rir: item.targetRIR,
-                                                     in: historicalSessions, profile: profile) else { continue }
+                guard let sized = maintenanceSizing(for: item.exerciseId, reps: item.targetReps, rir: item.targetRIR,
+                                                    in: historicalSessions, profile: profile) else { continue }
+                let anchored = sized.load
 
+                item.sizedRecord = SizedRecord(exerciseId: item.exerciseId, backOff: SizedRecord.Row(
+                    load: anchored, rule: "anchor", sourceDate: sized.date, sourceLoad: sized.setLoad, sourceReps: sized.setReps))
                 item.suggestedLoad = anchored
                 item.plannedLoadsBySet = Array(
                     repeating: anchored,
