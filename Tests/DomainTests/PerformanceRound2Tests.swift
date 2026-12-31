@@ -266,6 +266,17 @@ final class HistoryReadingTests: XCTestCase {
         XCTAssertEqual(with.map(\.items.count), plain.map(\.items.count))
     }
 
+#if DEBUG       // the counter it reads is in debug builds only
+    /// The recap's "vs last time" looks at every session, so the day and the block come before the items.
+    func test_theRecapsLastSession_readsOnlyTheSameDaysSessions() throws {
+        let (_, today, all) = try world()
+        let sameDay = all.filter { $0.dayLabel == today.dayLabel && $0.date < today.date }.count
+        WorkCounter.loggedSetReads = 0
+        XCTAssertNotNil(LastSameLetterPerformance.lastSession(for: today, allSessions: all))
+        XCTAssertLessThanOrEqual(WorkCounter.loggedSetReads, sameDay * today.items.count)
+    }
+#endif
+
     // MARK: end of history-reading tests
 }
 

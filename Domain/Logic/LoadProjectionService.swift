@@ -598,13 +598,13 @@ enum LastSameLetterPerformance {
         candidate.persistentModelID != session.persistentModelID
             && candidate.date < session.date
             && isSameSlot(candidate, as: session, mesoID: mesoID, day: day)
+            && candidate.countsAsPerformance
+            && candidate.isPerformed        // last: it reads the session's items
     }
 
     private static func isSameSlot(_ candidate: Session, as session: Session, mesoID: PersistentIdentifier?, day: String) -> Bool {
         (candidate.dayLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines) == day
             && (candidate.meso?.persistentModelID == mesoID || (session.addedName == day && candidate.addedName == day))
-            && candidate.countsAsPerformance
-            && candidate.isPerformed        // last: it reads the session's items
     }
 
     /// Every session that can come before `session`, the nearest first. Fixed days: by date. A Flexible block: by program order.
@@ -735,9 +735,10 @@ enum LastSameLetterPerformance {
         let day = (session.dayLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let mesoID = session.meso?.persistentModelID
         var elsewhere: (session: Session, sets: [LastLetterPerformance.SetEntry])?
-        for candidate in before where candidate.countsAsPerformance && candidate.isPerformed {
+        for candidate in before where candidate.countsAsPerformance {
             let sameDay = !day.isEmpty && isSameSlot(candidate, as: session, mesoID: mesoID, day: day)
             if !sameDay, elsewhere != nil { continue }
+            guard candidate.isPerformed else { continue }   // after the day test: it reads the session's items
             let done = candidate.items.lazy
                 .filter { ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) == canonicalId && letter(of: $0) != "deload" }
                 .map { (letter: letter(of: $0), sets: workingSets(of: $0, isBodyweight: isBodyweight)) }
