@@ -206,3 +206,77 @@ final class ListedTwiceCarryForwardTests: ListedTwiceTestCase {
         XCTAssertEqual(f.nextRows()[1].suggestedLoad, 40)
     }
 }
+
+// MARK: - Replace and Swap act on the row chosen
+
+@MainActor
+final class ListedTwiceReplaceTests: ListedTwiceTestCase {
+
+    private var other: CatalogExercise {
+        ExerciseCatalog.all.first { $0.id != "bench_press" && !ExerciseCatalog.isBodyweight(exerciseId: $0.id) }!
+    }
+
+    private func replace(_ item: SessionItem, _ f: Twice, _ scope: ReplaceScopeChoice) throws {
+        let model = ReplaceExerciseModel(session: f.today, item: item, replacementId: other.id, context: f.ctx, now: at(12, 18, 6))
+        let plan = try XCTUnwrap(model.plan(for: scope))
+        guard case .success = model.apply(plan) else { return XCTFail("Replace failed") }
+    }
+
+    private func ids(_ s: Session) -> [String] { s.items.sorted { $0.order < $1.order }.map(\.exerciseId) }
+
+    func test_replaceThisSession_changesTheChosenRowOnly() throws {
+        for chosen in 0...1 {
+            let f = try twice()
+            try replace(chosen == 0 ? f.a : f.b, f, .thisSession)
+            let expected = chosen == 0 ? [other.id, "bench_press"] : ["bench_press", other.id]
+            XCTAssertEqual(ids(f.today), expected, "row \(chosen)")
+            XCTAssertEqual(ids(f.next), ["bench_press", "bench_press"])
+        }
+    }
+
+    func test_replaceAllRemaining_changesTheRowAtThatPositionInEach() throws {
+        for chosen in 0...1 {
+            let f = try twice()
+            try replace(chosen == 0 ? f.a : f.b, f, .allRemaining)
+            let expected = chosen == 0 ? [other.id, "bench_press"] : ["bench_press", other.id]
+            XCTAssertEqual(ids(f.today), expected, "row \(chosen)")
+            XCTAssertEqual(ids(f.next), expected, "row \(chosen)")
+        }
+    }
+
+    func test_replacingTheSecondRow_leavesASessionThatListsTheLiftOnce() throws {
+        let f = try twice(nextLoads: [100])
+        try replace(f.b, f, .allRemaining)
+        XCTAssertEqual(ids(f.today), ["bench_press", other.id])
+        XCTAssertEqual(ids(f.next), ["bench_press"])
+    }
+
+    func test_swap_changesTheTappedCardOnly() throws {
+        for tapped in 0...1 {
+            let f = try twice()
+            let vm = SessionScreenViewModel(session: f.today)
+            let mine = tapped == 0 ? f.a : f.b
+            let index = try XCTUnwrap(vm.exercises.firstIndex { $0.itemID == mine.id })
+            vm.swapExercise(at: index, with: other, context: f.ctx)
+            XCTAssertEqual(ids(f.today), tapped == 0 ? [other.id, "bench_press"] : ["bench_press", other.id])
+        }
+    }
+
+    /// "Use Y from now on?" after the second row was swapped twice running changes the second row.
+    func test_useFromNowOn_changesTheRowThatWasSwapped() throws {
+        let f = try twice()
+        let before = session(f.ctx, f.block, at(12, 11, 18), item(100), status: .completed)
+        let extra = item(50); extra.order = 2; before.items.append(extra)
+        for s in [before, f.today] {
+            let second = s.items.max { $0.order < $1.order }!
+            second.exerciseId = other.id; second.replacedExerciseId = "bench_press"
+            for i in s.items { done(i, reps: 8) }
+            s.status = .completed; s.completedAt = s.date
+        }
+        try f.ctx.save()
+        let offer = try XCTUnwrap(RepeatedSwap.offers(after: f.today, context: f.ctx, now: at(12, 18, 6)).first)
+        let plan = offer.plan(in: f.block, context: f.ctx, now: at(12, 18, 6))
+        XCTAssertEqual(plan.targets.count, 1)
+        XCTAssertTrue(plan.targets.first?.item === f.nextRows()[1])
+    }
+}

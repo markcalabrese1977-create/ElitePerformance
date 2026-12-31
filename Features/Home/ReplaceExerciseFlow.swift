@@ -61,7 +61,7 @@ struct ReplaceExerciseModel {
         }
         return SessionItemEditService.planReplace(
             meso: meso, dayLabel: session.dayLabel, from: item.exerciseId, to: replacementId,
-            scope: serviceScope, context: context, now: now
+            scope: serviceScope, context: context, now: now, occurrence: session.position(of: item)
         )
     }
 
