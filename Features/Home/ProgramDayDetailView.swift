@@ -29,6 +29,7 @@ struct ProgramDayDetailView: View {
     @State private var pendingRename: DayLabelRename.Plan?
     /// The last removal, restorable for a few seconds.
     @State private var undoDelete: UndoDelete?
+    @StateObject private var seedGuard = SeedBackupGuard()
     /// The last multi-session prescription change, restorable for 10 seconds.
     @State private var undoChange: UndoChange?
 
@@ -167,6 +168,7 @@ struct ProgramDayDetailView: View {
         } message: {
             Text(pendingRename.map(Self.renameMessage) ?? "")
         }
+        .seedBackupGuard(seedGuard)
         .alert("Apply to future sessions?", isPresented: Binding(get: { pendingPropagation != nil }, set: { if !$0 { pendingPropagation = nil } })) {
             Button("Apply") { confirmPropagation() }
             if editedSkips > 0 {
@@ -394,8 +396,8 @@ struct ProgramDayDetailView: View {
 
     private func confirmPropagation(includeEdited: Bool = false) {
         pendingPropagation = nil
-        ProgramPlanPropagationService.applyPlanEditsForward(from: session, in: modelContext, includeEdited: includeEdited)
-        do { try modelContext.save() } catch { print("⚠️ Failed to apply plan to future sessions: \(error)") }
+        ProgramPlanPropagationService.applyForwardAfterBackup(from: session, includeEdited: includeEdited, in: modelContext,
+                                                              backupGuard: seedGuard)
     }
 
     // MARK: - Removing items (confirmed, with undo)

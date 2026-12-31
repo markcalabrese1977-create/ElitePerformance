@@ -1467,6 +1467,48 @@ final class RepeatedSwapTests: SkipSessionTestCase {
     }
 }
 
+// MARK: - Apply-forward waits for its backup
+
+@MainActor
+final class ApplyForwardBackupTests: SkipSessionTestCase {
+    private struct NoBackup: Error {}
+
+    private func make() throws -> (ctx: ModelContext, source: Session, later: Session) {
+        let ctx = try context(), b = block(ctx)
+        let source = session(ctx, b, at(12, 18, 5), item())
+        let extra = item(id: "cable_fly"); extra.order = 2
+        source.items.append(extra)
+        let later = session(ctx, b, at(12, 25, 5), week: 2, item())
+        later.date = Date().addingTimeInterval(7 * 86_400)
+        try ctx.save()
+        return (ctx, source, later)
+    }
+
+    private func settle(_ until: () -> Bool) async throws {
+        for _ in 0..<200 where !until() { try await Task.sleep(nanoseconds: 10_000_000) }
+    }
+
+    func test_aFailedBackup_writesNothing() async throws {
+        let m = try make()
+        let backupGuard = SeedBackupGuard(backup: { _ in .failure(NoBackup()) })
+        ProgramPlanPropagationService.applyForwardAfterBackup(from: m.source, includeEdited: false, in: m.ctx, backupGuard: backupGuard)
+        try await settle { backupGuard.failure != nil }
+        XCTAssertNotNil(backupGuard.failure)
+        XCTAssertEqual(m.later.items.count, 1)
+        XCTAssertFalse(m.ctx.hasChanges)
+    }
+
+    func test_theBackupComesBeforeTheWrite() async throws {
+        let m = try make()
+        var itemsAtBackup: Int?
+        let backupGuard = SeedBackupGuard(backup: { _ in itemsAtBackup = m.later.items.count; return .success(nil) })
+        ProgramPlanPropagationService.applyForwardAfterBackup(from: m.source, includeEdited: false, in: m.ctx, backupGuard: backupGuard)
+        try await settle { m.later.items.count == 2 }
+        XCTAssertEqual(itemsAtBackup, 1)
+        XCTAssertEqual(m.later.items.count, 2)
+    }
+}
+
 // MARK: - What a change leaves out
 
 /// Three "Upper A" sessions still ahead; the middle one was edited by hand.

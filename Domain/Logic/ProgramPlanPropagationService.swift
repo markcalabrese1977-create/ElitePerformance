@@ -205,6 +205,20 @@ struct ProgramPlanPropagationService {
     }
 }
 
+// MARK: - Behind a backup
+
+extension ProgramPlanPropagationService {
+    /// Apply-forward as the Program tab runs it: the same verified backup as Change prescription comes first. Nothing is written until
+    /// it exists; a failed one leaves `backupGuard` showing the error, with its own ways on.
+    @MainActor
+    static func applyForwardAfterBackup(from session: Session, includeEdited: Bool, in context: ModelContext, backupGuard: SeedBackupGuard) {
+        backupGuard.run(container: context.container) {
+            applyPlanEditsForward(from: session, in: context, includeEdited: includeEdited)
+            do { try context.save() } catch { print("⚠️ Failed to apply plan to future sessions: \(error)") }
+        }
+    }
+}
+
 // MARK: - Apply to the block (by exercise)
 
 extension ProgramPlanPropagationService {
