@@ -1746,7 +1746,7 @@ final class LastLineTests: XCTestCase {
         let (ctx, b) = try block(nil)
         session(ctx, b, "Legs A", date(12, 26), index: 1, [item("romanian_deadlift", four, wave: "b")])
         let today = session(ctx, b, "Lower B", date(12, 31), index: 3, done: false, [item(wave: "a")])
-        XCTAssertEqual(try line(ctx, today), "Last (Legs A, Dec 26): 130 x 12, 12, 12, 12")
+        XCTAssertEqual(try line(ctx, today), "Last (Legs A, Dec 26, B week): 130 x 12, 12, 12, 12")
     }
 
     func test_deloadAndMaintenance_stillHaveNoLine() throws {
@@ -1841,7 +1841,7 @@ final class LastLineTests: XCTestCase {
         session(ctx, earlierBlock(ctx), "Push B", date(10, 4), index: 1, [item("bench_press", [(5, 250)], wave: "b")])
         session(ctx, b, "Push A", date(12, 23), index: 1, [item("bench_press", [(8, 200)], wave: "a")])
         let today = session(ctx, b, "Push A", date(12, 31), index: 3, done: false, [item("bench_press", wave: "b")])
-        XCTAssertEqual(try line(ctx, today), "Last (Push A, Dec 23): 200 x 8", "not \"No B week yet\": there was one")
+        XCTAssertEqual(try line(ctx, today), "Last (Push A, Dec 23, A week): 200 x 8", "not \"No B week yet\": there was one")
     }
 
     func test_bodyweightCoach_comparesWithAnEarlierBlocksSameLetter() throws {
@@ -1886,7 +1886,7 @@ final class LastLineTests: XCTestCase {
             session(ctx, b, "Lower B", date(12, 23), index: 1,
                     twice(item("pull_up", [(15, 45)]), item("pull_up", [(20, 0), (20, 0), (15, 0), (15, 0)]), reversed: reversed))
             let today = session(ctx, b, "Lower B", date(12, 31), index: 3, done: false, [pullUps(25)])
-            XCTAssertEqual(try coach(ctx, today), "100 reps, up from 85.", "reversed \(reversed)")
+            XCTAssertEqual(try coach(ctx, today), "100 reps in 4 sets, up from 85 in 5.", "reversed \(reversed)")
         }
     }
 
@@ -1898,6 +1898,49 @@ final class LastLineTests: XCTestCase {
             let today = session(ctx, b, "Lower B", date(12, 31), index: 3, done: false,
                                 twice(item(wave: "a"), item(wave: "b"), reversed: reversed))
             XCTAssertEqual(try line(ctx, today), "Last A: 100 x 5", "reversed \(reversed)")
+        }
+    }
+
+    // MARK: Set counts that differ are said; step 4 names a week letter that is not the card's
+
+    private func pullUps(_ reps: [Int]) -> SessionItem { item("pull_up", reps.map { ($0, 0.0) }) }
+
+    func test_bodyweightCoach_saysBothSetCounts_whenTheyDiffer() throws {
+        let cases: [(before: [Int], today: [Int], line: String)] = [
+            ([8, 7, 7], [8, 8, 8, 8], "32 reps in 4 sets, up from 22 in 3."),
+            ([10, 10, 10, 10], [8, 8, 8], "24 reps in 3 sets, down from 40 in 4."),
+            ([8, 8, 8], [6, 6, 6, 6], "24 reps in 4 sets, the same as last time in 3."),
+            ([10], [8, 8], "16 reps in 2 sets, up from 10 in 1."),
+            ([8, 8], [20], "20 reps in 1 set, up from 16 in 2."),
+            ([8, 8, 8, 8], [9, 9, 9, 9], "36 reps, up from 32.")
+        ]
+        for c in cases {
+            let (ctx, b) = try block()
+            session(ctx, b, "Lower B", date(12, 23), index: 1, [pullUps(c.before)])
+            let today = session(ctx, b, "Lower B", date(12, 31), index: 3, done: false, [pullUps(c.today)])
+            today.items[0].targetSets = c.today.count
+            XCTAssertEqual(try coach(ctx, today), c.line)
+        }
+    }
+
+    func test_theLastPerformanceAnywhere_namesAWeekLetterThatIsNotTheCards() throws {
+        let cases: [(card: String?, source: String?, line: String)] = [
+            ("b", "a", "Last (Push A, Dec 25, A week): 200 x 8"),
+            (nil, "a", "Last (Push A, Dec 25, A week): 200 x 8"),
+            ("a", "a", "Last (Push A, Dec 25): 200 x 8"),
+            ("b", nil, "Last (Push A, Dec 25): 200 x 8")
+        ]
+        for c in cases {
+            let (ctx, b) = try block(nil)
+            if c.card == "b", c.source == "a" {      // its own letter was done, on another day name, so this is not "No B week yet"
+                session(ctx, earlierBlock(ctx), "Push B", date(10, 4), index: 1, [item("bench_press", [(5, 250)], wave: "b")])
+            }
+            if c.card == "b", c.source == nil {
+                session(ctx, earlierBlock(ctx), "Push B", date(10, 4), index: 1, [item("bench_press", [(5, 250)], wave: "b")])
+            }
+            session(ctx, b, "Push A", date(12, 25), index: 1, [item("bench_press", [(8, 200)], wave: c.source)])
+            let today = session(ctx, b, "Legs A", date(12, 31), index: 3, done: false, [item("bench_press", wave: c.card)])
+            XCTAssertEqual(try line(ctx, today), c.line, "card \(c.card ?? "-"), source \(c.source ?? "-")")
         }
     }
 

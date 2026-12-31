@@ -791,7 +791,8 @@ enum LastSameLetterPerformance {
     }
 
     /// The card's "Last" line for one item: "Last B: …", "Last B (Dec 20): …" from an earlier block, "No B week yet. Last A: …",
-    /// else "Last (Lower A, Dec 21): …". A lift with no letter: "Last: …" or the last of those.
+    /// else "Last (Lower A, Dec 21): …", with ", A week" added when what it shows was done on a week letter that is not the
+    /// item's. A lift with no letter: "Last: …" or the last of those.
     static func line(
         for item: SessionItem,
         in session: Session,
@@ -828,7 +829,9 @@ enum LastSameLetterPerformance {
             return "No \(own) week yet. Last\(named(letter)): \(text(entries))"
         case .elsewhere(let other, let entries):
             let name = (other.dayLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let place = [name, day(other)].filter { !$0.isEmpty }.joined(separator: ", ")
+            let own = letter(of: item)
+            let theirs = entries.map { letter(of: $0) }.first { !$0.isEmpty && $0 != own }.map { "\($0.uppercased()) week" }
+            let place = [name, day(other), theirs ?? ""].filter { !$0.isEmpty }.joined(separator: ", ")
             return "Last (\(place)): \(text(entries))"
         }
     }
@@ -1244,7 +1247,8 @@ struct SessionRecapComparison: Equatable {
 /// A bodyweight lift has no load to progress, so the load coach says nothing for it (`CoachingEngine.recommend` returns nil at a
 /// suggested load of 0). Its line is about reps: "30 reps, up from 24." It compares only like with like, from the card's "Last"
 /// lookup: its own week letter on this program day, in this block or else an earlier one (with no letter, this program day of this
-/// block). Never another letter or another program day. Shown once every planned set is logged. Changes no load and no plan.
+/// block). Never another letter or another program day. When the two were counted over different numbers of sets it says both:
+/// "32 reps in 4 sets, up from 22 in 3." Shown once every planned set is logged. Changes no load and no plan.
 enum BodyweightCoachLine {
     static func message(for item: SessionItem, in session: Session, allSessions: [Session], customExercises: [CustomExercise] = []) -> String? {
         guard ExerciseCatalog.isBodyweight(exerciseId: item.exerciseId, customExercises: customExercises) else { return nil }
@@ -1252,8 +1256,8 @@ enum BodyweightCoachLine {
         guard !today.isEmpty, today.count >= max(1, item.targetSets) else { return nil }
         let total = today.reduce(0) { $0 + $1.reps }
         /// The last session can list the lift more than once: every entry of it counts.
-        func reps(_ entries: [SessionItem]) -> Int {
-            entries.reduce(0) { $0 + LastSameLetterPerformance.workingSets(of: $1, isBodyweight: true).reduce(0) { $0 + $1.reps } }
+        func counted(_ entries: [SessionItem]) -> [LastLetterPerformance.SetEntry] {
+            entries.flatMap { LastSameLetterPerformance.workingSets(of: $0, isBodyweight: true) }
         }
         let previous: [SessionItem]
         switch LastSameLetterPerformance.last(for: item, in: session, allSessions: allSessions, customExercises: customExercises,
@@ -1261,9 +1265,13 @@ enum BodyweightCoachLine {
         case .thisDay(_, let entries), .earlierBlock(_, _, let entries): previous = entries
         default: return "\(total) reps."
         }
-        let before = reps(previous)
-        if total > before { return "\(total) reps, up from \(before)." }
-        if total < before { return "\(total) reps, down from \(before)." }
-        return "\(total) reps, the same as last time."
+        let earlier = counted(previous)
+        let before = earlier.reduce(0) { $0 + $1.reps }
+        let differ = earlier.count != today.count
+        let now = differ ? "\(total) reps in \(today.count) \(today.count == 1 ? "set" : "sets")" : "\(total) reps"
+        let then = differ ? " in \(earlier.count)" : ""
+        if total > before { return "\(now), up from \(before)\(then)." }
+        if total < before { return "\(now), down from \(before)\(then)." }
+        return "\(now), the same as last time\(then)."
     }
 }
