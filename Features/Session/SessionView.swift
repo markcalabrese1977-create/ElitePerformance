@@ -1981,7 +1981,7 @@ final class SessionScreenViewModel: ObservableObject {
     /// Read-only: the "Last" line for each exercise of this session (`LastSameLetterPerformance.line`).
     /// Fetches once; the lookup itself is the pure `LastSameLetterPerformance`.
     func lastLetterCaptions(context: ModelContext) -> [String: String] {
-        let all = (try? context.fetch(FetchDescriptor<Session>())) ?? []
+        let all = (try? context.fetch(Session.everyWithItems())) ?? []
         let custom = (try? context.fetch(FetchDescriptor<CustomExercise>())) ?? []
         return LastSameLetterPerformance.captions(for: session, allSessions: all, customExercises: custom, unit: loadUnit)
     }

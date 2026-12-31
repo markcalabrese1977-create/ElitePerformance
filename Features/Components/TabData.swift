@@ -22,11 +22,27 @@ final class DataChanges {
         }
     }
 
-    /// Goes up with every save a screen would hear of, and with `announce`, at once on the saving thread: what something kept outside
-    /// a screen compares to know it is current.
-    private(set) var generation = 0
+    /// Counts of the saves a screen would hear of, and of `announce`, taken at once on the saving thread: what something kept outside
+    /// a screen compares to know it is current. By store, so a save elsewhere leaves it current.
+    private var saves = 0
+    private var everyStoreSaves = 0                  // announcements, and saves that did not say which store
+    private var storeSaves: [String: Int] = [:]
     private let generationLock = NSLock()
-    private func advance() { generationLock.lock(); generation += 1; generationLock.unlock() }
+    private func advance(_ stores: Set<String>) {
+        generationLock.lock(); defer { generationLock.unlock() }
+        saves += 1
+        if stores.isEmpty { everyStoreSaves += 1 }
+        for store in stores { storeSaves[store, default: 0] += 1 }
+    }
+
+    /// Goes up with every save into `container`'s store and every announcement. A store with no identifier to read goes by every save,
+    /// as a negative number, so it never equals a count by store.
+    @MainActor func generation(of container: ModelContainer) -> Int {
+        let own = StoreIdentity.of(container)
+        generationLock.lock(); defer { generationLock.unlock() }
+        guard case .identifier(let id) = own else { return -1 - saves }
+        return everyStoreSaves + storeSaves[id, default: 0]
+    }
 
     /// The stores a did-save notification wrote to.
     static func stores(savedBy note: Notification) -> Set<String> {
@@ -42,7 +58,7 @@ final class DataChanges {
     }
 
     /// Something a screen shows changed without a save (a setting kept outside the store).
-    func announce() { advance(); changed.send([]) }
+    func announce() { advance([]); changed.send([]) }
 
     /// The saves of `container`'s own store, and no other's.
     @MainActor func changes(of container: ModelContainer) -> AnyPublisher<Void, Never> {
@@ -55,7 +71,7 @@ final class DataChanges {
 
     private func schedule(_ stores: Set<String>) {
         if Thread.isMainThread && isQuiet { return }
-        advance()
+        advance(stores)
         DispatchQueue.main.async { [self] in
             saved.formUnion(stores)
             if stores.isEmpty { unknown = true }

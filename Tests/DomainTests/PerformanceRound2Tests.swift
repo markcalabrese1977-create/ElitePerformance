@@ -447,6 +447,27 @@ final class AnalyticsCacheTests: XCTestCase {
         XCTAssertEqual(RecomputeCounter.counts(for: c)["analytics"], 2, "the data changed")
     }
 
+    /// The kept numbers follow their own store: a save anywhere else in the process leaves them, a save here or an announcement does not.
+    func test_aSaveIntoAnotherStore_leavesTheKeptNumbers() throws {
+        let c = try store()
+        let other = try store()
+        RecomputeCounter.reset()
+        let cutoff = day(-42)      // once: it carries the time of day, and is part of what the numbers are kept by
+        func show() { _ = AnalyticsView.current(in: c.mainContext, unit: .lb, mesoCutoff: cutoff) }
+        show()
+        try XCTUnwrap(other.mainContext.fetch(FetchDescriptor<SessionItem>()).first).actualReps = [1]
+        try other.mainContext.save()
+        show()
+        XCTAssertEqual(RecomputeCounter.counts(for: c)["analytics"], 1, "another store's save")
+        DataChanges.shared.announce()
+        show()
+        XCTAssertEqual(RecomputeCounter.counts(for: c)["analytics"], 2, "a change that is no save")
+        try XCTUnwrap(c.mainContext.fetch(FetchDescriptor<SessionItem>()).first).actualReps = [2]
+        try c.mainContext.save()
+        show()
+        XCTAssertEqual(RecomputeCounter.counts(for: c)["analytics"], 3, "this store's save")
+    }
+
     func test_aSaveOrAnotherUnit_replacesTheKeptNumbers() throws {
         let c = try store()
         let cutoff = day(-42)
@@ -465,7 +486,7 @@ final class AnalyticsCacheTests: XCTestCase {
         let cutoff = day(-42)
         func kept(_ unit: LoadUnit) -> String {
             _ = ExerciseCatalog.all
-            let key = AnalyticsCache.Key(generation: DataChanges.shared.generation, unit: unit, mesoCutoff: cutoff,
+            let key = AnalyticsCache.Key(generation: DataChanges.shared.generation(of: c), unit: unit, mesoCutoff: cutoff,
                                          day: Calendar.current.startOfDay(for: Date()), catalog: ExerciseCatalog.mergeCount)
             return text(AnalyticsCache.value(for: c, key: key) { AnalyticsView.compute(in: c.mainContext, unit: unit, mesoCutoff: cutoff) })
         }
