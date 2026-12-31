@@ -43,6 +43,12 @@ struct SessionView: View {
     @State private var finishReadinessContinues = false
     /// Finish with no set logged: "Nothing was logged. Skip this session?"
     @State private var showNothingLogged = false
+    /// "Skip remaining sets and finish", asked first.
+    @State private var showSkipRemaining = false
+    /// "Use Y from now on?": found at finish, asked once the recap has gone, one pair at a time.
+    @State private var swapOffers: [RepeatedSwap] = []
+    @State private var askingSwap: RepeatedSwap?
+    @State private var swapFailure: String?
     /// A swap picked for an exercise with logged sets, held until the lifter agrees to lose them.
     @State private var pendingSwap: (index: Int, replacement: CatalogExercise, question: String)?
 
@@ -50,6 +56,41 @@ struct SessionView: View {
         viewModel.swapExercise(at: index, with: replacement, context: modelContext)
         viewModel.persist(using: modelContext)
         activeSheet = nil
+    }
+
+    private func askNextSwap() {
+        guard askingSwap == nil, !swapOffers.isEmpty else { return }
+        askingSwap = swapOffers.removeFirst()
+    }
+
+    /// After the alert has closed: the next one is put up on a later turn.
+    private func askNextSwapLater() {
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            askNextSwap()
+        }
+    }
+
+    private func useFromNowOn(_ offer: RepeatedSwap) {
+        guard let meso = viewModel.session.meso else { return }
+        do {
+            try SessionItemEditService.apply(offer.plan(in: meso, context: modelContext, now: SessionScreenViewModel.clock()), in: modelContext)
+            askNextSwapLater()
+        } catch let error as SessionItemEditService.ReplaceError {
+            let message = ReplaceExerciseModel.ApplyFailure(error: error).message
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                swapFailure = message
+            }
+        } catch {
+            print("Failed to replace the exercise: \(error)")
+        }
+    }
+
+    private func keepThePlan(_ offer: RepeatedSwap) {
+        guard let meso = viewModel.session.meso else { return }
+        do { try offer.decline(in: meso, context: modelContext) } catch { print("Failed to keep the answer: \(error)") }
+        askNextSwapLater()
     }
 
     /// Flexible, before a session's first set: "Lower C was yesterday. Start anyway?" and the log it holds back.
@@ -329,6 +370,8 @@ struct SessionView: View {
                     isEnabled: true,
                     onComplete: { requestFinish() }
                 )
+            } else if viewModel.canSkipRemaining {
+                skipRemainingBar
             }
         }
         .onAppear {
@@ -362,7 +405,7 @@ struct SessionView: View {
             viewModel.refreshFromSession()
             lastLetterCaptions = viewModel.lastLetterCaptions(context: modelContext)
         }
-        .sheet(item: $activeSheet) { sheet in
+        .sheet(item: $activeSheet, onDismiss: askNextSwap) { sheet in
             sheetView(for: sheet)
         }
         .sheet(isPresented: $showFinishReadiness, onDismiss: {
@@ -385,6 +428,18 @@ struct SessionView: View {
             Button("OK", role: .cancel) { }
         } message: { reason in
             Text(reason)
+        }
+        .modifier(RepeatedSwapAlerts(asking: $askingSwap, failure: $swapFailure,
+                                     sessions: { viewModel.remainingSessions(for: $0, context: modelContext) },
+                                     yes: useFromNowOn, no: keepThePlan, dismissedFailure: askNextSwapLater))
+        .alert(UnfinishedText.title, isPresented: $showSkipRemaining) {
+            Button(UnfinishedText.confirm) {
+                viewModel.skipRemainingSets(context: modelContext)
+                requestFinish()
+            }
+            Button("Cancel", role: .cancel) { }
+        } message: {
+            Text(UnfinishedText.message(open: viewModel.openSetCount))
         }
         .alert(NothingLoggedText.title, isPresented: $showNothingLogged) {
             Button(NothingLoggedText.skip, role: .destructive) {
@@ -492,7 +547,9 @@ struct SessionView: View {
                 readinessLine: viewModel.readinessRecapLine,
                 onDone: {
                     do {
+                        let first = viewModel.session.status != .completed
                         try viewModel.finish(using: modelContext, recap: recap)
+                        if first { swapOffers = RepeatedSwap.offers(after: viewModel.session, context: modelContext, now: SessionScreenViewModel.clock()) }
                     } catch {
                         print("Failed to finish the session: \(error)")
                     }
@@ -592,6 +649,24 @@ struct SessionView: View {
         return formatter.string(from: viewModel.sessionDate)
     }
     
+    /// A session left unfinished on an earlier day: close it without opening every card.
+    private var skipRemainingBar: some View {
+        VStack(spacing: 10) {
+            Divider()
+            Button { showSkipRemaining = true } label: {
+                Text(UnfinishedText.button)
+                    .fontWeight(.semibold)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 4)
+            }
+            .buttonStyle(.borderedProminent)
+            .accessibilityIdentifier("skipRemainingAndFinish")
+        }
+        .padding(.horizontal, 16)
+        .padding(.bottom, 10)
+        .background(.ultraThinMaterial)
+    }
+
     private var completionBanner: some View {
         HStack(spacing: 8) {
             Image(systemName: "checkmark.circle.fill")
@@ -1717,6 +1792,52 @@ enum NothingLoggedText {
     static let goBack = "Go back"
 }
 
+/// A session with logged sets, left unfinished on an earlier day.
+enum UnfinishedText {
+    static let button = "Skip remaining sets and finish"
+    static let title = "Skip the remaining sets?"
+    static let confirm = "Skip and finish"
+    static func message(open: Int) -> String {
+        "\(open) \(open == 1 ? "set" : "sets") not done will be marked skipped, and the session finished on its own date."
+    }
+}
+
+enum RepeatedSwapText {
+    static let yes = "Yes"
+    static let no = "No"
+    static func title(_ offer: RepeatedSwap) -> String { "Use \(offer.toName) from now on?" }
+    static func message(_ offer: RepeatedSwap, sessions: Int) -> String {
+        "The last two \(offer.day.map { "\($0) " } ?? "")sessions used it where the plan has \(offer.fromName). "
+            + "Yes changes \(sessions) \(sessions == 1 ? "session" : "sessions") still to do."
+    }
+}
+
+private struct RepeatedSwapAlerts: ViewModifier {
+    @Binding var asking: RepeatedSwap?
+    @Binding var failure: String?
+    let sessions: (RepeatedSwap) -> Int
+    let yes: (RepeatedSwap) -> Void
+    let no: (RepeatedSwap) -> Void
+    let dismissedFailure: () -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .alert(asking.map { RepeatedSwapText.title($0) } ?? "", isPresented: Binding(get: { asking != nil }, set: { if !$0 { asking = nil } }),
+                   presenting: asking) { offer in
+                Button(RepeatedSwapText.yes) { yes(offer) }
+                Button(RepeatedSwapText.no, role: .cancel) { no(offer) }
+            } message: { offer in
+                Text(RepeatedSwapText.message(offer, sessions: sessions(offer)))
+            }
+            .alert("Not changed", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil; dismissedFailure() } }),
+                   presenting: failure) { _ in
+                Button("OK", role: .cancel) { }
+            } message: { message in
+                Text(message)
+            }
+    }
+}
+
 // MARK: - View Model
 
 /// What a coach line reads from the whole history, read once per screen instead of on every Log: the sessions, each lift's sessions
@@ -2592,6 +2713,7 @@ final class SessionScreenViewModel: ObservableObject {
         if let item = Self.sessionItem(for: exercise, in: session) {
             let fingerprint = item.writeFingerprint()
             defer { item.stampIfChanged(since: fingerprint) }
+            item.recordSwap(to: catalogExercise.id)
             item.exerciseId = catalogExercise.id
             item.exerciseNameSnapshot = catalogExercise.name
             item.prescriptionNotes = nil
@@ -2907,11 +3029,7 @@ final class SessionScreenViewModel: ObservableObject {
 
         // When the work ended: the moment the last planned row was logged or skipped, stamped once. `finish` keeps it, so the session's
         // date and length are those of the work, whenever Finish is tapped (or the launch pass finishes it).
-        if everyRowDone, !exercises.isEmpty, session.completedAt == nil {
-            let now = Self.clock()
-            session.completedAt = now
-            session.date = now
-        }
+        if everyRowDone, !exercises.isEmpty { stampWorkEnded() }
 
         // A finished session saved again (an edited set, a note): it is history. Carry-forward reads it, and never writes a baseline
         // into it or moves a set count for it again.
@@ -3143,6 +3261,50 @@ final class SessionScreenViewModel: ObservableObject {
         CoachingEngine.lifterNoteDue(asOf: session, allSessions: (try? context.fetch(FetchDescriptor<Session>())) ?? [], policy: .shipped)
     }
 
+    /// Stamps when the work ended, once, and with it the session's date: now.
+    ///
+    /// A session begun on an earlier day keeps its own date: closing it later does not move the workout to that day. Its work ended
+    /// when it was left, and nothing recorded when that was, so its start stands for it; still under way past midnight, it is now.
+    private func stampWorkEnded(calendar: Calendar = .current) {
+        guard session.completedAt == nil else { return }
+        let now = Self.clock()
+        let started = session.startedAt ?? session.date
+        guard session.hasLoggedSet, session.date < calendar.startOfDay(for: now), started < calendar.startOfDay(for: now) else {
+            session.completedAt = now
+            session.date = now
+            return
+        }
+        session.completedAt = now.timeIntervalSince(started) < Self.stillUnderWay ? now : started
+    }
+
+    private static let stillUnderWay: TimeInterval = 6 * 3600
+
+    // MARK: Closing a session left unfinished
+
+    /// The planned rows neither logged nor skipped.
+    var openSetCount: Int {
+        exercises.reduce(0) { sum, e in sum + e.sets.filter { e.isPlannedRow($0) && $0.status != .completed && !$0.status.isAnySkip }.count }
+    }
+
+    /// "Skip remaining sets and finish" is offered for a session left unfinished on an earlier day that still has open rows.
+    var canSkipRemaining: Bool { openSetCount > 0 && session.isUnfinished(asOf: Self.clock()) }
+
+    /// How many sessions "Use Y from now on" would change.
+    func remainingSessions(for offer: RepeatedSwap, context: ModelContext) -> Int {
+        guard let meso = session.meso else { return 0 }
+        return offer.plan(in: meso, context: context, now: Self.clock()).targets.count
+    }
+
+    /// Every open planned row becomes a plain skip, with no reason: nothing about the next session's loads is held by it, and a
+    /// reason already chosen on a row stays. Finish follows, as for any session.
+    func skipRemainingSets(context: ModelContext) {
+        for exercise in exercises {
+            for set in exercise.sets where exercise.isPlannedRow(set) && set.status != .completed && !set.status.isAnySkip {
+                skipSet(exerciseID: exercise.id, setIndex: set.index, reason: .none, context: context)
+            }
+        }
+    }
+
     /// Every planned row was skipped and no set was logged, on a session that was never finished: Finish skips it instead of completing it
     /// (the screen asks first). A session finished before keeps its history: finishing it again updates that row, as it always did.
     func finishWouldSkip(using context: ModelContext) -> Bool {
@@ -3194,11 +3356,7 @@ final class SessionScreenViewModel: ObservableObject {
         let firstFinish = !wasCompleted && existing.isEmpty
 
         // `persist` stamped when the work ended (the last planned row). Only a session that reached this point without that stamp takes "now".
-        if session.completedAt == nil {
-            let now = Self.clock()
-            session.completedAt = now
-            session.date = now
-        }
+        stampWorkEnded()
         session.status = .completed
         markReadinessFinished()       // the last answer before this point is the answer
         // What was typed and never logged (an extra row) is dropped, on screen too, so a later save cannot put it back.

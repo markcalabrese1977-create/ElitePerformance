@@ -157,6 +157,8 @@ nonisolated struct MesoBlockBackupDTO: Codable {
     var scheduleStyle: String? = nil
     /// Added (no same body half on back-to-back days). nil in old backups and when off.
     var noBackToBackHalves: Bool? = nil
+    /// Added (repeated swap answered No). nil in old backups and when none.
+    var declinedSwaps: [String]? = nil
 }
 
 // MARK: - Session
@@ -305,6 +307,10 @@ nonisolated struct SessionItemBackupDTO: Codable {
 
     // Added (1.4): the per-exercise session note. Optional so OLD backups decode with nil.
     var sessionNote: String? = nil
+
+    // Added (1.4): the lift the session screen's Swap replaced on this item. Absent when unset, and in old backups; older builds
+    // ignore the key.
+    var replacedExerciseId: String? = nil
 }
 
 // MARK: - SetLog

@@ -1132,3 +1132,447 @@ final class OldBackupWithoutTwoFieldsTests: SkipSessionTestCase {
         XCTAssertEqual(try ModelContext(into.container).fetch(FetchDescriptor<CustomExercise>()).count, 0)
     }
 }
+
+// MARK: - A session left unfinished
+
+/// A session with logged sets that was never finished: Today's card for it, and closing it on a later day.
+@MainActor
+final class UnfinishedSessionTests: SkipSessionTestCase {
+    /// Fri Dec 18: one of three sets logged at 17:00. It is now Mon Dec 21, 09:00.
+    private func leftOpen(reason: SetFeedback? = nil) throws -> (ctx: ModelContext, open: Session, next: Session, block: MesoBlock) {
+        let ctx = try context(), b = block(ctx)
+        let open = session(ctx, b, at(12, 18, 5), item())
+        let next = session(ctx, b, at(12, 25, 5), week: 2, item(0))
+        try ctx.save()
+        pin(at(12, 18, 17))
+        let vm = SessionScreenViewModel(session: open)
+        vm.handleSetLogged(exerciseID: vm.exercises[0].id, setIndex: 1, context: ctx)
+        if let reason { vm.skipSet(exerciseID: vm.exercises[0].id, setIndex: 2, reason: reason, context: ctx) }
+        pin(at(12, 21, 9))
+        return (ctx, open, next, b)
+    }
+
+    func test_today_showsItAsUnfinished_andNotAsTodaysOrUpcoming() throws {
+        let (_, open, next, _) = try leftOpen()
+        let all = [open, next], now = at(12, 21, 9)
+        XCTAssertEqual(TodaySessions.unfinished(all, now: now).map(\.date), [open.date])
+        XCTAssertEqual(TodaySessions.withoutUnfinished(all, now: now).map(\.date), [next.date])
+        XCTAssertTrue(TodaySessions.unfinished(all, now: at(12, 18, 23)).isEmpty, "the same day it is today's session")
+    }
+
+    func test_today_aFlexibleBlock_showsItOnce() throws {
+        let (_, open, next, b) = try leftOpen()
+        b.scheduleStyle = ScheduleStyle.flexible.rawValue
+        open.programIndex = 0; next.programIndex = 1
+        let all = [open, next], now = at(12, 21, 9)
+        XCTAssertTrue(TodaySessions.today(all, now: now) === open, "control: without the card Flexible leads with it")
+        XCTAssertEqual(TodaySessions.unfinished(all, now: now).count, 1)
+        let rest = TodaySessions.withoutUnfinished(all, now: now)
+        XCTAssertTrue(TodaySessions.today(rest, now: now) === next)
+        XCTAssertFalse(TodaySessions.upcoming(rest, now: now).contains { $0 === open })
+    }
+
+    /// Everything else Today can show is showing too, the backup warning included.
+    private func cards(_ sessions: [Session]) -> [TodaySessions.Card] {
+        let now = at(12, 21, 9), rest = TodaySessions.withoutUnfinished(sessions, now: now)
+        return TodaySessions.cards(unfinished: !TodaySessions.unfinished(sessions, now: now).isEmpty, backupBanner: true,
+                                   noProgram: false, missed: true, scheduledLine: true,
+                                   upcoming: !TodaySessions.upcoming(rest, now: now).isEmpty)
+    }
+
+    func test_today_theUnfinishedCardIsFirst_onAFixedBlock() throws {
+        let (_, open, next, _) = try leftOpen()
+        XCTAssertEqual(cards([open, next]), [.unfinished, .backupBanner, .missed, .scheduledLine, .session, .upcoming])
+    }
+
+    func test_today_theUnfinishedCardIsFirst_onAFlexibleBlock() throws {
+        let (ctx, open, next, b) = try leftOpen()
+        b.scheduleStyle = ScheduleStyle.flexible.rawValue
+        let later = session(ctx, b, at(12, 28, 5), week: 3, item(0))
+        open.programIndex = 0; next.programIndex = 1; later.programIndex = 2
+        XCTAssertEqual(cards([open, next, later]), [.unfinished, .backupBanner, .missed, .scheduledLine, .session, .upcoming])
+    }
+
+    func test_today_nothingLogged_orFinished_orSkipped_isNotUnfinished() throws {
+        let ctx = try context(), b = block(ctx)
+        let untouched = session(ctx, b, at(12, 11, 5), item())
+        let finished = session(ctx, b, at(12, 14, 5), item(), status: .completed)
+        done(finished.items[0], reps: 8)
+        let onlySkips = session(ctx, b, at(12, 15, 5), item(), status: .inProgress)
+        done(onlySkips.items[0], reps: nil)
+        XCTAssertTrue(TodaySessions.unfinished([untouched, finished, onlySkips], now: at(12, 21, 9)).isEmpty)
+    }
+
+    func test_skipRemaining_marksPlainSkips_keepsAChosenReason_andFinishesOnItsOwnDate() throws {
+        let (ctx, open, next, _) = try leftOpen(reason: .pain)
+        let started = open.startedAt
+        let vm = SessionScreenViewModel(session: open)
+        XCTAssertTrue(vm.canSkipRemaining)
+        XCTAssertEqual(vm.openSetCount, 1)
+        vm.skipRemainingSets(context: ctx)
+        XCTAssertTrue(vm.isSessionComplete)
+        XCTAssertFalse(vm.canSkipRemaining)
+        let recap = vm.buildRecap(using: ctx)
+        try vm.finish(using: ctx, recap: recap)
+
+        XCTAssertEqual(open.status, .completed)
+        XCTAssertEqual(open.date, at(12, 18, 5), "its own date")
+        XCTAssertEqual(open.completedAt, started, "the work ended when it was left")
+        XCTAssertNil(open.isReduced, "not marked short on time")
+        XCTAssertEqual(open.items[0].restPausePatternsBySet.prefix(3), ["", "SKIP", "SKIP"])
+        XCTAssertEqual(open.items[0].setFeedbackBySet.prefix(3), ["", "pain", ""])
+        XCTAssertEqual(open.items[0].actualReps.prefix(3).filter { $0 > 0 }.count, 1)
+        XCTAssertEqual(try history(ctx), 1)
+        XCTAssertGreaterThan(next.items[0].suggestedLoad, 0, "carried forward")
+    }
+
+    func test_skipRemaining_carriesForwardOnce() throws {
+        let (ctx, open, next, _) = try leftOpen()
+        let vm = SessionScreenViewModel(session: open)
+        vm.skipRemainingSets(context: ctx)
+        try vm.finish(using: ctx, recap: vm.buildRecap(using: ctx))
+        next.items[0].suggestedLoad = 55
+        try vm.finish(using: ctx, recap: vm.buildRecap(using: ctx))
+        XCTAssertEqual(next.items[0].suggestedLoad, 55, "finishing again carries nothing")
+        XCTAssertEqual(try history(ctx), 1)
+    }
+
+    /// The same rule when the last open set is logged the ordinary way on a later day.
+    func test_loggingTheRestOnALaterDay_keepsItsOwnDate() throws {
+        let (ctx, open, _, _) = try leftOpen()
+        let vm = SessionScreenViewModel(session: open)
+        for n in 2...3 { vm.handleSetLogged(exerciseID: vm.exercises[0].id, setIndex: n, context: ctx) }
+        XCTAssertEqual(open.date, at(12, 18, 5))
+        try vm.finish(using: ctx, recap: vm.buildRecap(using: ctx))
+        XCTAssertEqual(open.date, at(12, 18, 5))
+        XCTAssertEqual(open.completedAt, open.startedAt)
+    }
+
+    /// Controls: a session finished the day it was begun, or just past midnight, ends now.
+    func test_underWayPastMidnight_endsNow_butKeepsItsDate() throws {
+        let ctx = try context(), b = block(ctx)
+        let s = session(ctx, b, at(12, 18, 23), item())
+        try ctx.save()
+        pin(at(12, 18, 23))
+        let vm = SessionScreenViewModel(session: s)
+        vm.handleSetLogged(exerciseID: vm.exercises[0].id, setIndex: 1, context: ctx)
+        pin(at(12, 19, 0).addingTimeInterval(20 * 60))
+        for n in 2...3 { vm.handleSetLogged(exerciseID: vm.exercises[0].id, setIndex: n, context: ctx) }
+        XCTAssertEqual(s.completedAt, at(12, 19, 0).addingTimeInterval(20 * 60))
+        XCTAssertEqual(s.date, at(12, 18, 23))
+    }
+
+    func test_aPastDatedSessionBegunToday_isDatedToday_asBefore() throws {
+        let ctx = try context(), b = block(ctx)
+        let s = session(ctx, b, at(12, 18, 5), item())
+        try ctx.save()
+        pin(at(12, 21, 9))
+        let vm = SessionScreenViewModel(session: s)
+        for n in 1...3 { vm.handleSetLogged(exerciseID: vm.exercises[0].id, setIndex: n, context: ctx) }
+        XCTAssertEqual(s.date, at(12, 21, 9))
+    }
+
+    func test_onceClosed_blockEditsAreNoLongerRefused() throws {
+        let (ctx, open, _, b) = try leftOpen()
+        let plan = { SessionItemEditService.planReplace(meso: b, dayLabel: "Upper A", from: "bench_press", to: "incline_db_press",
+                                                        scope: .allRemaining, context: ctx, now: self.at(12, 21, 9)) }
+        XCTAssertThrowsError(try SessionItemEditService.apply(plan(), in: ctx), "control: refused while it is open") {
+            XCTAssertEqual($0 as? SessionItemEditService.ReplaceError, .sessionInProgress)
+        }
+        let vm = SessionScreenViewModel(session: open)
+        vm.skipRemainingSets(context: ctx)
+        try vm.finish(using: ctx, recap: vm.buildRecap(using: ctx))
+        XCTAssertEqual(try SessionItemEditService.apply(plan(), in: ctx).sessionsChanged, 1)
+    }
+}
+
+// MARK: - A swap made twice running
+
+/// Three "Upper A" sessions a week apart plan bench press: the first two were done with the incline dumbbell press instead.
+@MainActor
+final class RepeatedSwapTests: SkipSessionTestCase {
+    private let bench = "bench_press", incline = "incline_db_press"
+
+    private func make(previous: String? = nil) throws -> (ctx: ModelContext, block: MesoBlock, today: Session, later: [Session]) {
+        let ctx = try context(), b = block(ctx)
+        let before = session(ctx, b, at(12, 11, 5), item(id: previous ?? incline), status: .completed)
+        done(before.items[0], reps: 8)
+        before.completedAt = at(12, 11, 18)
+        let today = session(ctx, b, at(12, 18, 5), week: 2, item(id: incline), status: .completed)
+        done(today.items[0], reps: 8)
+        today.completedAt = at(12, 18, 18)
+        let later = [at(12, 25, 5), at(12, 32, 5)].enumerated().map { session(ctx, b, $1, week: 3 + $0, item(id: bench)) }
+        try ctx.save()
+        pin(at(12, 18, 19))
+        return (ctx, b, today, later)
+    }
+
+    private func offers(_ m: (ctx: ModelContext, block: MesoBlock, today: Session, later: [Session])) -> [RepeatedSwap] {
+        RepeatedSwap.offers(after: m.today, context: m.ctx, now: at(12, 18, 19))
+    }
+
+    func test_usedTwiceRunning_isOffered() throws {
+        let m = try make()
+        XCTAssertEqual(offers(m), [RepeatedSwap(day: "Upper A", from: bench, to: incline)])
+    }
+
+    /// A lift of the lifter's own is named as its card names it, never by its id.
+    func test_theQuestion_namesTheLiftsAsTheCardsDo() throws {
+        let m = try make()
+        m.today.items[0].exerciseNameSnapshot = "My Incline Press"
+        m.later[0].items[0].exerciseNameSnapshot = "My Bench"
+        let offer = try XCTUnwrap(offers(m).first)
+        XCTAssertEqual(RepeatedSwapText.title(offer), "Use My Incline Press from now on?")
+        XCTAssertTrue(RepeatedSwapText.message(offer, sessions: 2).contains("where the plan has My Bench."))
+    }
+
+    func test_usedOnce_isNotOffered() throws {
+        XCTAssertTrue(offers(try make(previous: bench)).isEmpty)
+    }
+
+    func test_yes_replacesInEveryRemainingSessionOfTheDay() throws {
+        let m = try make()
+        let offer = try XCTUnwrap(offers(m).first)
+        XCTAssertEqual(try SessionItemEditService.apply(offer.plan(in: m.block, context: m.ctx, now: at(12, 18, 19)), in: m.ctx).sessionsChanged, 2)
+        XCTAssertEqual(m.later.map { $0.items[0].exerciseId }, [incline, incline])
+        XCTAssertTrue(offers(m).isEmpty, "the plan has it now")
+    }
+
+    func test_no_isRemembered_forThatPairOnThatDay() throws {
+        let m = try make()
+        let offer = try XCTUnwrap(offers(m).first)
+        try offer.decline(in: m.block, context: m.ctx)
+        XCTAssertTrue(offers(m).isEmpty)
+        XCTAssertEqual(m.later.map { $0.items[0].exerciseId }, [bench, bench])
+        XCTAssertEqual(m.block.declinedSwaps, ["Upper A|bench_press|incline_db_press"])
+    }
+
+    func test_no_survivesABackupAndRestore() throws {
+        let m = try make()
+        try XCTUnwrap(offers(m).first).decline(in: m.block, context: m.ctx)
+        let file = try BackupSnapshotExporter.exportFullBackupJSON(modelContext: m.ctx)
+        addTeardownBlock { try? FileManager.default.removeItem(at: file.url) }
+        let other = try context()
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: file.url, modelContainer: other.container, applyingDeviceSideEffects: false)
+        XCTAssertEqual(try other.fetch(FetchDescriptor<MesoBlock>()).first?.declinedSwaps, ["Upper A|bench_press|incline_db_press"])
+    }
+
+    func test_anotherSessionInProgress_nothingIsAsked() throws {
+        let m = try make()
+        m.later[1].status = .inProgress
+        XCTAssertTrue(offers(m).isEmpty)
+    }
+
+    // MARK: The record of what a Swap replaced
+
+    private typealias Made = (ctx: ModelContext, block: MesoBlock, today: Session, later: [Session])
+
+    private func previousSession(_ m: Made) -> Session { m.block.sessions.min { $0.date < $1.date }! }
+
+    private func add(_ id: String, order: Int, to s: Session) {
+        let extra = item(id: id); extra.order = order
+        s.items.append(extra)
+    }
+
+    private func names(_ s: Session) -> [String] { s.items.sorted { $0.order < $1.order }.map(\.exerciseId) }
+
+    /// Control: the rule by position and the planner both refuse this too.
+    func test_theSameTwoLiftsInSwappedOrder_isNotAsked() throws {
+        let m = try make()
+        add(bench, order: 2, to: m.today)
+        add(bench, order: 0, to: previousSession(m))
+        m.later.forEach { add(incline, order: 2, to: $0) }
+        XCTAssertTrue(offers(m).isEmpty)
+    }
+
+    func test_withoutARecord_aLiftPlannedInALaterSessionOfTheDay_isNotAsked() throws {
+        let m = try make()
+        m.later[1].items[0].exerciseId = incline
+        XCTAssertTrue(offers(m).isEmpty)
+    }
+
+    func test_aRecordedSwap_isAsked_aboutTheRecordedLift_wherverThePlanHasItNow() throws {
+        let m = try make()
+        m.today.items[0].replacedExerciseId = bench
+        previousSession(m).items[0].replacedExerciseId = bench
+        m.later.forEach { $0.items[0].order = 2; add("cable_fly", order: 1, to: $0) }
+        XCTAssertEqual(offers(m), [RepeatedSwap(day: "Upper A", from: bench, to: incline)])
+    }
+
+    func test_aRecordedSwap_yesNeverLeavesALiftTwiceInASession() throws {
+        let m = try make()
+        m.today.items[0].replacedExerciseId = bench
+        previousSession(m).items[0].replacedExerciseId = bench
+        add(incline, order: 2, to: m.later[0])
+        let offer = try XCTUnwrap(offers(m).first)
+        XCTAssertEqual(try SessionItemEditService.apply(offer.plan(in: m.block, context: m.ctx, now: at(12, 18, 19)), in: m.ctx).sessionsChanged, 1)
+        XCTAssertEqual(names(m.later[0]), [bench, incline], "it had the new lift already")
+        XCTAssertEqual(names(m.later[1]), [incline])
+        for s in m.block.sessions { XCTAssertEqual(Set(names(s)).count, s.items.count, "\(names(s))") }
+    }
+
+    func test_oneSessionWithoutARecord_usesTheRecordedLift() throws {
+        let m = try make()
+        m.today.items[0].replacedExerciseId = bench
+        m.later.forEach { $0.items[0].order = 2; add("cable_fly", order: 1, to: $0) }
+        XCTAssertEqual(offers(m), [RepeatedSwap(day: "Upper A", from: bench, to: incline)])
+    }
+
+    func test_twoSessionsThatSwappedOutDifferentLifts_isNotAsked() throws {
+        let m = try make()
+        m.today.items[0].replacedExerciseId = bench
+        previousSession(m).items[0].replacedExerciseId = "cable_fly"
+        XCTAssertTrue(offers(m).isEmpty)
+    }
+
+    func test_theSessionScreensSwap_recordsTheFirstLift_andSwappingBackClearsIt() throws {
+        let ctx = try context(), b = block(ctx)
+        let s = session(ctx, b, at(12, 18, 5), item())
+        try ctx.save()
+        pin(at(12, 18, 17))
+        let vm = SessionScreenViewModel(session: s)
+        func swap(_ id: String) throws { vm.swapExercise(at: 0, with: try XCTUnwrap(ExerciseCatalog.all.first { $0.id == id }), context: ctx) }
+        XCTAssertNil(s.items[0].replacedExerciseId)
+        try swap("incline_dumbbell_press")
+        XCTAssertEqual(s.items[0].replacedExerciseId, bench)
+        try swap("dumbbell_fly")
+        XCTAssertEqual(s.items[0].replacedExerciseId, bench, "still what the plan had")
+        try swap(bench)
+        XCTAssertNil(s.items[0].replacedExerciseId)
+    }
+
+    func test_replace_clearsTheRecord() throws {
+        let m = try make()
+        m.later[0].items[0].replacedExerciseId = "cable_fly"
+        let offer = try XCTUnwrap(offers(m).first)
+        try SessionItemEditService.apply(offer.plan(in: m.block, context: m.ctx, now: at(12, 18, 19)), in: m.ctx)
+        XCTAssertNil(m.later[0].items[0].replacedExerciseId)
+    }
+
+    func test_theRecord_isInBackupsOnlyWhenSet_andSurvivesARestore() throws {
+        let m = try make()
+        func export() throws -> URL {
+            let file = try BackupSnapshotExporter.exportFullBackupJSON(modelContext: m.ctx)
+            addTeardownBlock { try? FileManager.default.removeItem(at: file.url) }
+            return file.url
+        }
+        XCTAssertFalse(try String(contentsOf: export(), encoding: .utf8).contains("replacedExerciseId"))
+        m.today.items[0].replacedExerciseId = bench
+        try m.ctx.save()
+        let url = try export()
+        XCTAssertTrue(try String(contentsOf: url, encoding: .utf8).contains("replacedExerciseId"))
+        let other = try context()
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: url, modelContainer: other.container, applyingDeviceSideEffects: false)
+        XCTAssertEqual(try other.fetch(FetchDescriptor<SessionItem>()).compactMap(\.replacedExerciseId), [bench])
+    }
+}
+
+// MARK: - Apply-forward waits for its backup
+
+@MainActor
+final class ApplyForwardBackupTests: SkipSessionTestCase {
+    private struct NoBackup: Error {}
+
+    private func make() throws -> (ctx: ModelContext, source: Session, later: Session) {
+        let ctx = try context(), b = block(ctx)
+        let source = session(ctx, b, at(12, 18, 5), item())
+        let extra = item(id: "cable_fly"); extra.order = 2
+        source.items.append(extra)
+        let later = session(ctx, b, at(12, 25, 5), week: 2, item())
+        later.date = Date().addingTimeInterval(7 * 86_400)
+        try ctx.save()
+        return (ctx, source, later)
+    }
+
+    private func settle(_ until: () -> Bool) async throws {
+        for _ in 0..<200 where !until() { try await Task.sleep(nanoseconds: 10_000_000) }
+    }
+
+    func test_aFailedBackup_writesNothing() async throws {
+        let m = try make()
+        let backupGuard = SeedBackupGuard(backup: { _ in .failure(NoBackup()) })
+        ProgramPlanPropagationService.applyForwardAfterBackup(from: m.source, includeEdited: false, in: m.ctx, backupGuard: backupGuard)
+        try await settle { backupGuard.failure != nil }
+        XCTAssertNotNil(backupGuard.failure)
+        XCTAssertEqual(m.later.items.count, 1)
+        XCTAssertFalse(m.ctx.hasChanges)
+    }
+
+    func test_theBackupComesBeforeTheWrite() async throws {
+        let m = try make()
+        var itemsAtBackup: Int?
+        let backupGuard = SeedBackupGuard(backup: { _ in itemsAtBackup = m.later.items.count; return .success(nil) })
+        ProgramPlanPropagationService.applyForwardAfterBackup(from: m.source, includeEdited: false, in: m.ctx, backupGuard: backupGuard)
+        try await settle { m.later.items.count == 2 }
+        XCTAssertEqual(itemsAtBackup, 1)
+        XCTAssertEqual(m.later.items.count, 2)
+    }
+}
+
+// MARK: - What a change leaves out
+
+/// Three "Upper A" sessions still ahead; the middle one was edited by hand.
+@MainActor
+final class LeftOutSessionTests: SkipSessionTestCase {
+    private func make() throws -> (ctx: ModelContext, block: MesoBlock, source: Session, later: [Session]) {
+        let ctx = try context(), b = block(ctx)
+        let source = session(ctx, b, at(12, 18, 5), item(100))
+        let later = [at(12, 25, 5), at(12, 32, 5)].enumerated().map { session(ctx, b, $1, week: 2 + $0, item(100)) }
+        for (n, s) in ([source] + later).enumerated() { s.programIndex = n }
+        later[0].items[0].planEdited = true
+        later[0].items[0].plannedLoadsBySet = [135, 135, 135]
+        try ctx.save()
+        pin(at(12, 18, 18))
+        return (ctx, b, source, later)
+    }
+
+    private func change(_ b: MesoBlock, includeEdited: Bool = false) -> SessionItemEditService.ChangePlan {
+        SessionItemEditService.planChangePrescription(meso: b, dayLabel: "Upper A", exerciseId: "bench_press",
+                                                      change: PrescriptionChange(repRange: 10...12), includeEdited: includeEdited, now: at(12, 18, 18))
+    }
+
+    func test_changePrescription_namesTheEditedSession() throws {
+        let m = try make()
+        let plan = change(m.block)
+        XCTAssertEqual(plan.targets.count, 2)
+        XCTAssertTrue(ChangePrescriptionModel.needsConfirmation(plan))
+        let day = at(12, 25).formatted(.dateTime.month(.abbreviated).day())
+        XCTAssertTrue(ChangePrescriptionModel.confirmationMessage(plan).contains("Skipped 1: \(day), edited by you"))
+    }
+
+    func test_changePrescription_includeIt_changesTheEditedSessionToo() throws {
+        let m = try make()
+        let plan = change(m.block, includeEdited: true)
+        XCTAssertEqual(plan.targets.count, 3)
+        XCTAssertEqual(try SessionItemEditService.applyChange(plan, in: m.ctx).sessionsChanged, 3)
+        XCTAssertEqual(m.later[0].items[0].repMin, 10)
+        XCTAssertEqual(m.later[0].items[0].plannedLoadsBySet, [135, 135, 135], "the hand-set load stays")
+        XCTAssertTrue(m.later[0].items[0].planEdited, "and so does its protection from carry-forward")
+    }
+
+    func test_changePrescription_aStartedEditedSession_isNotOfferedForInclusion() throws {
+        let m = try make()
+        m.later[0].items[0].actualReps = [8, 0, 0]
+        XCTAssertEqual(change(m.block).editedSkipped, 0)
+        XCTAssertEqual(change(m.block, includeEdited: true).targets.count, 2)
+    }
+
+    func test_applyForward_namesTheEditedSession_andIncludeItChangesIt() throws {
+        let m = try make()
+        m.source.items[0].repMin = 10; m.source.items[0].repMax = 12
+        let skips = ProgramPlanPropagationService.skips(from: m.source, in: m.ctx, now: at(12, 18, 18))
+        XCTAssertEqual(skips.map(\.reason), [SkippedSessions.editedByYou])
+        XCTAssertEqual(skips.map(\.date), [m.later[0].date])
+
+        ProgramPlanPropagationService.applyPlanEditsForward(from: m.source, in: m.ctx, now: at(12, 18, 18))
+        XCTAssertEqual(m.later.map { $0.items[0].repMin }, [6, 10], "control: left as it is")
+        ProgramPlanPropagationService.applyPlanEditsForward(from: m.source, in: m.ctx, includeEdited: true, now: at(12, 18, 18))
+        XCTAssertEqual(m.later.map { $0.items[0].repMin }, [10, 10])
+    }
+
+    func test_otherReasons_areNamed_oneLineEach_theEditedOnesFirst() {
+        let day = { self.at(12, $0).formatted(.dateTime.month(.abbreviated).day()) }
+        XCTAssertEqual(SkippedSessions.lines([(at(12, 20), "deload week"), (at(12, 27), "edited by you"), (at(12, 13), "edited by you")]),
+                       ["Skipped 2: \(day(13)), \(day(27)), edited by you", "Skipped 1: \(day(20)), deload week"])
+    }
+}

@@ -23,9 +23,13 @@ struct ProgramDayDetailView: View {
     @State private var pendingDelete: PendingDelete?
     @State private var pendingPropagation: ProgramPlanPropagationService.Preview?
     @State private var pendingBlockApply: ProgramPlanPropagationService.Preview?
+    /// What the pending propagation leaves out, named in its alert.
+    @State private var pendingSkips: [(date: Date, reason: String)] = []
+    private var editedSkips: Int { pendingSkips.filter { $0.reason == SkippedSessions.editedByYou }.count }
     @State private var pendingRename: DayLabelRename.Plan?
     /// The last removal, restorable for a few seconds.
     @State private var undoDelete: UndoDelete?
+    @StateObject private var seedGuard = SeedBackupGuard()
     /// The last multi-session prescription change, restorable for 10 seconds.
     @State private var undoChange: UndoChange?
 
@@ -164,11 +168,15 @@ struct ProgramDayDetailView: View {
         } message: {
             Text(pendingRename.map(Self.renameMessage) ?? "")
         }
+        .seedBackupGuard(seedGuard)
         .alert("Apply to future sessions?", isPresented: Binding(get: { pendingPropagation != nil }, set: { if !$0 { pendingPropagation = nil } })) {
             Button("Apply") { confirmPropagation() }
+            if editedSkips > 0 {
+                Button(editedSkips == 1 ? SkippedSessions.include : SkippedSessions.includeSeveral) { confirmPropagation(includeEdited: true) }
+            }
             Button("Not now", role: .cancel) { pendingPropagation = nil }
         } message: {
-            Text(Self.propagationMessage(pendingPropagation))
+            Text(Self.propagationMessage(pendingPropagation, skips: pendingSkips))
         }
         .alert("Plan Update", isPresented: $showFeedbackAlert) {
             Button("OK", role: .cancel) { }
@@ -360,6 +368,15 @@ struct ProgramDayDetailView: View {
 
     // MARK: - Propagation (always confirmed)
 
+    static func propagationMessage(_ p: ProgramPlanPropagationService.Preview?, skips: [(date: Date, reason: String)]) -> String {
+        guard let p else { return "" }
+        guard !skips.isEmpty else { return propagationMessage(p) }
+        let text = "\(p.sessionsToChange) future planned session\(p.sessionsToChange == 1 ? "" : "s") of this day type in this block will change."
+        let edited = skips.contains { $0.reason == SkippedSessions.editedByYou }
+        return ([text] + SkippedSessions.lines(skips)
+            + (edited ? ["On a session edited by you, only the exercises you edited are left as they are."] : [])).joined(separator: "\n")
+    }
+
     static func propagationMessage(_ p: ProgramPlanPropagationService.Preview?) -> String {
         guard let p else { return "" }
         var text = "\(p.sessionsToChange) future planned session\(p.sessionsToChange == 1 ? "" : "s") of this day type in this block will change."
@@ -373,13 +390,14 @@ struct ProgramDayDetailView: View {
     private func requestPropagation() {
         let preview = ProgramPlanPropagationService.preview(from: session, in: modelContext)
         guard preview.sessionsToChange > 0 else { return }
+        pendingSkips = ProgramPlanPropagationService.skips(from: session, in: modelContext)
         pendingPropagation = preview
     }
 
-    private func confirmPropagation() {
+    private func confirmPropagation(includeEdited: Bool = false) {
         pendingPropagation = nil
-        ProgramPlanPropagationService.applyPlanEditsForward(from: session, in: modelContext)
-        do { try modelContext.save() } catch { print("⚠️ Failed to apply plan to future sessions: \(error)") }
+        ProgramPlanPropagationService.applyForwardAfterBackup(from: session, includeEdited: includeEdited, in: modelContext,
+                                                              backupGuard: seedGuard)
     }
 
     // MARK: - Removing items (confirmed, with undo)

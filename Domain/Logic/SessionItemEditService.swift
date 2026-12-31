@@ -263,6 +263,7 @@ enum SessionItemEditService {
 
             item.exerciseId = plan.toExerciseId
             item.exerciseNameSnapshot = toName
+            item.replacedExerciseId = nil      // the plan has the new lift now: nothing is swapped out
             item.setDrafts = nil      // typed for the old lift
 
             let sets = max(0, item.targetSets)
@@ -414,6 +415,7 @@ enum SessionItemEditService {
             item.keepPlannedRows(loads: plannedLoads, reps: plannedReps, rirs: plannedRIRs, past: targetSets + tops)
         }
 
+        let replacedExerciseId: String?
         init(_ i: SessionItem) {
             item = i
             prescribedSets = i.prescribedSets
@@ -423,7 +425,7 @@ enum SessionItemEditService {
             rirMin = i.targetRIRMin; rirMax = i.targetRIRMax
             plannedReps = i.plannedRepsBySet; plannedRIRs = i.plannedRIRsBySet
             order = i.order; waveRaw = i.waveRaw; priorityRaw = i.priorityRaw; intensifierRaw = i.intensifierRaw
-            exerciseId = i.exerciseId; name = i.exerciseNameSnapshot
+            exerciseId = i.exerciseId; name = i.exerciseNameSnapshot; replacedExerciseId = i.replacedExerciseId
             suggestedLoad = i.suggestedLoad; plannedLoads = i.plannedLoadsBySet
             actualLoads = i.actualLoads; actualReps = i.actualReps; actualRIRs = i.actualRIRs
             restPauseFlags = i.usedRestPauseFlags; restPausePatterns = i.restPausePatternsBySet
@@ -436,7 +438,7 @@ enum SessionItemEditService {
         }
 
         func restore() {
-            item.exerciseId = exerciseId; item.exerciseNameSnapshot = name
+            item.exerciseId = exerciseId; item.exerciseNameSnapshot = name; item.replacedExerciseId = replacedExerciseId
             item.suggestedLoad = suggestedLoad; item.plannedLoadsBySet = plannedLoads
             item.actualLoads = actualLoads; item.actualReps = actualReps; item.actualRIRs = actualRIRs
             item.usedRestPauseFlags = restPauseFlags; item.restPausePatternsBySet = restPausePatterns
@@ -720,6 +722,9 @@ extension SessionItemEditService {
         let targets: [PrescriptionTarget]
         let refusals: [Refusal]
 
+        /// "Include it" was chosen: hand-edited sessions are changed like the others.
+        var includeEdited = false
+
         var isApplicable: Bool { !targets.isEmpty }
         /// Sessions skipped because the lifter edited their plan by hand.
         var editedSkipped: Int { refusals.filter { $0.reason == .planEdited }.count }
@@ -752,6 +757,7 @@ extension SessionItemEditService {
         includeDeload: Bool = false,
         scope: ReplaceScope = .allRemaining,
         change: PrescriptionChange,
+        includeEdited: Bool = false,
         now: Date = Date()
     ) -> ChangePlan {
         let exercise = ExerciseCatalog.canonicalExerciseId(for: exerciseId)
@@ -770,13 +776,14 @@ extension SessionItemEditService {
             if key == "deload", !includeDeload, !meso.isMaintenance, !change.isNoteOnly {
                 refusals.append(Refusal(session: session, reason: .deload)); continue
             }
-            // A hand-edited plan is the lifter's: "all remaining" leaves it and says so (this-session is an explicit edit).
-            // A note is not part of the plan the lifter edited: a change that carries ONLY a note still reaches it.
-            if case .allRemaining = scope, item.planEdited, !change.isNoteOnly {
-                refusals.append(Refusal(session: session, reason: .planEdited)); continue
-            }
+            // Safety first: a session that cannot be changed at all is never offered as "edited by you, include it".
             if let reason = safetyRefusal(meso: meso, session: session) {
                 refusals.append(Refusal(session: session, reason: reason)); continue
+            }
+            // A hand-edited plan is the lifter's: "all remaining" leaves it and says so (this-session is an explicit edit).
+            // A note is not part of the plan the lifter edited: a change that carries ONLY a note still reaches it.
+            if case .allRemaining = scope, item.planEdited, !change.isNoteOnly, !includeEdited {
+                refusals.append(Refusal(session: session, reason: .planEdited)); continue
             }
             let before = PrescriptionValues(item)
             let after = before.applying(change)
@@ -794,7 +801,7 @@ extension SessionItemEditService {
         }
         return ChangePlan(meso: meso, dayLabel: dayLabel, exerciseId: exercise, letters: normalizedLetters,
                           includeDeload: includeDeload, scope: scope, change: change, now: now,
-                          targets: targets, refusals: refusals)
+                          targets: targets, refusals: refusals, includeEdited: includeEdited)
     }
 
     /// The number of sessions a prescription change in this scope would reach, independent of any particular change:
@@ -842,7 +849,7 @@ extension SessionItemEditService {
 
         let live = planChangePrescription(
             meso: plan.meso, dayLabel: plan.dayLabel, exerciseId: plan.exerciseId, letters: plan.letters,
-            includeDeload: plan.includeDeload, scope: plan.scope, change: plan.change, now: plan.now
+            includeDeload: plan.includeDeload, scope: plan.scope, change: plan.change, includeEdited: plan.includeEdited, now: plan.now
         )
         let plannedIDs = plan.targets.map { $0.session.persistentModelID }
         let liveIDs = live.targets.map { $0.session.persistentModelID }
@@ -3332,5 +3339,94 @@ extension SessionItemEditService {
         do { try context.save() } catch { context.rollback(); throw error }
         if let url = skipRecordURL(session, in: recordDirectory) { try? FileManager.default.removeItem(at: url) }
         return true
+    }
+}
+
+// MARK: - A swap made twice running
+
+/// A lift used in place of the planned one in this session and in the one before it on the same program day: offered as the plan.
+struct RepeatedSwap: Equatable {
+    let day: String?
+    /// The planned lift and the one used instead (canonical ids).
+    let from: String
+    let to: String
+    /// The names the two cards show.
+    var fromName = ""
+    var toName = ""
+
+    static func == (a: RepeatedSwap, b: RepeatedSwap) -> Bool { a.key == b.key }
+
+    var key: String { [day ?? "", from, to].joined(separator: "|") }
+
+    /// The offers a just finished session makes, in the card order. Y is offered in place of X when:
+    /// - this session and the previous one of the day both record Y as swapped in for X (`SessionItem.replacedExerciseId`); or
+    /// - one of them has no record (sessions from before it was kept): X is then the recorded lift, or else the one the next session
+    ///   of the day has at Y's place, and is asked about only when X is in neither session and Y in no session of the day still to do.
+    /// So a reorder alone is never asked about: a lift that only moved is in the session, and in the sessions still to do.
+    static func offers(after session: Session, context: ModelContext, now: Date = Date()) -> [RepeatedSwap] {
+        guard let meso = session.meso, meso.status == .active, session.status == .completed,
+              !meso.sessions.contains(where: { $0.status == .inProgress }) else { return [] }
+        func id(_ item: SessionItem) -> String { ExerciseCatalog.canonicalExerciseId(for: item.exerciseId) }
+        func record(_ item: SessionItem) -> String? { item.replacedExerciseId.map(ExerciseCatalog.canonicalExerciseId(for:)) }
+        func ids(_ s: Session) -> Set<String> { Set(s.items.map(id)) }
+        func ended(_ s: Session) -> Date { s.completedAt ?? s.date }
+        let sameDay = meso.sessions.filter { $0 !== session && SessionDayLabelMatcher.matches($0, session) }
+        let remaining = sameDay.filter { $0.skippedAt == nil && SessionEditSafety.isSafeToModify($0) }.sorted { $0.date < $1.date }
+        guard let previous = sameDay.filter({ $0.isPerformed && ended($0) < ended(session) }).max(by: { ended($0) < ended($1) }),
+              let next = remaining.first
+        else { return [] }
+        let used = ids(session), before = ids(previous), planned = Set(remaining.flatMap { $0.items.map(id) })
+        let toDo = remaining.flatMap { $0.items.sorted { $0.order < $1.order } }
+        return session.items.sorted { $0.order < $1.order }.compactMap { item in
+            let to = id(item)
+            let earlier = previous.items.filter { id($0) == to }
+            guard !earlier.isEmpty else { return nil }
+            let here = record(item), there = Set(earlier.compactMap(record))
+            let from: String
+            if let here, there.contains(here) {
+                from = here
+            } else {
+                if here != nil && !there.isEmpty || there.count > 1 { return nil }      // two sessions that swapped out different lifts
+                guard let x = here ?? there.first ?? next.items.first(where: { $0.order == item.order }).map(id),
+                      !used.contains(x), !before.contains(x), !planned.contains(to) else { return nil }
+                from = x
+            }
+            guard from != to, let planItem = toDo.first(where: { id($0) == from }) else { return nil }
+            let offer = RepeatedSwap(day: session.dayLabel, from: from, to: to,
+                                     fromName: ExerciseCatalog.name(of: planItem), toName: ExerciseCatalog.name(of: item))
+            guard meso.declinedSwaps?.contains(offer.key) != true,
+                  offer.plan(in: meso, context: context, now: now).isApplicable else { return nil }
+            return offer
+        }
+    }
+
+    /// Replace, for every remaining session of the day.
+    func plan(in meso: MesoBlock, context: ModelContext, now: Date = Date()) -> SessionItemEditService.ReplacePlan {
+        SessionItemEditService.planReplace(meso: meso, dayLabel: day, from: from, to: to, scope: .allRemaining, context: context, now: now)
+    }
+
+    func decline(in meso: MesoBlock, context: ModelContext) throws {
+        guard meso.declinedSwaps?.contains(key) != true else { return }
+        meso.declinedSwaps = (meso.declinedSwaps ?? []) + [key]
+        try context.save()
+    }
+}
+
+// MARK: - Naming what a change leaves out
+
+/// "Skipped 1: Jan 5, edited by you". One line per reason; only the hand-edited ones can be included.
+enum SkippedSessions {
+    static let editedByYou = "edited by you"
+    static let include = "Include it"
+    static let includeSeveral = "Include them"
+
+    static func lines(_ entries: [(date: Date, reason: String)]) -> [String] {
+        var reasons: [String] = []
+        for e in entries where !reasons.contains(e.reason) { reasons.append(e.reason) }
+        if let at = reasons.firstIndex(of: editedByYou) { reasons.insert(reasons.remove(at: at), at: 0) }
+        return reasons.map { reason in
+            let dates = entries.filter { $0.reason == reason }.map(\.date).sorted()
+            return "Skipped \(dates.count): \(dates.map { $0.formatted(.dateTime.month(.abbreviated).day()) }.joined(separator: ", ")), \(reason)"
+        }
     }
 }

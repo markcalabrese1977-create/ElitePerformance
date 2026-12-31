@@ -156,6 +156,7 @@ enum BackupSnapshotImporter {
             block.dayGaps = dto.dayGaps
             block.scheduleStyle = dto.scheduleStyle
             block.noBackToBackHalves = dto.noBackToBackHalves
+            block.declinedSwaps = dto.declinedSwaps
 
             modelContext.insert(block)
 
@@ -297,6 +298,7 @@ enum BackupSnapshotImporter {
                 item.planEdited = itemDTO.planEdited ?? false
                 // Top-set fields: absent in old backups -> nil -> an ordinary item.
                 item.setRolesBySet = itemDTO.setRolesBySet
+                item.replacedExerciseId = itemDTO.replacedExerciseId
                 item.topRepMin = itemDTO.topRepMin
                 item.topRepMax = itemDTO.topRepMax
                 item.topRIR = itemDTO.topRIR

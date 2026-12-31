@@ -65,6 +65,9 @@ final class MesoBlock {
 
     var keepsHalvesApart: Bool { noBackToBackHalves == true }
 
+    /// "Use Y from now on?" answered No: one entry per day and pair (`RepeatedSwap.key`), never asked again. nil = none.
+    var declinedSwaps: [String]? = nil
+
     /// Sessions that belong to this meso
     @Relationship(deleteRule: .cascade) var sessions: [Session] = []
 

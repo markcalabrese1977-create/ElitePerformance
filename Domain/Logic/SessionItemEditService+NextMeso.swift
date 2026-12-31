@@ -618,6 +618,7 @@ extension SessionItemEditService {
         block.scheduledDeload = old.scheduledDeload
         block.scheduleStyle = old.scheduleStyle
         block.noBackToBackHalves = old.noBackToBackHalves
+        block.declinedSwaps = old.declinedSwaps
         // The pattern it was laid out with. Without one each day type sits on one weekday all block long (verified below), so the weekdays in
         // order from the first session are the pattern.
         block.dayGaps = live.pattern

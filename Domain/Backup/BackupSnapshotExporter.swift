@@ -146,7 +146,8 @@ enum BackupSnapshotExporter {
                     scheduledDeload: block.scheduledDeload,
                     dayGaps: block.dayGaps,
                     scheduleStyle: block.scheduleStyle,
-                    noBackToBackHalves: block.noBackToBackHalves
+                    noBackToBackHalves: block.noBackToBackHalves,
+                    declinedSwaps: block.declinedSwaps
                 )
             },
             sessions: sessions.map { session in
@@ -258,7 +259,8 @@ enum BackupSnapshotExporter {
                                 prescribedSets: item.prescribedSets,
                                 loadEverWritten: item.loadEverWritten,
                                 loadSizedAt: item.loadSizedAt,
-                                sessionNote: item.sessionNote
+                                sessionNote: item.sessionNote,
+                                replacedExerciseId: item.replacedExerciseId
                             )
                         }
                 )
