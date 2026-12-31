@@ -3348,6 +3348,11 @@ struct RepeatedSwap: Equatable {
     /// The planned lift and the one used instead (canonical ids).
     let from: String
     let to: String
+    /// The names the two cards show.
+    var fromName = ""
+    var toName = ""
+
+    static func == (a: RepeatedSwap, b: RepeatedSwap) -> Bool { a.key == b.key }
 
     var key: String { [day ?? "", from, to].joined(separator: "|") }
 
@@ -3370,7 +3375,8 @@ struct RepeatedSwap: Equatable {
                   let there = next.items.first(where: { $0.order == item.order }) else { return nil }
             let from = id(there)
             guard !used.contains(from), !before.contains(from) else { return nil }
-            let offer = RepeatedSwap(day: session.dayLabel, from: from, to: to)
+            let offer = RepeatedSwap(day: session.dayLabel, from: from, to: to,
+                                     fromName: ExerciseCatalog.name(of: there), toName: ExerciseCatalog.name(of: item))
             guard meso.declinedSwaps?.contains(offer.key) != true,
                   offer.plan(in: meso, context: context, now: now).isApplicable else { return nil }
             return offer

@@ -1805,9 +1805,9 @@ enum UnfinishedText {
 enum RepeatedSwapText {
     static let yes = "Yes"
     static let no = "No"
-    static func title(_ offer: RepeatedSwap) -> String { "Use \(ExerciseCatalog.displayName(for: offer.to)) from now on?" }
+    static func title(_ offer: RepeatedSwap) -> String { "Use \(offer.toName) from now on?" }
     static func message(_ offer: RepeatedSwap, sessions: Int) -> String {
-        "The last two \(offer.day.map { "\($0) " } ?? "")sessions used it where the plan has \(ExerciseCatalog.displayName(for: offer.from)). "
+        "The last two \(offer.day.map { "\($0) " } ?? "")sessions used it where the plan has \(offer.fromName). "
             + "Yes changes \(sessions) \(sessions == 1 ? "session" : "sessions") still to do."
     }
 }

@@ -1295,6 +1295,16 @@ final class RepeatedSwapTests: SkipSessionTestCase {
         XCTAssertEqual(offers(m), [RepeatedSwap(day: "Upper A", from: bench, to: incline)])
     }
 
+    /// A lift of the lifter's own is named as its card names it, never by its id.
+    func test_theQuestion_namesTheLiftsAsTheCardsDo() throws {
+        let m = try make()
+        m.today.items[0].exerciseNameSnapshot = "My Incline Press"
+        m.later[0].items[0].exerciseNameSnapshot = "My Bench"
+        let offer = try XCTUnwrap(offers(m).first)
+        XCTAssertEqual(RepeatedSwapText.title(offer), "Use My Incline Press from now on?")
+        XCTAssertTrue(RepeatedSwapText.message(offer, sessions: 2).contains("where the plan has My Bench."))
+    }
+
     func test_usedOnce_isNotOffered() throws {
         XCTAssertTrue(offers(try make(previous: bench)).isEmpty)
     }
