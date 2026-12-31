@@ -280,3 +280,32 @@ final class ListedTwiceReplaceTests: ListedTwiceTestCase {
         XCTAssertTrue(plan.targets.first?.item === f.nextRows()[1])
     }
 }
+
+// MARK: - History shows every row
+
+@MainActor
+final class ListedTwiceHistoryTests: ListedTwiceTestCase {
+
+    private func logged(_ f: Twice) throws {
+        let vm = SessionScreenViewModel(session: f.today)
+        for set in 1...3 { log(vm, f.a, set: set, load: 135, reps: 8, f.ctx) }
+        for set in 1...3 { log(vm, f.b, set: set, load: 65, reps: 12, f.ctx) }
+        try vm.finish(using: f.ctx)
+    }
+
+    func test_theLiftsHistory_listsTheSetsOfBothRows() throws {
+        let f = try twice()
+        try logged(f)
+        let vm = SessionScreenViewModel(session: f.today)
+        let found = try XCTUnwrap(ExerciseHistorySheet.executed(of: "bench_press", named: "Bench Press", in: vm.exercises))
+        XCTAssertEqual(found.sets.map { $0.actualLoad }, [135, 135, 135, 65, 65, 65])
+    }
+
+    func test_theSessionsDetail_listsBothRows() throws {
+        let f = try twice()
+        try logged(f)
+        let items = ExerciseSessionDetailView.items(of: "bench_press", in: f.today)
+        XCTAssertEqual(items.count, 2)
+        XCTAssertTrue(items.first === f.a && items.last === f.b)
+    }
+}

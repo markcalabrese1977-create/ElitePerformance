@@ -511,6 +511,18 @@ struct ExerciseHistorySheet: View {
         return LifetimeStats(sessions: nSessions, sets: nSets, reps: nReps, bestSet: BestSetRule.best(of: rows))
     }
 
+    /// The rows of a lift on a session's screen, and the sets of all of them in screen order: a lift listed twice shows both.
+    /// Matched by id, else (a session no id matches) by name.
+    static func executed(of targetExerciseId: String, named exerciseName: String,
+                         in rows: [UISessionExercise]) -> (first: UISessionExercise, sets: [UISessionSet])? {
+        var matched = rows.filter {
+            ExerciseCatalog.resolvedExerciseId(rawId: $0.exerciseId, snapshotName: $0.name, fallbackName: $0.name) == targetExerciseId
+        }
+        if matched.isEmpty { matched = rows.filter { $0.name == exerciseName } }
+        guard let first = matched.first else { return nil }
+        return (first, matched.flatMap { row in row.sets.filter { $0.index <= max(0, row.targetSets) || ($0.actualReps ?? 0) > 0 } })
+    }
+
     private func loadHistory() {
         do {
             var descriptor = FetchDescriptor<Session>()
@@ -534,17 +546,10 @@ struct ExerciseHistorySheet: View {
                 }) else { continue }
 
                 let vm = SessionScreenViewModel(session: session)
-                let uiEx =
-                    vm.exercises.first(where: {
-                        ExerciseCatalog.resolvedExerciseId(
-                            rawId: $0.exerciseId,
-                            snapshotName: $0.name,
-                            fallbackName: $0.name
-                        ) == targetExerciseId
-                    }) ??
-                    vm.exercises.first(where: { $0.name == exerciseName })
+                let found = Self.executed(of: targetExerciseId, named: exerciseName, in: vm.exercises)
 
-                guard let uiEx else { continue }
+                guard let found else { continue }
+                let uiEx = found.first     // the label and prescription are the first row's
 
                 let waveLabel = waveDisplayName(from: uiEx.waveRaw, meso: session.meso)
                 let prescription = prescriptionLabel(
@@ -554,13 +559,12 @@ struct ExerciseHistorySheet: View {
                     rirMax: uiEx.targetRIRMax
                 )
 
-                let target = max(0, uiEx.targetSets)
                 var executedTokens: [String] = []
                 var repsTotal = 0
                 var volumeTotal: Double = 0
                 var executedSetCount = 0
 
-                for set in uiEx.sets where set.index <= target || (set.actualReps ?? 0) > 0 {
+                for set in found.sets {
                     let reps = set.actualReps ?? 0
                     guard reps > 0 else { continue }
                     let load = set.actualLoad ?? 0
