@@ -1760,6 +1760,47 @@ final class LastLineTests: XCTestCase {
         XCTAssertNil(try line(ctx, plain))
     }
 
+    // MARK: The bodyweight coach line reads the same lookup, on this program day only
+
+    private func pullUps(_ reps: Int, wave: String? = nil) -> SessionItem { item("pull_up", Array(repeating: (reps, 0.0), count: 4), wave: wave) }
+
+    private func coach(_ ctx: ModelContext, _ today: Session) throws -> String? {
+        try ctx.save()
+        return BodyweightCoachLine.message(for: today.items[0], in: today, allSessions: try ctx.fetch(FetchDescriptor<Session>()))
+    }
+
+    func test_bodyweightCoach_noLetters_comparesWithTheLastTimeOnThisDay() throws {
+        let (ctx, b) = try block()
+        session(ctx, b, "Lower B", date(12, 23), index: 1, [pullUps(8)])
+        let today = session(ctx, b, "Lower B", date(12, 31), index: 3, done: false, [pullUps(10)])
+        XCTAssertEqual(try coach(ctx, today), "40 reps, up from 32.")
+        XCTAssertEqual(SessionScreenViewModel.coachLine(for: today.items[0], in: today, context: ctx), "40 reps, up from 32.",
+                       "what the screen writes")
+    }
+
+    func test_bodyweightCoach_aLetterNeverDoneOnThisDay_comparesWithTheOtherLetter() throws {
+        let (ctx, b) = try block(nil)
+        session(ctx, b, "Lower B", date(12, 23), index: 1, [pullUps(12, wave: "b")])
+        let today = session(ctx, b, "Lower B", date(12, 31), index: 3, done: false, [pullUps(10, wave: "a")])
+        XCTAssertEqual(try coach(ctx, today), "40 reps, down from 48.")
+    }
+
+    func test_bodyweightCoach_itsOwnLetterComesFirst() throws {
+        let (ctx, b) = try block(nil)
+        session(ctx, b, "Lower B", date(12, 9), index: 1, [pullUps(10, wave: "a")])
+        session(ctx, b, "Lower B", date(12, 23), index: 2, [pullUps(12, wave: "b")])
+        let today = session(ctx, b, "Lower B", date(12, 31), index: 3, done: false, [pullUps(10, wave: "a")])
+        XCTAssertEqual(try coach(ctx, today), "40 reps, the same as last time.")
+    }
+
+    func test_bodyweightCoach_neverComparesAcrossProgramDays() throws {
+        let (ctx, b) = try block()
+        session(ctx, b, "Lower A", date(12, 29), index: 1, [pullUps(8)])
+        let today = session(ctx, b, "Lower B", date(12, 31), index: 3, done: false, [pullUps(10)])
+        XCTAssertEqual(try coach(ctx, today), "40 reps.")
+        XCTAssertEqual(try line(ctx, today), "Last (Lower A, Dec 29): 8, 8, 8, 8 reps", "the card still says where it was done")
+    }
+
     func test_neverPerformed_hasNoLine() throws {
         let (ctx, b) = try block()
         session(ctx, b, "Lower B", date(12, 23), index: 1, [item("leg_extension", four)])
