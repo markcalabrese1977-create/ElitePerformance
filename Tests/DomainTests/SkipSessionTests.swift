@@ -1362,6 +1362,49 @@ final class RepeatedSwapTests: SkipSessionTestCase {
         m.later[1].status = .inProgress
         XCTAssertTrue(offers(m).isEmpty)
     }
+
+    // MARK: The record of what a Swap replaced
+
+    func test_theSessionScreensSwap_recordsTheFirstLift_andSwappingBackClearsIt() throws {
+        let ctx = try context(), b = block(ctx)
+        let s = session(ctx, b, at(12, 18, 5), item())
+        try ctx.save()
+        pin(at(12, 18, 17))
+        let vm = SessionScreenViewModel(session: s)
+        func swap(_ id: String) throws { vm.swapExercise(at: 0, with: try XCTUnwrap(ExerciseCatalog.all.first { $0.id == id }), context: ctx) }
+        XCTAssertNil(s.items[0].replacedExerciseId)
+        try swap("incline_dumbbell_press")
+        XCTAssertEqual(s.items[0].replacedExerciseId, bench)
+        try swap("dumbbell_fly")
+        XCTAssertEqual(s.items[0].replacedExerciseId, bench, "still what the plan had")
+        try swap(bench)
+        XCTAssertNil(s.items[0].replacedExerciseId)
+    }
+
+    func test_replace_clearsTheRecord() throws {
+        let m = try make()
+        m.later[0].items[0].replacedExerciseId = "cable_fly"
+        let offer = try XCTUnwrap(offers(m).first)
+        try SessionItemEditService.apply(offer.plan(in: m.block, context: m.ctx, now: at(12, 18, 19)), in: m.ctx)
+        XCTAssertNil(m.later[0].items[0].replacedExerciseId)
+    }
+
+    func test_theRecord_isInBackupsOnlyWhenSet_andSurvivesARestore() throws {
+        let m = try make()
+        func export() throws -> URL {
+            let file = try BackupSnapshotExporter.exportFullBackupJSON(modelContext: m.ctx)
+            addTeardownBlock { try? FileManager.default.removeItem(at: file.url) }
+            return file.url
+        }
+        XCTAssertFalse(try String(contentsOf: export(), encoding: .utf8).contains("replacedExerciseId"))
+        m.today.items[0].replacedExerciseId = bench
+        try m.ctx.save()
+        let url = try export()
+        XCTAssertTrue(try String(contentsOf: url, encoding: .utf8).contains("replacedExerciseId"))
+        let other = try context()
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: url, modelContainer: other.container, applyingDeviceSideEffects: false)
+        XCTAssertEqual(try other.fetch(FetchDescriptor<SessionItem>()).compactMap(\.replacedExerciseId), [bench])
+    }
 }
 
 // MARK: - What a change leaves out

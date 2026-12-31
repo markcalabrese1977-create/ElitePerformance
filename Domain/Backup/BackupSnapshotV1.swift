@@ -307,6 +307,10 @@ nonisolated struct SessionItemBackupDTO: Codable {
 
     // Added (1.4): the per-exercise session note. Optional so OLD backups decode with nil.
     var sessionNote: String? = nil
+
+    // Added (1.4): the lift the session screen's Swap replaced on this item. Absent when unset, and in old backups; older builds
+    // ignore the key.
+    var replacedExerciseId: String? = nil
 }
 
 // MARK: - SetLog

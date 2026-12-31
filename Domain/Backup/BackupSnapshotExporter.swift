@@ -259,7 +259,8 @@ enum BackupSnapshotExporter {
                                 prescribedSets: item.prescribedSets,
                                 loadEverWritten: item.loadEverWritten,
                                 loadSizedAt: item.loadSizedAt,
-                                sessionNote: item.sessionNote
+                                sessionNote: item.sessionNote,
+                                replacedExerciseId: item.replacedExerciseId
                             )
                         }
                 )

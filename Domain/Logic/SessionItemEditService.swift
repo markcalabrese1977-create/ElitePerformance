@@ -263,6 +263,7 @@ enum SessionItemEditService {
 
             item.exerciseId = plan.toExerciseId
             item.exerciseNameSnapshot = toName
+            item.replacedExerciseId = nil      // the plan has the new lift now: nothing is swapped out
             item.setDrafts = nil      // typed for the old lift
 
             let sets = max(0, item.targetSets)
@@ -414,6 +415,7 @@ enum SessionItemEditService {
             item.keepPlannedRows(loads: plannedLoads, reps: plannedReps, rirs: plannedRIRs, past: targetSets + tops)
         }
 
+        let replacedExerciseId: String?
         init(_ i: SessionItem) {
             item = i
             prescribedSets = i.prescribedSets
@@ -423,7 +425,7 @@ enum SessionItemEditService {
             rirMin = i.targetRIRMin; rirMax = i.targetRIRMax
             plannedReps = i.plannedRepsBySet; plannedRIRs = i.plannedRIRsBySet
             order = i.order; waveRaw = i.waveRaw; priorityRaw = i.priorityRaw; intensifierRaw = i.intensifierRaw
-            exerciseId = i.exerciseId; name = i.exerciseNameSnapshot
+            exerciseId = i.exerciseId; name = i.exerciseNameSnapshot; replacedExerciseId = i.replacedExerciseId
             suggestedLoad = i.suggestedLoad; plannedLoads = i.plannedLoadsBySet
             actualLoads = i.actualLoads; actualReps = i.actualReps; actualRIRs = i.actualRIRs
             restPauseFlags = i.usedRestPauseFlags; restPausePatterns = i.restPausePatternsBySet
@@ -436,7 +438,7 @@ enum SessionItemEditService {
         }
 
         func restore() {
-            item.exerciseId = exerciseId; item.exerciseNameSnapshot = name
+            item.exerciseId = exerciseId; item.exerciseNameSnapshot = name; item.replacedExerciseId = replacedExerciseId
             item.suggestedLoad = suggestedLoad; item.plannedLoadsBySet = plannedLoads
             item.actualLoads = actualLoads; item.actualReps = actualReps; item.actualRIRs = actualRIRs
             item.usedRestPauseFlags = restPauseFlags; item.restPausePatternsBySet = restPausePatterns

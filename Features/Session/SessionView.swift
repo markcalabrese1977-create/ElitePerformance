@@ -2713,6 +2713,7 @@ final class SessionScreenViewModel: ObservableObject {
         if let item = Self.sessionItem(for: exercise, in: session) {
             let fingerprint = item.writeFingerprint()
             defer { item.stampIfChanged(since: fingerprint) }
+            item.recordSwap(to: catalogExercise.id)
             item.exerciseId = catalogExercise.id
             item.exerciseNameSnapshot = catalogExercise.name
             item.prescriptionNotes = nil

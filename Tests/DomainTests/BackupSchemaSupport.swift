@@ -235,6 +235,7 @@ enum PopulatedStoreBuilder {
             loadOverrideReasonRaw: "jointTenderness", prescribedSets: 4
         )
         item.planEdited = true
+        item.replacedExerciseId = "machine_row"
         item.loadEverWritten = true
         item.loadSizedAt = day(4)
         item.sessionNote = "felt the left shoulder here"
