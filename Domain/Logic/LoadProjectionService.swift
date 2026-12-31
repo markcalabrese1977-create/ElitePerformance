@@ -705,16 +705,25 @@ enum LastSameLetterPerformance {
         }
     }
 
-    /// What `last(for:)` found: on this program day (with the letter to name it by, nil = none), or on another day.
+    /// What `last(for:)` found.
     enum LastFound {
+        /// This block, this program day. `letter` names it on the card: the item's own, or nil for a lift with no letter.
         case thisDay(letter: String?, sets: [LastLetterPerformance.SetEntry])
+        /// The item's own letter, on the same day name in an earlier block.
+        case earlierBlock(Session, letter: String, sets: [LastLetterPerformance.SetEntry])
+        /// The item's letter has never been done: what this day of this block did instead. `letter` nil = none on it.
+        case otherLetter(own: String, letter: String?, sets: [LastLetterPerformance.SetEntry])
         case elsewhere(Session, sets: [LastLetterPerformance.SetEntry])
     }
 
     /// The one "last time" lookup, for the card's line and the bodyweight coach line: the first of these that finds anything.
-    ///  1. A week letter: the last performance on that letter and program day (`lastExposure`).
-    ///  2. The last performance on this program day, whatever its letter.
-    ///  3. Only with `otherDays`: the last performance anywhere.
+    /// A lift with a week letter:
+    ///  1. That letter, this program day, this block (`lastExposure`).
+    ///  2. That letter, the same day name in an earlier block, the most recent.
+    ///  3. Only if the letter has never been done anywhere: this program day of this block, whatever it was done as.
+    ///  4. The last performance anywhere.
+    /// A lift with no letter: this program day of this block, then anywhere.
+    /// `likeForLike` stops before 3 and 4 (before "anywhere" with no letter): nothing but the same letter and day name is compared.
     /// Nothing for a deload item or a maintenance block, and reduced sessions and deload work are never "last".
     static func last(
         for item: SessionItem,
@@ -722,7 +731,7 @@ enum LastSameLetterPerformance {
         allSessions: [Session],
         customExercises: [CustomExercise] = [],
         nearestFirst: [Session]? = nil,
-        otherDays: Bool
+        likeForLike: Bool
     ) -> LastFound? {
         let wave = letter(of: item)
         guard wave != "deload", session.meso?.isMaintenance != true else { return nil }
@@ -736,26 +745,44 @@ enum LastSameLetterPerformance {
         let canonicalId = ExerciseCatalog.canonicalExerciseId(for: item.exerciseId)
         let day = (session.dayLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let mesoID = session.meso?.persistentModelID
-        var elsewhere: LastFound?
+        var letterEverDone = false
+        var onThisDay: (letter: String, sets: [LastLetterPerformance.SetEntry])?
+        var anywhere: LastFound?
         for candidate in before where candidate.countsAsPerformance {
             let sameDay = !day.isEmpty && isSameSlot(candidate, as: session, mesoID: mesoID, day: day)
-            if !sameDay, !otherDays || elsewhere != nil { continue }
-            guard candidate.isPerformed else { continue }   // after the day test: it reads the session's items
-            let done = candidate.items.lazy
+            let sameNameEarlier = !sameDay && !day.isEmpty
+                && (candidate.dayLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines) == day
+            // The day tests come first: what follows reads the session's items.
+            if likeForLike, wave.isEmpty ? !sameDay : !sameNameEarlier { continue }
+            if wave.isEmpty, !sameDay, anywhere != nil { continue }
+            if !wave.isEmpty, !sameNameEarlier, anywhere != nil, letterEverDone { continue }
+            guard candidate.isPerformed else { continue }
+            let done = candidate.items
                 .filter { ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) == canonicalId && letter(of: $0) != "deload" }
                 .map { (letter: letter(of: $0), sets: workingSets(of: $0, isBodyweight: isBodyweight)) }
-                .first { !$0.sets.isEmpty }
-            guard let done else { continue }
-            if sameDay {
-                return .thisDay(letter: wave.isEmpty || done.letter.isEmpty ? nil : done.letter.uppercased(), sets: done.sets)
+                .filter { !$0.sets.isEmpty }
+            guard let first = done.first else { continue }
+
+            if wave.isEmpty {
+                if sameDay { return .thisDay(letter: nil, sets: first.sets) }
+            } else {
+                if let own = done.first(where: { $0.letter == wave }) {
+                    if sameNameEarlier { return .earlierBlock(candidate, letter: wave.uppercased(), sets: own.sets) }
+                    letterEverDone = true
+                }
+                if likeForLike { continue }
+                if sameDay, onThisDay == nil { onThisDay = first }
             }
-            elsewhere = .elsewhere(candidate, sets: done.sets)
+            if anywhere == nil { anywhere = .elsewhere(candidate, sets: first.sets) }
         }
-        return elsewhere
+        if !wave.isEmpty, !letterEverDone, let other = onThisDay {
+            return .otherLetter(own: wave.uppercased(), letter: other.letter.isEmpty ? nil : other.letter.uppercased(), sets: other.sets)
+        }
+        return anywhere
     }
 
-    /// The card's "Last" line for one item: "Last A: …", "Last B: …" (or "Last: …" with no letter), else
-    /// "Last (Lower A, Dec 21): …" from another day.
+    /// The card's "Last" line for one item: "Last B: …", "Last B (Dec 20): …" from an earlier block, "No B week yet. Last A: …",
+    /// else "Last (Lower A, Dec 21): …". A lift with no letter: "Last: …" or the last of those.
     static func line(
         for item: SessionItem,
         in session: Session,
@@ -765,18 +792,26 @@ enum LastSameLetterPerformance {
         nearestFirst: [Session]? = nil
     ) -> String? {
         guard let found = last(for: item, in: session, allSessions: allSessions, customExercises: customExercises,
-                               nearestFirst: nearestFirst, otherDays: true) else { return nil }
+                               nearestFirst: nearestFirst, likeForLike: false) else { return nil }
         let isBodyweight = ExerciseCatalog.isBodyweight(exerciseId: item.exerciseId, customExercises: customExercises)
         func text(_ sets: [LastLetterPerformance.SetEntry]) -> String {
             LastLetterPerformance.body(sets: sets, isBodyweight: isBodyweight, unit: unit, repSeparator: ", ")
         }
+        func day(_ other: Session) -> String {
+            let date = DateFormatter(); date.locale = Locale(identifier: "en_US_POSIX"); date.dateFormat = "MMM d"
+            return date.string(from: other.date)
+        }
+        func named(_ letter: String?) -> String { letter.map { " " + $0 } ?? "" }
         switch found {
         case .thisDay(let letter, let sets):
-            return "Last\(letter.map { " " + $0 } ?? ""): \(text(sets))"
+            return "Last\(named(letter)): \(text(sets))"
+        case .earlierBlock(let other, let letter, let sets):
+            return "Last \(letter) (\(day(other))): \(text(sets))"
+        case .otherLetter(let own, let letter, let sets):
+            return "No \(own) week yet. Last\(named(letter)): \(text(sets))"
         case .elsewhere(let other, let sets):
-            let date = DateFormatter(); date.locale = Locale(identifier: "en_US_POSIX"); date.dateFormat = "MMM d"
             let name = (other.dayLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let place = [name, date.string(from: other.date)].filter { !$0.isEmpty }.joined(separator: ", ")
+            let place = [name, day(other)].filter { !$0.isEmpty }.joined(separator: ", ")
             return "Last (\(place)): \(text(sets))"
         }
     }
@@ -1189,18 +1224,20 @@ struct SessionRecapComparison: Equatable {
 // MARK: - Bodyweight coach line (display only)
 
 /// A bodyweight lift has no load to progress, so the load coach says nothing for it (`CoachingEngine.recommend` returns nil at a
-/// suggested load of 0). Its line is about reps, against what the card's "Last" line shows from this program day (its own week
-/// letter first, else whatever letter it was done on): "30 reps, up from 24." Never compared across program days. Shown once every
-/// planned set is logged. Changes no load and no plan.
+/// suggested load of 0). Its line is about reps: "30 reps, up from 24." It compares only like with like, from the card's "Last"
+/// lookup: its own week letter on this program day, in this block or else an earlier one (with no letter, this program day of this
+/// block). Never another letter or another program day. Shown once every planned set is logged. Changes no load and no plan.
 enum BodyweightCoachLine {
     static func message(for item: SessionItem, in session: Session, allSessions: [Session], customExercises: [CustomExercise] = []) -> String? {
         guard ExerciseCatalog.isBodyweight(exerciseId: item.exerciseId, customExercises: customExercises) else { return nil }
         let today = LastSameLetterPerformance.workingSets(of: item, isBodyweight: true)
         guard !today.isEmpty, today.count >= max(1, item.targetSets) else { return nil }
         let total = today.reduce(0) { $0 + $1.reps }
-        guard case .thisDay(_, let sets)? = LastSameLetterPerformance.last(
-            for: item, in: session, allSessions: allSessions, customExercises: customExercises, otherDays: false) else {
-            return "\(total) reps."
+        let sets: [LastLetterPerformance.SetEntry]
+        switch LastSameLetterPerformance.last(for: item, in: session, allSessions: allSessions, customExercises: customExercises,
+                                              likeForLike: true) {
+        case .thisDay(_, let done), .earlierBlock(_, _, let done): sets = done
+        default: return "\(total) reps."
         }
         let before = sets.reduce(0) { $0 + $1.reps }
         if total > before { return "\(total) reps, up from \(before)." }
