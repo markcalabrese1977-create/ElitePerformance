@@ -64,7 +64,7 @@ struct AnalyticsView: View {
     /// they are computed from has changed.
     static func current(in context: ModelContext, unit: LoadUnit, mesoCutoff: Date) -> AnalyticsData {
         _ = ExerciseCatalog.all      // notices a change to the custom exercises, which `mergeCount` then shows
-        let key = AnalyticsCache.Key(generation: DataChanges.shared.generation, unit: unit, mesoCutoff: mesoCutoff,
+        let key = AnalyticsCache.Key(generation: DataChanges.shared.generation(of: context.container), unit: unit, mesoCutoff: mesoCutoff,
                                      day: Calendar.current.startOfDay(for: Date()), catalog: ExerciseCatalog.mergeCount)
         return AnalyticsCache.value(for: context.container, key: key) {
             RecomputeCounter.count("analytics", context)
