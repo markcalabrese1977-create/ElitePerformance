@@ -315,9 +315,15 @@ struct CoachingEngine {
 
     /// The two latest performed sessions other than `session`, up to its date: all of the history the mark can read.
     static func performedBefore(_ session: Session, in allSessions: [Session]) -> [Session] {
-        Array(allSessions
-            .filter { $0 !== session && $0.hasLoggedSet && $0.isPerformed && $0.countsAsPerformance && $0.date <= session.date }
-            .sorted { $0.date > $1.date }.prefix(2))
+        // Newest first, then tested one at a time: a session's items are read only until two qualify.
+        let upTo = session.date
+        var out: [Session] = []
+        for s in allSessions.filter({ $0 !== session && $0.date <= upTo }).sorted(by: { $0.date > $1.date })
+        where s.countsAsPerformance && s.isPerformed {
+            out.append(s)
+            if out.count == 2 { break }
+        }
+        return out
     }
 
     /// The same mark from `performedBefore`, reading `session` as it stands now.

@@ -197,6 +197,7 @@ enum PlaceholderRefresh {
             if let only, !target.items.contains(where: { $0 === only }) { continue }
             guard let meso = target.meso, meso.status == .active, !meso.isMaintenance else { continue }
             let weekLogged = deloadWeekHasLoggedSet(target, meso: meso, in: all)
+            var ahead: [Session]?          // the sessions before this one, ordered once for all its items
             for item in target.items where only == nil || item === only {
                 if let change = scheduledDeloadChange(item, in: target, weekLogged: weekLogged, sessions: all, ctx: ctx, now: now) {
                     changes.append(change)
@@ -225,7 +226,9 @@ enum PlaceholderRefresh {
                 func sameSlot(_ i: SessionItem) -> Bool {
                     ExerciseCatalog.canonicalExerciseId(for: i.exerciseId) == canonical && (letter.isEmpty ? letterKey(i) != "deload" : letterKey(i) == letter)
                 }
-                let predecessor = ProgramOrder.sessions(before: target, in: all).last { s in
+                let before = ahead ?? ProgramOrder.sessions(before: target, in: all)
+                ahead = before
+                let predecessor = before.last { s in
                     s.meso?.persistentModelID == meso.persistentModelID
                         && SessionDayLabelMatcher.matches(s.dayLabel, target.dayLabel)
                         && s.items.contains(where: sameSlot)

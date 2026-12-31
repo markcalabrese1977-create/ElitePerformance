@@ -143,6 +143,143 @@ final class CoachInputsTests: XCTestCase {
     }
 }
 
+// MARK: - How much history a lookup reads
+
+/// The lookups that keep a few sessions out of the whole history read no more of it than they need, and find what reading it all finds.
+@MainActor
+final class HistoryReadingTests: XCTestCase {
+    private var keep: [ModelContainer] = []
+    private var sandbox: DefaultsSandbox!
+
+    override func setUp() async throws { sandbox = DefaultsSandbox(); EffortTracking.mode = .detailed }
+    override func tearDown() async throws { sandbox.restore() }
+
+    private func day(_ n: Int) -> Date { Calendar.current.date(byAdding: .day, value: n, to: Calendar.current.startOfDay(for: Date()))! }
+    private let days = [["bench_press", "barbell_curl"], ["lat_pulldown", "back_squat"], ["overhead_press", "barbell_row"]]
+
+    /// Sixty completed sessions of a three-day rotation, then today's and four planned ones.
+    private func world() throws -> (ModelContext, Session, [Session]) {
+        let c = try ModelContainer(for: AppSchema.makeSchema(), configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none))
+        keep.append(c)
+        let ctx = c.mainContext
+        let block = MesoBlock(name: "Synthetic", startDate: day(-80), status: .active)
+        ctx.insert(block)
+        for n in 0..<65 {
+            let done = n < 60
+            let items = days[n % 3].enumerated().map { order, id -> SessionItem in
+                let i = SessionItem(order: order + 1, exerciseId: id, targetReps: 8, targetSets: 3, targetRIR: 2, suggestedLoad: 100, repMin: 6, repMax: 10)
+                i.plannedRepsBySet = [8, 8, 8]; i.plannedLoadsBySet = [100, 100, 100]; i.plannedRIRsBySet = [2, 2, 2]
+                i.waveRaw = "a"
+                if done { i.actualReps = [8, 8, 8]; i.actualLoads = [100, 100, 100]; i.actualRIRs = [2, 2, 2]; i.isCompleted = true }
+                return i
+            }
+            let s = Session(date: day(n - 60), status: done ? .completed : .planned, weekIndex: n / 3 + 1, dayLabel: "Day \(n % 3 + 1)", items: items)
+            s.meso = block; s.programIndex = n + 1
+            ctx.insert(s)
+        }
+        try ctx.save()
+        let all = try ctx.fetch(FetchDescriptor<Session>(sortBy: [SortDescriptor(\Session.date)]))
+        return (ctx, all[60], all)
+    }
+
+#if DEBUG       // the counter it reads is in debug builds only
+    func test_theTwoLatestPerformedSessions_areFoundWithoutReadingTheRest() throws {
+        let (ctx, today, all) = try world()
+        all[59].isReduced = true                                    // the newest counts for nothing,
+        for i in all[58].items { i.actualReps = [] }                // the one before has nothing logged,
+        all[56].date = all[57].date                                 // and two share a moment
+        try ctx.save()
+        let everyOne = Array(all.filter { $0 !== today && $0.isPerformed && $0.countsAsPerformance && $0.date <= today.date }
+            .sorted { $0.date > $1.date }.prefix(2))
+
+        WorkCounter.loggedSetReads = 0
+        let found = CoachingEngine.performedBefore(today, in: all)
+        XCTAssertLessThanOrEqual(WorkCounter.loggedSetReads, 3, "the two that qualify and the empty one before them")
+        XCTAssertEqual(found.map(\.persistentModelID), everyOne.map(\.persistentModelID))
+    }
+#endif
+
+#if DEBUG       // the counter it reads is in debug builds only
+    func test_theLastLetterCaptions_readOnlyTheSameDaysSessions() throws {
+        let (_, today, all) = try world()
+        let sameDay = all.filter { $0.dayLabel == today.dayLabel && $0.date < today.date }.count
+        WorkCounter.loggedSetReads = 0
+        let captions = LastSameLetterPerformance.captions(for: today, allSessions: all)
+        XCTAssertLessThanOrEqual(WorkCounter.loggedSetReads, sameDay * today.items.count)
+        XCTAssertEqual(captions.count, today.items.count)
+    }
+#endif
+
+#if DEBUG       // the counter it reads is in debug builds only
+    func test_theFillInPass_ordersTheSessionsBeforeEachTargetOnce() throws {
+        let (_, _, all) = try world()
+        let ahead = all.filter { $0.status == .planned }
+        XCTAssertGreaterThan(ahead.map(\.items.count).reduce(0, +), ahead.count, "several items a session")
+        WorkCounter.orderingsBefore = 0
+        _ = PlaceholderRefresh.plan(sessions: all, ctx: PlaceholderRefresh.Context(profile: nil, customExercises: [], policy: .shipped))
+        XCTAssertEqual(WorkCounter.orderingsBefore, ahead.count)
+    }
+#endif
+
+#if DEBUG       // the counter it reads is in debug builds only
+    func test_carryForward_readsTheItemsForItsLiftsOnce() throws {
+        let (ctx, today, _) = try world()
+        for i in today.items { i.actualReps = [8, 8, 8]; i.actualLoads = [100, 100, 100]; i.actualRIRs = [2, 2, 2] }
+        today.status = .completed
+        try ctx.save()
+        WorkCounter.liftIndexings = 0
+        PlanMemoryEngine(context: ctx).carryForwardPlans(from: today)
+        XCTAssertEqual(WorkCounter.liftIndexings, 1)
+    }
+#endif
+
+    /// Sessions dated ahead are in the index too: the projection and the count leave them out themselves.
+    func test_oneLiftsSessions_giveWhatEverySessionGives() throws {
+        let (ctx, _, all) = try world()
+        for (n, s) in all.prefix(60).enumerated() {      // loads rise, so a session left out changes the answer
+            for i in s.items { i.actualLoads = Array(repeating: Double(100 + 5 * n), count: 3); if n % 7 == 0 { i.actualReps = [8, 8, 3] } }
+        }
+        try ctx.save()
+        let lifts = LoadProjectionService.LiftSessions(all)
+        let active = LoadProjectionService.activeMesoSessionIDs(from: ctx)
+        let now = Date()
+        for lift in days.flatMap({ $0 }) {
+            XCTAssertLessThan(lifts.holding(lift).count, all.count)
+            func project(_ sessions: [Session]) -> String {
+                String(describing: LoadProjectionService.project(exerciseId: lift, targetReps: 8, targetRIR: 2, repMin: 6, repMax: 10, currentWaveRaw: "a",
+                                                                 allSessions: sessions, activeMesoSessionIDs: active, referenceDate: now))
+            }
+            XCTAssertEqual(project(lifts.holding(lift)), project(all), lift)
+            XCTAssertEqual(LoadProjectionService.consecutiveCleanCount(exerciseId: lift, waveRaw: "a", repMin: 6, allSessions: lifts.holding(lift)),
+                           LoadProjectionService.consecutiveCleanCount(exerciseId: lift, waveRaw: "a", repMin: 6, allSessions: all), lift)
+        }
+    }
+
+    /// The prefetch changes how the items are loaded and nothing about what is fetched.
+    func test_everySessionWithItems_asksForTheItems_andFetchesWhatThePlainFetchDoes() throws {
+        let (ctx, _, _) = try world()
+        let order = [SortDescriptor(\Session.date, order: .forward)]
+        XCTAssertEqual(Session.everyWithItems(sortBy: order).relationshipKeyPathsForPrefetching, [\Session.items])
+        let plain = try ctx.fetch(FetchDescriptor<Session>(sortBy: order))
+        let with = try ctx.fetch(Session.everyWithItems(sortBy: order))
+        XCTAssertEqual(with.map(\.persistentModelID), plain.map(\.persistentModelID))
+        XCTAssertEqual(with.map(\.items.count), plain.map(\.items.count))
+    }
+
+#if DEBUG       // the counter it reads is in debug builds only
+    /// The recap's "vs last time" looks at every session, so the day and the block come before the items.
+    func test_theRecapsLastSession_readsOnlyTheSameDaysSessions() throws {
+        let (_, today, all) = try world()
+        let sameDay = all.filter { $0.dayLabel == today.dayLabel && $0.date < today.date }.count
+        WorkCounter.loggedSetReads = 0
+        XCTAssertNotNil(LastSameLetterPerformance.lastSession(for: today, allSessions: all))
+        XCTAssertLessThanOrEqual(WorkCounter.loggedSetReads, sameDay * today.items.count)
+    }
+#endif
+
+    // MARK: end of history-reading tests
+}
+
 // MARK: - Analytics list order
 
 @MainActor

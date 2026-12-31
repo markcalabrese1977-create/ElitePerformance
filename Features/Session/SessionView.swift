@@ -1749,7 +1749,7 @@ final class CoachHistory {
         forgetAfterAnotherSave()
         if let all, all.allSatisfy(\.isLive) { return all }
         fetches += 1
-        let fetched = (try? context.fetch(FetchDescriptor<Session>())) ?? []
+        let fetched = (try? context.fetch(Session.everyWithItems())) ?? []
         all = fetched
         perLift = nil
         return fetched

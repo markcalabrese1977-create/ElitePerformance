@@ -53,6 +53,9 @@ enum ProgramOrder {
     /// Fixed days, or an added target: the sessions dated before it. Followed in program order: the block's program sessions ahead of it in
     /// the program, whatever their dates, with each added session dated before the target put in by its date.
     static func sessions(before target: Session, in sessions: [Session]) -> [Session] {
+#if DEBUG
+        WorkCounter.orderingsBefore += 1
+#endif
         let byDate = sessions.filter { $0.date < target.date }
         guard applies(to: target) else { return byDate }
 
