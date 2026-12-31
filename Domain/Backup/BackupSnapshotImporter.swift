@@ -156,6 +156,7 @@ enum BackupSnapshotImporter {
             block.dayGaps = dto.dayGaps
             block.scheduleStyle = dto.scheduleStyle
             block.noBackToBackHalves = dto.noBackToBackHalves
+            block.declinedSwaps = dto.declinedSwaps
 
             modelContext.insert(block)
 

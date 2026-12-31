@@ -3334,3 +3334,52 @@ extension SessionItemEditService {
         return true
     }
 }
+
+// MARK: - A swap made twice running
+
+/// A lift used in place of the planned one in this session and in the one before it on the same program day: offered as the plan.
+struct RepeatedSwap: Equatable {
+    let day: String?
+    /// The planned lift and the one used instead (canonical ids).
+    let from: String
+    let to: String
+
+    var key: String { [day ?? "", from, to].joined(separator: "|") }
+
+    /// The offers a just finished session makes, in the card order. "Where the plan has X" is the next session of the day still to
+    /// do, at the same place in the order: a swap keeps the place, and stores nothing about the lift it replaced.
+    static func offers(after session: Session, context: ModelContext, now: Date = Date()) -> [RepeatedSwap] {
+        guard let meso = session.meso, meso.status == .active, session.status == .completed,
+              !meso.sessions.contains(where: { $0.status == .inProgress }) else { return [] }
+        func id(_ item: SessionItem) -> String { ExerciseCatalog.canonicalExerciseId(for: item.exerciseId) }
+        func ids(_ s: Session) -> Set<String> { Set(s.items.map(id)) }
+        func ended(_ s: Session) -> Date { s.completedAt ?? s.date }
+        let sameDay = meso.sessions.filter { $0 !== session && SessionDayLabelMatcher.matches($0, session) }
+        guard let previous = sameDay.filter({ $0.isPerformed && ended($0) < ended(session) }).max(by: { ended($0) < ended($1) }),
+              let next = sameDay.filter({ $0.skippedAt == nil && SessionEditSafety.isSafeToModify($0) }).min(by: { $0.date < $1.date })
+        else { return [] }
+        let used = ids(session), before = ids(previous), planned = ids(next)
+        return session.items.sorted { $0.order < $1.order }.compactMap { item in
+            let to = id(item)
+            guard before.contains(to), !planned.contains(to),
+                  let there = next.items.first(where: { $0.order == item.order }) else { return nil }
+            let from = id(there)
+            guard !used.contains(from), !before.contains(from) else { return nil }
+            let offer = RepeatedSwap(day: session.dayLabel, from: from, to: to)
+            guard meso.declinedSwaps?.contains(offer.key) != true,
+                  offer.plan(in: meso, context: context, now: now).isApplicable else { return nil }
+            return offer
+        }
+    }
+
+    /// Replace, for every remaining session of the day.
+    func plan(in meso: MesoBlock, context: ModelContext, now: Date = Date()) -> SessionItemEditService.ReplacePlan {
+        SessionItemEditService.planReplace(meso: meso, dayLabel: day, from: from, to: to, scope: .allRemaining, context: context, now: now)
+    }
+
+    func decline(in meso: MesoBlock, context: ModelContext) throws {
+        guard meso.declinedSwaps?.contains(key) != true else { return }
+        meso.declinedSwaps = (meso.declinedSwaps ?? []) + [key]
+        try context.save()
+    }
+}

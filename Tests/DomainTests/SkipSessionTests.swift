@@ -1264,3 +1264,71 @@ final class UnfinishedSessionTests: SkipSessionTestCase {
         XCTAssertEqual(try SessionItemEditService.apply(plan(), in: ctx).sessionsChanged, 1)
     }
 }
+
+// MARK: - A swap made twice running
+
+/// Three "Upper A" sessions a week apart plan bench press: the first two were done with the incline dumbbell press instead.
+@MainActor
+final class RepeatedSwapTests: SkipSessionTestCase {
+    private let bench = "bench_press", incline = "incline_db_press"
+
+    private func make(previous: String? = nil) throws -> (ctx: ModelContext, block: MesoBlock, today: Session, later: [Session]) {
+        let ctx = try context(), b = block(ctx)
+        let before = session(ctx, b, at(12, 11, 5), item(id: previous ?? incline), status: .completed)
+        done(before.items[0], reps: 8)
+        before.completedAt = at(12, 11, 18)
+        let today = session(ctx, b, at(12, 18, 5), week: 2, item(id: incline), status: .completed)
+        done(today.items[0], reps: 8)
+        today.completedAt = at(12, 18, 18)
+        let later = [at(12, 25, 5), at(12, 32, 5)].enumerated().map { session(ctx, b, $1, week: 3 + $0, item(id: bench)) }
+        try ctx.save()
+        pin(at(12, 18, 19))
+        return (ctx, b, today, later)
+    }
+
+    private func offers(_ m: (ctx: ModelContext, block: MesoBlock, today: Session, later: [Session])) -> [RepeatedSwap] {
+        RepeatedSwap.offers(after: m.today, context: m.ctx, now: at(12, 18, 19))
+    }
+
+    func test_usedTwiceRunning_isOffered() throws {
+        let m = try make()
+        XCTAssertEqual(offers(m), [RepeatedSwap(day: "Upper A", from: bench, to: incline)])
+    }
+
+    func test_usedOnce_isNotOffered() throws {
+        XCTAssertTrue(offers(try make(previous: bench)).isEmpty)
+    }
+
+    func test_yes_replacesInEveryRemainingSessionOfTheDay() throws {
+        let m = try make()
+        let offer = try XCTUnwrap(offers(m).first)
+        XCTAssertEqual(try SessionItemEditService.apply(offer.plan(in: m.block, context: m.ctx, now: at(12, 18, 19)), in: m.ctx).sessionsChanged, 2)
+        XCTAssertEqual(m.later.map { $0.items[0].exerciseId }, [incline, incline])
+        XCTAssertTrue(offers(m).isEmpty, "the plan has it now")
+    }
+
+    func test_no_isRemembered_forThatPairOnThatDay() throws {
+        let m = try make()
+        let offer = try XCTUnwrap(offers(m).first)
+        try offer.decline(in: m.block, context: m.ctx)
+        XCTAssertTrue(offers(m).isEmpty)
+        XCTAssertEqual(m.later.map { $0.items[0].exerciseId }, [bench, bench])
+        XCTAssertEqual(m.block.declinedSwaps, ["Upper A|bench_press|incline_db_press"])
+    }
+
+    func test_no_survivesABackupAndRestore() throws {
+        let m = try make()
+        try XCTUnwrap(offers(m).first).decline(in: m.block, context: m.ctx)
+        let file = try BackupSnapshotExporter.exportFullBackupJSON(modelContext: m.ctx)
+        addTeardownBlock { try? FileManager.default.removeItem(at: file.url) }
+        let other = try context()
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: file.url, modelContainer: other.container, applyingDeviceSideEffects: false)
+        XCTAssertEqual(try other.fetch(FetchDescriptor<MesoBlock>()).first?.declinedSwaps, ["Upper A|bench_press|incline_db_press"])
+    }
+
+    func test_anotherSessionInProgress_nothingIsAsked() throws {
+        let m = try make()
+        m.later[1].status = .inProgress
+        XCTAssertTrue(offers(m).isEmpty)
+    }
+}

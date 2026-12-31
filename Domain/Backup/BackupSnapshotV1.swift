@@ -157,6 +157,8 @@ nonisolated struct MesoBlockBackupDTO: Codable {
     var scheduleStyle: String? = nil
     /// Added (no same body half on back-to-back days). nil in old backups and when off.
     var noBackToBackHalves: Bool? = nil
+    /// Added (repeated swap answered No). nil in old backups and when none.
+    var declinedSwaps: [String]? = nil
 }
 
 // MARK: - Session
