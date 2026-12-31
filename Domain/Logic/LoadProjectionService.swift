@@ -575,8 +575,21 @@ enum LastSameLetterPerformance {
             && candidate.countsAsPerformance
             && candidate.persistentModelID != session.persistentModelID
             && candidate.date < session.date
-            && (candidate.dayLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines) == day
+            && isSameSlot(candidate, as: session, mesoID: mesoID, day: day)
+    }
+
+    private static func isSameSlot(_ candidate: Session, as session: Session, mesoID: PersistentIdentifier?, day: String) -> Bool {
+        (candidate.dayLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines) == day
             && (candidate.meso?.persistentModelID == mesoID || (session.addedName == day && candidate.addedName == day))
+    }
+
+    /// Every session that can come before `session`, the nearest first. Fixed days: by date. A Flexible block: by program order.
+    private static func earlier(than session: Session, in allSessions: [Session]) -> [Session] {
+        ProgramOrder.sources(before: session, in: allSessions).filter { $0.persistentModelID != session.persistentModelID }
+    }
+
+    private static func letter(of item: SessionItem) -> String {
+        (item.waveRaw ?? "").trimmingCharacters(in: .whitespaces).lowercased()
     }
 
     /// The wave letter a session is "in": the first non-deload letter on its items (what the Today header shows). Nil = waveless.
@@ -628,7 +641,8 @@ enum LastSameLetterPerformance {
         for item: SessionItem,
         in session: Session,
         allSessions: [Session],
-        customExercises: [CustomExercise] = []
+        customExercises: [CustomExercise] = [],
+        nearestFirst: [Session]? = nil
     ) -> (session: Session, item: SessionItem, wave: String, sets: [LastLetterPerformance.SetEntry])? {
         guard let wave = item.waveRaw?.trimmingCharacters(in: .whitespaces).lowercased(),
               !wave.isEmpty, wave != "deload" else { return nil }
@@ -639,24 +653,20 @@ enum LastSameLetterPerformance {
         let canonicalId = ExerciseCatalog.canonicalExerciseId(for: item.exerciseId)
         let isBodyweight = ExerciseCatalog.isBodyweight(exerciseId: item.exerciseId, customExercises: customExercises)
 
-        var best: (session: Session, item: SessionItem, sets: [LastLetterPerformance.SetEntry])?
-        for candidate in allSessions {
-            guard isEarlierCompletedSameSlot(candidate, of: session, mesoID: mesoID, day: day) else { continue }
-            if let b = best, b.session.date >= candidate.date { continue }
-
+        for candidate in nearestFirst ?? earlier(than: session, in: allSessions) {
+            guard isSameSlot(candidate, as: session, mesoID: mesoID, day: day),
+                  candidate.countsAsPerformance, candidate.isPerformed else { continue }
             // The MATCHED item's own wave decides — never the session's first item.
             for candidateItem in candidate.items {
                 guard ExerciseCatalog.canonicalExerciseId(for: candidateItem.exerciseId) == canonicalId,
-                      candidateItem.waveRaw?.trimmingCharacters(in: .whitespaces).lowercased() == wave
+                      letter(of: candidateItem) == wave
                 else { continue }
                 let sets = workingSets(of: candidateItem, isBodyweight: isBodyweight)
                 guard !sets.isEmpty else { continue }
-                best = (candidate, candidateItem, sets)
-                break
+                return (candidate, candidateItem, wave, sets)
             }
         }
-        guard let best else { return nil }
-        return (best.session, best.item, wave, best.sets)
+        return nil
     }
 
 
@@ -671,6 +681,57 @@ enum LastSameLetterPerformance {
         }
     }
 
+    /// The card's "Last" line for one item: the one rule for every block, the first of these that finds anything.
+    ///  1. A week letter: the last performance on that letter and program day, "Last A: …" (`lastExposure`).
+    ///  2. The last performance on this program day: "Last B: …" with the letter it was done on for a lettered lift, "Last: …"
+    ///     for a lift with no letter (or where the earlier one had none).
+    ///  3. The last performance anywhere, with its day and date: "Last (Lower A, Dec 21): …".
+    /// A deload item and a maintenance block have no line, and reduced sessions and deload work are never "last".
+    static func line(
+        for item: SessionItem,
+        in session: Session,
+        allSessions: [Session],
+        customExercises: [CustomExercise] = [],
+        unit: LoadUnit = .lb,
+        nearestFirst: [Session]? = nil
+    ) -> String? {
+        let wave = letter(of: item)
+        guard wave != "deload", session.meso?.isMaintenance != true else { return nil }
+        let isBodyweight = ExerciseCatalog.isBodyweight(exerciseId: item.exerciseId, customExercises: customExercises)
+        func text(_ sets: [LastLetterPerformance.SetEntry]) -> String {
+            LastLetterPerformance.body(sets: sets, isBodyweight: isBodyweight, unit: unit, repSeparator: ", ")
+        }
+        let before = nearestFirst ?? earlier(than: session, in: allSessions)
+        if !wave.isEmpty, let last = lastExposure(for: item, in: session, allSessions: allSessions, customExercises: customExercises,
+                                                  nearestFirst: before) {
+            return "Last \(wave.uppercased()): \(text(last.sets))"
+        }
+
+        let canonicalId = ExerciseCatalog.canonicalExerciseId(for: item.exerciseId)
+        let day = (session.dayLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let mesoID = session.meso?.persistentModelID
+        var elsewhere: (session: Session, sets: [LastLetterPerformance.SetEntry])?
+        for candidate in before where candidate.countsAsPerformance && candidate.isPerformed {
+            let sameDay = !day.isEmpty && isSameSlot(candidate, as: session, mesoID: mesoID, day: day)
+            if !sameDay, elsewhere != nil { continue }
+            let done = candidate.items.lazy
+                .filter { ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) == canonicalId && letter(of: $0) != "deload" }
+                .map { (letter: letter(of: $0), sets: workingSets(of: $0, isBodyweight: isBodyweight)) }
+                .first { !$0.sets.isEmpty }
+            guard let done else { continue }
+            if sameDay {
+                let named = wave.isEmpty || done.letter.isEmpty ? "" : " \(done.letter.uppercased())"
+                return "Last\(named): \(text(done.sets))"
+            }
+            elsewhere = (candidate, done.sets)
+        }
+        guard let elsewhere else { return nil }
+        let date = DateFormatter(); date.locale = Locale(identifier: "en_US_POSIX"); date.dateFormat = "MMM d"
+        let name = (elsewhere.session.dayLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let place = [name, date.string(from: elsewhere.session.date)].filter { !$0.isEmpty }.joined(separator: ", ")
+        return "Last (\(place)): \(text(elsewhere.sets))"
+    }
+
     /// Captions for every item of `session`, keyed by exerciseId (first item wins). Call once when
     /// the screen loads.
     static func captions(
@@ -680,10 +741,10 @@ enum LastSameLetterPerformance {
         unit: LoadUnit = .lb
     ) -> [String: String] {
         var out: [String: String] = [:]
+        let before = earlier(than: session, in: allSessions)      // put in order once for all the items
         for item in session.items where out[item.exerciseId] == nil {
-            if let r = find(for: item, in: session, allSessions: allSessions, customExercises: customExercises) {
-                out[item.exerciseId] = r.caption(unit: unit)
-            }
+            out[item.exerciseId] = line(for: item, in: session, allSessions: allSessions, customExercises: customExercises,
+                                        unit: unit, nearestFirst: before)
         }
         return out
     }

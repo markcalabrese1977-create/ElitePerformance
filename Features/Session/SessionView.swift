@@ -32,7 +32,7 @@ struct SessionView: View {
     @State private var showAddExercisePropagationDialog = false
     /// Settings > "Ask how I'm feeling" (nil = on).
     private var asksReadiness: Bool { (try? modelContext.fetch(FetchDescriptor<UserProfile>()).first)?.asksReadinessOn ?? true }
-    /// "Last A: 315 x 5, 6, 5, 5" per exerciseId — computed once when the screen loads.
+    /// The card's "Last" line per exerciseId ("Last A: 315 x 5, 6, 5, 5") — computed once when the screen loads.
     @State private var lastLetterCaptions: [String: String] = [:]
     /// Collapsing a finished exercise is manual: nothing folds by itself when the last set is logged. "Collapse" on a finished card
     /// folds that one, "Collapse done" at the top folds every finished one, a tapped summary row (or "Show all") opens them again.
@@ -1978,7 +1978,7 @@ final class SessionScreenViewModel: ObservableObject {
         self.exercises = exercises
     }
 
-    /// Read-only: the last same-letter performance caption for each exercise of this session.
+    /// Read-only: the "Last" line for each exercise of this session (`LastSameLetterPerformance.line`).
     /// Fetches once; the lookup itself is the pure `LastSameLetterPerformance`.
     func lastLetterCaptions(context: ModelContext) -> [String: String] {
         let all = (try? context.fetch(FetchDescriptor<Session>())) ?? []
