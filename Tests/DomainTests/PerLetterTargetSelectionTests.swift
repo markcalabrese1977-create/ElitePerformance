@@ -1630,3 +1630,140 @@ final class RepsFieldStartsAtPlanTests: XCTestCase {
         XCTAssertEqual(sets[1].actualRepsText, "8")
     }
 }
+
+// MARK: - The card's "Last" line, on blocks with and without week letters
+
+@MainActor
+final class LastLineTests: XCTestCase {
+    private var keep: [ModelContainer] = []
+
+    private func date(_ month: Int, _ day: Int) -> Date {
+        Calendar.current.date(from: DateComponents(year: 2026, month: month, day: day, hour: 12))!
+    }
+
+    private func block(_ style: String? = "flexible") throws -> (ModelContext, MesoBlock) {
+        let c = try ModelContainer(for: AppSchema.makeSchema(), configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none))
+        keep.append(c)
+        let b = MesoBlock(name: "Synthetic", startDate: date(11, 20), status: .active)
+        b.scheduleStyle = style
+        c.mainContext.insert(b)
+        return (c.mainContext, b)
+    }
+
+    private func item(_ id: String = "romanian_deadlift", _ sets: [(Int, Double)] = [], wave: String? = nil, order: Int = 1) -> SessionItem {
+        let i = SessionItem(order: order, exerciseId: id, targetReps: 12, targetSets: 4, targetRIR: 2, suggestedLoad: 130)
+        i.waveRaw = wave
+        i.actualReps = sets.map(\.0); i.actualLoads = sets.map(\.1)
+        return i
+    }
+
+    @discardableResult
+    private func session(_ ctx: ModelContext, _ b: MesoBlock, _ day: String, _ d: Date, index: Int, done: Bool = true,
+                         _ items: [SessionItem]) -> Session {
+        let s = Session(date: d, status: done ? .completed : .planned, weekIndex: (index - 1) / 2 + 1, dayLabel: day, items: items)
+        s.meso = b; s.programIndex = index
+        ctx.insert(s)
+        return s
+    }
+
+    private func line(_ ctx: ModelContext, _ today: Session) throws -> String? {
+        try ctx.save()
+        return LastSameLetterPerformance.captions(for: today, allSessions: try ctx.fetch(FetchDescriptor<Session>()))[today.items[0].exerciseId]
+    }
+
+    private let four: [(Int, Double)] = [(12, 130), (12, 130), (12, 130), (12, 130)]
+
+    /// The reported case: a Flexible block with no week letters, the lift done on the previous same day.
+    func test_noLetters_showsTheLastPerformanceOnThisProgramDay() throws {
+        let (ctx, b) = try block()
+        session(ctx, b, "Lower B", date(12, 23), index: 1, [item("romanian_deadlift", four)])
+        let today = session(ctx, b, "Lower B", date(12, 31), index: 3, done: false, [item()])
+        XCTAssertEqual(try line(ctx, today), "Last: 130 x 12, 12, 12, 12")
+    }
+
+    func test_thisProgramDayComesBeforeANewerPerformanceElsewhere() throws {
+        let (ctx, b) = try block()
+        session(ctx, b, "Lower B", date(12, 2), index: 1, [item("romanian_deadlift", [(10, 100)])])
+        session(ctx, b, "Lower A", date(12, 29), index: 2, [item("romanian_deadlift", [(9, 140)])])
+        let today = session(ctx, b, "Lower B", date(12, 31), index: 3, done: false, [item()])
+        XCTAssertEqual(try line(ctx, today), "Last: 100 x 10")
+    }
+
+    func test_neverDoneOnThisDay_namesTheDayAndDateItWasDone() throws {
+        let (ctx, b) = try block()
+        session(ctx, b, "Lower A", date(12, 14), index: 1, [item("romanian_deadlift", [(8, 90)])])
+        session(ctx, b, "Lower A", date(12, 21), index: 2, [item("romanian_deadlift", [(10, 95), (9, 95), (6, 115)])])
+        let today = session(ctx, b, "Lower B", date(12, 31), index: 3, done: false, [item()])
+        XCTAssertEqual(try line(ctx, today), "Last (Lower A, Dec 21): 95 x 10, 9 · 115 x 6")
+    }
+
+    /// Flexible goes by the program's order: the session before this one in the program was finished late, after this one's date.
+    func test_aFlexibleBlock_goesByProgramOrder_notByDate() throws {
+        let (ctx, b) = try block()
+        session(ctx, b, "Lower B", date(12, 10), index: 1, [item("romanian_deadlift", [(10, 100)])])
+        session(ctx, b, "Lower B", date(12, 30), index: 3, [item("romanian_deadlift", [(12, 130)])])
+        session(ctx, b, "Lower B", date(12, 12), index: 7, [item("romanian_deadlift", [(5, 200)])])     // further on in the program
+        let today = session(ctx, b, "Lower B", date(12, 24), index: 5, done: false, [item()])
+        XCTAssertEqual(try line(ctx, today), "Last: 130 x 12")
+    }
+
+    func test_aFlexibleWaveBlock_goesByProgramOrderToo() throws {
+        let (ctx, b) = try block()
+        session(ctx, b, "Lower B", date(12, 10), index: 1, [item("romanian_deadlift", [(10, 100)], wave: "a")])
+        session(ctx, b, "Lower B", date(12, 30), index: 3, [item("romanian_deadlift", [(12, 130)], wave: "a")])
+        let today = session(ctx, b, "Lower B", date(12, 24), index: 5, done: false, [item(wave: "a")])
+        XCTAssertEqual(try line(ctx, today), "Last A: 130 x 12")
+    }
+
+    func test_skippedUnloggedReducedAndDeloadWorkIsPassedOver() throws {
+        let (ctx, b) = try block()
+        session(ctx, b, "Lower B", date(12, 1), index: 1, [item("romanian_deadlift", [(10, 100)])])
+        session(ctx, b, "Lower B", date(12, 5), index: 3, done: false, [item("romanian_deadlift", [(10, 101)])]).skippedAt = date(12, 5)
+        session(ctx, b, "Lower B", date(12, 9), index: 5, [item()])
+        session(ctx, b, "Lower B", date(12, 13), index: 7, [item("romanian_deadlift", [(10, 103)])]).isReduced = true
+        session(ctx, b, "Lower B", date(12, 17), index: 9, [item("romanian_deadlift", [(10, 104)], wave: "deload")])
+        let today = session(ctx, b, "Lower B", date(12, 31), index: 11, done: false, [item()])
+        XCTAssertEqual(try line(ctx, today), "Last: 100 x 10")
+    }
+
+    func test_aLetteredLift_showsItsOwnLetterFirst_evenWithANewerOneOnTheOtherLetter() throws {
+        let (ctx, b) = try block(nil)
+        session(ctx, b, "Lower B", date(12, 9), index: 1, [item("romanian_deadlift", [(6, 200)], wave: "a")])
+        session(ctx, b, "Lower B", date(12, 23), index: 2, [item("romanian_deadlift", four, wave: "b")])
+        let today = session(ctx, b, "Lower B", date(12, 31), index: 3, done: false, [item(wave: "a")])
+        XCTAssertEqual(try line(ctx, today), "Last A: 200 x 6")
+    }
+
+    func test_aLetterNeverDoneOnThisDay_showsTheOtherLetter_namedByItsLetter() throws {
+        let (ctx, b) = try block(nil)
+        session(ctx, b, "Lower B", date(12, 16), index: 1, [item("romanian_deadlift", [(10, 100)], wave: "b")])
+        session(ctx, b, "Lower A", date(12, 29), index: 2, [item("romanian_deadlift", [(9, 140)], wave: "a")])   // newer, another day
+        let today = session(ctx, b, "Lower B", date(12, 31), index: 3, done: false, [item(wave: "a")])
+        XCTAssertEqual(try line(ctx, today), "Last B: 100 x 10")
+    }
+
+    func test_aLetteredLiftNeverDoneOnThisDay_namesTheDayAndDate() throws {
+        let (ctx, b) = try block(nil)
+        session(ctx, b, "Legs A", date(12, 26), index: 1, [item("romanian_deadlift", four, wave: "b")])
+        let today = session(ctx, b, "Lower B", date(12, 31), index: 3, done: false, [item(wave: "a")])
+        XCTAssertEqual(try line(ctx, today), "Last (Legs A, Dec 26): 130 x 12, 12, 12, 12")
+    }
+
+    func test_deloadAndMaintenance_stillHaveNoLine() throws {
+        let (ctx, b) = try block(nil)
+        session(ctx, b, "Lower B", date(12, 23), index: 1, [item("romanian_deadlift", four, wave: "b")])
+        let deload = session(ctx, b, "Lower B", date(12, 31), index: 3, done: false, [item(wave: "deload")])
+        XCTAssertNil(try line(ctx, deload))
+        let plain = session(ctx, b, "Lower B", date(12, 31), index: 5, done: false, [item()])
+        XCTAssertEqual(try line(ctx, plain), "Last: 130 x 12, 12, 12, 12", "no letter, so the history counts whatever its letter")
+        b.isMaintenance = true
+        XCTAssertNil(try line(ctx, plain))
+    }
+
+    func test_neverPerformed_hasNoLine() throws {
+        let (ctx, b) = try block()
+        session(ctx, b, "Lower B", date(12, 23), index: 1, [item("leg_extension", four)])
+        let today = session(ctx, b, "Lower B", date(12, 31), index: 3, done: false, [item()])
+        XCTAssertNil(try line(ctx, today))
+    }
+}
