@@ -3358,27 +3358,42 @@ struct RepeatedSwap: Equatable {
 
     var key: String { [day ?? "", from, to].joined(separator: "|") }
 
-    /// The offers a just finished session makes, in the card order. "Where the plan has X" is the next session of the day still to
-    /// do, at the same place in the order: a swap keeps the place, and stores nothing about the lift it replaced.
+    /// The offers a just finished session makes, in the card order. Y is offered in place of X when:
+    /// - this session and the previous one of the day both record Y as swapped in for X (`SessionItem.replacedExerciseId`); or
+    /// - one of them has no record (sessions from before it was kept): X is then the recorded lift, or else the one the next session
+    ///   of the day has at Y's place, and is asked about only when X is in neither session and Y in no session of the day still to do.
+    /// So a reorder alone is never asked about: a lift that only moved is in the session, and in the sessions still to do.
     static func offers(after session: Session, context: ModelContext, now: Date = Date()) -> [RepeatedSwap] {
         guard let meso = session.meso, meso.status == .active, session.status == .completed,
               !meso.sessions.contains(where: { $0.status == .inProgress }) else { return [] }
         func id(_ item: SessionItem) -> String { ExerciseCatalog.canonicalExerciseId(for: item.exerciseId) }
+        func record(_ item: SessionItem) -> String? { item.replacedExerciseId.map(ExerciseCatalog.canonicalExerciseId(for:)) }
         func ids(_ s: Session) -> Set<String> { Set(s.items.map(id)) }
         func ended(_ s: Session) -> Date { s.completedAt ?? s.date }
         let sameDay = meso.sessions.filter { $0 !== session && SessionDayLabelMatcher.matches($0, session) }
+        let remaining = sameDay.filter { $0.skippedAt == nil && SessionEditSafety.isSafeToModify($0) }.sorted { $0.date < $1.date }
         guard let previous = sameDay.filter({ $0.isPerformed && ended($0) < ended(session) }).max(by: { ended($0) < ended($1) }),
-              let next = sameDay.filter({ $0.skippedAt == nil && SessionEditSafety.isSafeToModify($0) }).min(by: { $0.date < $1.date })
+              let next = remaining.first
         else { return [] }
-        let used = ids(session), before = ids(previous), planned = ids(next)
+        let used = ids(session), before = ids(previous), planned = Set(remaining.flatMap { $0.items.map(id) })
+        let toDo = remaining.flatMap { $0.items.sorted { $0.order < $1.order } }
         return session.items.sorted { $0.order < $1.order }.compactMap { item in
             let to = id(item)
-            guard before.contains(to), !planned.contains(to),
-                  let there = next.items.first(where: { $0.order == item.order }) else { return nil }
-            let from = id(there)
-            guard !used.contains(from), !before.contains(from) else { return nil }
+            let earlier = previous.items.filter { id($0) == to }
+            guard !earlier.isEmpty else { return nil }
+            let here = record(item), there = Set(earlier.compactMap(record))
+            let from: String
+            if let here, there.contains(here) {
+                from = here
+            } else {
+                if here != nil && !there.isEmpty || there.count > 1 { return nil }      // two sessions that swapped out different lifts
+                guard let x = here ?? there.first ?? next.items.first(where: { $0.order == item.order }).map(id),
+                      !used.contains(x), !before.contains(x), !planned.contains(to) else { return nil }
+                from = x
+            }
+            guard from != to, let planItem = toDo.first(where: { id($0) == from }) else { return nil }
             let offer = RepeatedSwap(day: session.dayLabel, from: from, to: to,
-                                     fromName: ExerciseCatalog.name(of: there), toName: ExerciseCatalog.name(of: item))
+                                     fromName: ExerciseCatalog.name(of: planItem), toName: ExerciseCatalog.name(of: item))
             guard meso.declinedSwaps?.contains(offer.key) != true,
                   offer.plan(in: meso, context: context, now: now).isApplicable else { return nil }
             return offer

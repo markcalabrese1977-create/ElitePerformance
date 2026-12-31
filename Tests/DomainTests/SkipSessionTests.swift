@@ -1365,6 +1365,66 @@ final class RepeatedSwapTests: SkipSessionTestCase {
 
     // MARK: The record of what a Swap replaced
 
+    private typealias Made = (ctx: ModelContext, block: MesoBlock, today: Session, later: [Session])
+
+    private func previousSession(_ m: Made) -> Session { m.block.sessions.min { $0.date < $1.date }! }
+
+    private func add(_ id: String, order: Int, to s: Session) {
+        let extra = item(id: id); extra.order = order
+        s.items.append(extra)
+    }
+
+    private func names(_ s: Session) -> [String] { s.items.sorted { $0.order < $1.order }.map(\.exerciseId) }
+
+    /// Control: the rule by position and the planner both refuse this too.
+    func test_theSameTwoLiftsInSwappedOrder_isNotAsked() throws {
+        let m = try make()
+        add(bench, order: 2, to: m.today)
+        add(bench, order: 0, to: previousSession(m))
+        m.later.forEach { add(incline, order: 2, to: $0) }
+        XCTAssertTrue(offers(m).isEmpty)
+    }
+
+    func test_withoutARecord_aLiftPlannedInALaterSessionOfTheDay_isNotAsked() throws {
+        let m = try make()
+        m.later[1].items[0].exerciseId = incline
+        XCTAssertTrue(offers(m).isEmpty)
+    }
+
+    func test_aRecordedSwap_isAsked_aboutTheRecordedLift_wherverThePlanHasItNow() throws {
+        let m = try make()
+        m.today.items[0].replacedExerciseId = bench
+        previousSession(m).items[0].replacedExerciseId = bench
+        m.later.forEach { $0.items[0].order = 2; add("cable_fly", order: 1, to: $0) }
+        XCTAssertEqual(offers(m), [RepeatedSwap(day: "Upper A", from: bench, to: incline)])
+    }
+
+    func test_aRecordedSwap_yesNeverLeavesALiftTwiceInASession() throws {
+        let m = try make()
+        m.today.items[0].replacedExerciseId = bench
+        previousSession(m).items[0].replacedExerciseId = bench
+        add(incline, order: 2, to: m.later[0])
+        let offer = try XCTUnwrap(offers(m).first)
+        XCTAssertEqual(try SessionItemEditService.apply(offer.plan(in: m.block, context: m.ctx, now: at(12, 18, 19)), in: m.ctx).sessionsChanged, 1)
+        XCTAssertEqual(names(m.later[0]), [bench, incline], "it had the new lift already")
+        XCTAssertEqual(names(m.later[1]), [incline])
+        for s in m.block.sessions { XCTAssertEqual(Set(names(s)).count, s.items.count, "\(names(s))") }
+    }
+
+    func test_oneSessionWithoutARecord_usesTheRecordedLift() throws {
+        let m = try make()
+        m.today.items[0].replacedExerciseId = bench
+        m.later.forEach { $0.items[0].order = 2; add("cable_fly", order: 1, to: $0) }
+        XCTAssertEqual(offers(m), [RepeatedSwap(day: "Upper A", from: bench, to: incline)])
+    }
+
+    func test_twoSessionsThatSwappedOutDifferentLifts_isNotAsked() throws {
+        let m = try make()
+        m.today.items[0].replacedExerciseId = bench
+        previousSession(m).items[0].replacedExerciseId = "cable_fly"
+        XCTAssertTrue(offers(m).isEmpty)
+    }
+
     func test_theSessionScreensSwap_recordsTheFirstLift_andSwappingBackClearsIt() throws {
         let ctx = try context(), b = block(ctx)
         let s = session(ctx, b, at(12, 18, 5), item())
