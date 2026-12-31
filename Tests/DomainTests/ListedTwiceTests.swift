@@ -142,3 +142,67 @@ final class ListedTwiceWriteTests: ListedTwiceTestCase {
         }
     }
 }
+
+// MARK: - Carry-forward pairs rows by position
+
+@MainActor
+final class ListedTwiceCarryForwardTests: ListedTwiceTestCase {
+
+    private func finish(_ f: Twice, _ work: [(SessionItem, Double)]) throws {
+        let vm = SessionScreenViewModel(session: f.today)
+        for (item, load) in work { for set in 1...3 { log(vm, item, set: set, load: load, reps: 8, f.ctx) } }
+        try vm.finish(using: f.ctx)
+    }
+
+    /// What a session holding the lift once, at `planned`, hands to next week after three sets at `load`.
+    private func alone(planned: Double, load: Double) throws -> Double {
+        let f = try twice(loads: [planned])
+        try finish(f, [(f.a, load)])
+        return f.nextRows()[0].suggestedLoad
+    }
+
+    func test_eachRowIsWrittenFromItsOwnPosition() throws {
+        let first = try alone(planned: 100, load: 110), second = try alone(planned: 50, load: 40)
+        XCTAssertNotEqual(first, second)
+        // Both finishing orders: a lookup by lift would give one of the targets the other row's result.
+        let f = try twice()
+        try finish(f, [(f.b, 40), (f.a, 110)])
+        XCTAssertEqual(f.nextRows().map(\.suggestedLoad), [first, second])
+        XCTAssertEqual(f.nextRows().map(\.plannedLoadsBySet), [[first, first, first], [second, second, second]])
+    }
+
+    func test_nextWeekWithOneRow_takesTheFirstRowsResult() throws {
+        let first = try alone(planned: 100, load: 110)
+        let f = try twice(nextLoads: [100])
+        try finish(f, [(f.a, 110), (f.b, 40)])
+        XCTAssertEqual(f.nextRows().map(\.suggestedLoad), [first])
+    }
+
+    func test_theTargetOfEachRow() throws {
+        let f = try twice()
+        let all = try f.ctx.fetch(FetchDescriptor<Session>())
+        XCTAssertTrue(PlanMemoryEngine.nextTargetItem(for: f.a, after: f.today, in: all) === f.nextRows()[0])
+        XCTAssertTrue(PlanMemoryEngine.nextTargetItem(for: f.b, after: f.today, in: all) === f.nextRows()[1])
+    }
+
+    /// The next week lists the lift once: the second row has nowhere to go, and does not pass on to the week after.
+    func test_theSecondRow_doesNotSkipPastAWeekWithOneRow() throws {
+        let f = try twice(nextLoads: [100])
+        let after = session(f.ctx, f.block, at(13, 1, 5), week: 4, item(100))
+        let extra = item(50); extra.order = 2; after.items.append(extra)
+        try f.ctx.save()
+        let all = try f.ctx.fetch(FetchDescriptor<Session>())
+        XCTAssertNil(PlanMemoryEngine.nextTargetItem(for: f.b, after: f.today, in: all))
+    }
+
+    /// A row that finishes short is held, not written by carry-forward; the hold is read from that row's own sets.
+    func test_aShortSecondRow_holdsItsOwnLoad() throws {
+        let f = try twice(nextLoads: [0, 0])
+        let vm = SessionScreenViewModel(session: f.today)
+        for set in 1...3 { log(vm, f.a, set: set, load: 110, reps: 8, f.ctx) }
+        log(vm, f.b, set: 1, load: 40, reps: 8, f.ctx)
+        for set in 2...3 { vm.skipSet(exerciseID: row(vm, of: f.b).id, setIndex: set, context: f.ctx) }
+        try vm.finish(using: f.ctx)
+        XCTAssertEqual(f.nextRows()[1].suggestedLoad, 40)
+    }
+}

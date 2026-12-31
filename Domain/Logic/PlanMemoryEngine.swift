@@ -603,11 +603,8 @@ struct PlanMemoryEngine {
         let canonicalId = ExerciseCatalog.canonicalExerciseId(for: sourceItem.exerciseId)
         let future = sessionsAfter(session, in: sessions, counting: counting, includingStarted: includingStarted)
 
-        func matchingItem(in candidate: Session) -> SessionItem? {
-            candidate.items.first(where: {
-                ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) == canonicalId
-            })
-        }
+        // A lift listed more than once pairs by position: first to first, second to second.
+        let position = session.position(of: sourceItem)
 
         // No wave on the source → not in a letter rotation (a program the lifter wrote, or an older block). Deload items never
         // anchor a working session's result: skip them so the next working occurrence (past the deload) is the target.
@@ -618,15 +615,17 @@ struct PlanMemoryEngine {
             let chainMeso = session.meso?.persistentModelID
             let chainDay = session.dayLabel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let byBlockAndDay = session.meso != nil && !chainDay.isEmpty
-            return future.lazy.compactMap { candidate -> SessionItem? in
+            for candidate in future {
                 if byBlockAndDay {
                     guard candidate.meso?.persistentModelID == chainMeso,
-                          SessionDayLabelMatcher.matches(candidate.dayLabel, session.dayLabel) else { return nil }
+                          SessionDayLabelMatcher.matches(candidate.dayLabel, session.dayLabel) else { continue }
                 }
-                guard let item = matchingItem(in: candidate),
-                      item.waveRaw?.lowercased() != "deload" else { return nil }
-                return item
-            }.first
+                let rows = candidate.rows(of: canonicalId)
+                guard let first = rows.first, first.waveRaw?.lowercased() != "deload" else { continue }
+                // The next time the lift comes up decides: with no row at this position, nothing is written, there or later.
+                return position < rows.count ? rows[position] : nil
+            }
+            return nil
         }
 
         // Block identity by persistent id so a nil meso matches only another nil
@@ -637,10 +636,10 @@ struct PlanMemoryEngine {
         for candidate in future {
             guard candidate.meso?.persistentModelID == sourceMesoID else { continue }
             guard SessionDayLabelMatcher.matches(candidate.dayLabel, sourceDayLabel) else { continue }
-            guard let item = matchingItem(in: candidate) else { continue }
+            let rows = candidate.rows(of: canonicalId)
             // Wave read from the matched ITEM, symmetric with `sourceItem.waveRaw`.
-            guard item.waveRaw?.lowercased() == sourceWave else { continue }
-            return item
+            guard let first = rows.first, first.waveRaw?.lowercased() == sourceWave else { continue }
+            return position < rows.count ? rows[position] : nil
         }
         return nil
     }
