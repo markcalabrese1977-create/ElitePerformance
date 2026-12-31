@@ -21,6 +21,10 @@ enum ReLift {
         var backOff: Double?
         var top: Double?
 
+        /// What each was sized from, for the record a writer stores.
+        var backOffFrom: SizedRecord.Row? = nil
+        var topFrom: SizedRecord.Row? = nil
+
         /// The load of one row; 0 is empty.
         func load(isTop: Bool) -> Double { (isTop ? top : backOff) ?? 0 }
     }
@@ -49,8 +53,8 @@ enum ReLift {
         // Before the deload test: maintenance items carry the deload tag.
         if session.meso?.isMaintenance == true {
             let history = all.filter { $0.meso?.isMaintenance != true && $0.persistentModelID != session.persistentModelID }
-            let load = ProgramGenerator.maintenanceLoad(for: exerciseId, reps: item.targetReps, rir: item.targetRIR, in: history,
-                                                        profile: profile, referenceDate: now)
+            let sized = ProgramGenerator.maintenanceSizing(for: exerciseId, reps: item.targetReps, rir: item.targetRIR, in: history,
+                                                           profile: profile, referenceDate: now)
             let before = all.filter { $0.status == .completed && $0.date < session.date }.count
             let key = "maintenance|\(before)"
             let last: (load: Double, session: Session)?
@@ -60,13 +64,25 @@ enum ReLift {
                 last = LoadProjectionService.lastWorkingLoad(for: exerciseId, currentSession: session, context: context, customExercises: custom)
                 memo.last[key] = .some(last)
             }
-            return Loads(backOff: load.map { min($0, last?.load ?? $0) }.flatMap(kept))
+            let chosen = sized.map { min($0.load, last?.load ?? $0.load) }.flatMap(kept)
+            var row: SizedRecord.Row?
+            if let chosen, let sized {
+                if let last, last.load < sized.load {
+                    row = SizedRecord.Row(load: chosen, rule: "lastLogged", sourceDate: last.session.date, sourceLoad: last.load,
+                                          sourceReps: reps(of: exerciseId, at: last.load, in: last.session))
+                } else {
+                    row = SizedRecord.Row(load: chosen, rule: "maintenance", sourceDate: sized.date, sourceLoad: sized.setLoad,
+                                          sourceReps: sized.setReps)
+                }
+            }
+            return Loads(backOff: chosen, backOffFrom: row)
         }
 
         if item.waveRaw?.trimmingCharacters(in: .whitespaces).lowercased() == "deload" || session.insertedDeload == true {
             let sizing = DeloadRule.sizing(exerciseId: exerciseId, repMin: item.repMin ?? item.targetReps, in: all, profile: profile,
                                            unit: profile?.loadUnit ?? .lb, customExercises: custom, referenceDate: now)
-            return Loads(backOff: sizing.basis == .noHistory ? nil : kept(sizing.load))
+            let load = sizing.basis == .noHistory ? nil : kept(sizing.load)
+            return Loads(backOff: load, backOffFrom: load.flatMap { sizing.record(writing: $0) })
         }
 
         let today = calendar.startOfDay(for: now)
@@ -104,17 +120,25 @@ enum ReLift {
             return (low...max(low, item.repMax ?? item.targetReps)).contains(reps)
         }
         let backOff: Double
+        var from: SizedRecord.Row?
         if let last, sized.load <= 0 || sizedDate < last.session.date || (sizedDate == last.session.date && inBand(last)) {
             backOff = last.load
+            from = SizedRecord.Row(load: last.load, rule: "lastLogged", sourceDate: last.session.date, sourceLoad: last.load,
+                                   sourceReps: reps(of: exerciseId, at: last.load, in: last.session))
         } else {
             backOff = sized.load
+            from = sized.record(writing: sized.load)
         }
 
-        var top: Double?
+        var top: Double?, topFrom: SizedRecord.Row?
         if item.hasTopSet {
-            top = kept(opening(reps: item.topRepMin ?? item.targetReps, rir: item.topRIR ?? item.targetRIR, role: .top).load)
+            let sizing = opening(reps: item.topRepMin ?? item.targetReps, rir: item.topRIR ?? item.targetRIR, role: .top)
+            top = kept(sizing.load)
+            topFrom = top.flatMap { sizing.record(writing: $0) }
         }
-        return Loads(backOff: kept(backOff), top: top)
+        let written = kept(backOff)
+        if let written { from?.load = written } else { from = nil }
+        return Loads(backOff: written, top: top, backOffFrom: from, topFrom: topFrom)
     }
 
     /// The reps a session did the lift for: the middle of its back-off working sets, from the item the last working load came from.

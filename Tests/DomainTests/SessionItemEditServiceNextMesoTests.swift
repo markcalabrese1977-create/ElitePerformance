@@ -1061,3 +1061,298 @@ final class NextMesoProgramSessionsTests: XCTestCase {
                        meso.sessions.sorted { ($0.programIndex ?? 0) < ($1.programIndex ?? 0) }.map { key($0.weekIndex, $0.dayLabel, $0.items.count) })
     }
 }
+
+// MARK: - What a written opening load was sized from, stored on the item
+
+@MainActor
+final class SizedRecordTests: XCTestCase {
+
+    private typealias Service = SessionItemEditService
+    private var ctx: ModelContext!
+    private let bench = "barbell_bench_press", row = "barbell_row"
+
+    override func setUpWithError() throws {
+        ctx = ModelContext(try BackupTestSupport.makeContainer())
+        ctx.insert(User(units: .lb, progressionEnabled: true))
+    }
+
+    private func day(_ offset: Int) -> Date { Calendar.current.date(byAdding: .day, value: offset, to: Calendar.current.startOfDay(for: Date()))! }
+
+    private func meso(_ name: String, _ status: MesoStatus, start: Int) -> MesoBlock {
+        let m = MesoBlock(name: name, startDate: day(start), status: status, totalWeeks: 4)
+        ctx.insert(m)
+        return m
+    }
+
+    private func item(_ order: Int, _ id: String, load: Double = 0, reps: Int = 8) -> SessionItem {
+        SessionItem(order: order, exerciseId: id, targetReps: reps, targetSets: 3, targetRIR: 2, suggestedLoad: load,
+                    plannedRepsBySet: [reps, reps, reps], plannedLoadsBySet: [load, load, load], plannedRIRsBySet: [2, 2, 2])
+    }
+
+    private func logged(_ order: Int, _ id: String, load: Double, reps: Int = 8, rir: Int = 2) -> SessionItem {
+        let i = item(order, id, load: load, reps: reps)
+        i.actualLoads = [load, load, load]; i.actualReps = [reps, reps, reps]; i.actualRIRs = [rir, rir, rir]; i.isCompleted = true
+        return i
+    }
+
+    @discardableResult
+    private func session(_ m: MesoBlock, _ offset: Int, _ status: SessionStatus, _ items: [SessionItem]) -> Session {
+        let s = Session(date: day(offset), status: status, weekIndex: 1, dayLabel: "Upper", items: items)
+        s.meso = m
+        ctx.insert(s)
+        if status == .completed { s.completedAt = s.date }
+        return s
+    }
+
+    /// An earlier block with bench at 150 and row at 100, both 3 x 8 at RIR 2, five days ago.
+    @discardableResult
+    private func history() throws -> MesoBlock {
+        let old = meso("Old", .archived, start: -30)
+        session(old, -5, .completed, [logged(1, bench, load: 150), logged(2, row, load: 100)])
+        try ctx.save()
+        return old
+    }
+
+    private func assertSized(_ i: SessionItem, _ id: String, rule: String, from load: Double, file: StaticString = #filePath, line: UInt = #line) throws {
+        let record = try XCTUnwrap(i.sizedRecord, "no record", file: file, line: line)
+        XCTAssertEqual(record.exerciseId, id, file: file, line: line)
+        XCTAssertEqual(record.build, SizedRecord.currentBuild, file: file, line: line)
+        let backOff = try XCTUnwrap(record.backOff, file: file, line: line)
+        XCTAssertEqual(backOff.rule, rule, file: file, line: line)
+        XCTAssertEqual(backOff.load, i.suggestedLoad, file: file, line: line)
+        XCTAssertEqual(backOff.sourceDate, day(-5), file: file, line: line)
+        XCTAssertEqual(backOff.sourceLoad, load, file: file, line: line)
+        XCTAssertEqual(backOff.sourceReps, 8, file: file, line: line)
+    }
+
+    func test_theAnchorOfANewBlock_storesWhatItSizedFrom() throws {
+        try history()
+        let new = meso("New", .active, start: 1)
+        let i = item(1, bench)
+        session(new, 1, .planned, [i])
+        ProgramGenerator.anchorLoadsForNewMeso(mesoBlock: new, context: ctx)
+        XCTAssertGreaterThan(i.suggestedLoad, 0)
+        try assertSized(i, bench, rule: "anchor", from: 150)
+    }
+
+    func test_theWaveSizing_storesTheSourceSetAndBothFactors_andADeloadItsRule() throws {
+        let old = try history()
+        let new = meso("New", .active, start: 1)
+        let work = item(1, bench), light = item(1, row)
+        light.waveRaw = "deload"
+        session(new, 1, .planned, [work])
+        session(new, 8, .planned, [light])
+        PreparedProgramSeeder.sizeOpeningLoads(of: new, previous: old, context: ctx)
+        try assertSized(work, bench, rule: "peak", from: 150)
+        let backOff = try XCTUnwrap(work.sizedRecord?.backOff)
+        XCTAssertEqual(backOff.sourceRIR, 2)
+        XCTAssertEqual(backOff.timeFactor, 1)
+        XCTAssertNotNil(backOff.verdictFactor)
+        let deload = try XCTUnwrap(light.sizedRecord?.backOff)
+        XCTAssertTrue(deload.rule.hasPrefix("deload-"), deload.rule)
+        XCTAssertEqual(deload.load, light.suggestedLoad)
+        XCTAssertEqual(deload.sourceLoad, 100)
+        XCTAssertEqual(deload.sourceDate, day(-5))
+    }
+
+    func test_startNextMeso_storesTheRecordOnEveryLoadedItem() throws {
+        let old = meso("Old", .active, start: -14)
+        session(old, -5, .completed, [logged(1, bench, load: 150), logged(2, row, load: 100)])
+        try ctx.save()
+        let plan = Service.planNextMeso(meso: old, name: "Next", startDate: day(2), endOldMesoNow: true, context: ctx, now: day(0))
+        XCTAssertTrue(plan.isApplicable, "\(plan.refusals)")
+        let new = try Service.startNextMeso(plan, in: ctx).meso
+        let items = new.sessions.flatMap(\.items)
+        XCTAssertFalse(items.isEmpty)
+        for i in items {
+            try assertSized(i, ExerciseCatalog.canonicalExerciseId(for: i.exerciseId), rule: "peak",
+                            from: ExerciseCatalog.canonicalExerciseId(for: i.exerciseId) == bench ? 150 : 100)
+        }
+    }
+
+    func test_replace_storesTheNewLiftsSizing() throws {
+        try history()
+        let new = meso("New", .active, start: 1)
+        let i = item(1, bench, load: 140)
+        session(new, 1, .planned, [i])
+        try ctx.save()
+        let plan = Service.planReplace(meso: new, dayLabel: "Upper", from: bench, to: row, scope: .allRemaining, context: ctx, now: day(0))
+        _ = try Service.apply(plan, in: ctx)
+        XCTAssertEqual(i.exerciseId, row)
+        XCTAssertEqual(i.sizedRecord?.exerciseId, row)
+        let backOff = try XCTUnwrap(i.sizedRecord?.backOff)
+        XCTAssertEqual(backOff.load, i.suggestedLoad)
+        XCTAssertEqual(backOff.sourceDate, day(-5))
+        XCTAssertEqual(backOff.sourceLoad, 100)
+    }
+
+    func test_swap_storesTheNewLiftsSizing_andASwapThatSizesNothingLeavesNone() throws {
+        try history()
+        let new = meso("New", .active, start: 0)
+        let i = item(1, bench, load: 140)
+        i.sizedRecord = SizedRecord(exerciseId: bench, backOff: SizedRecord.Row(load: 140, rule: "peak"))
+        let s = session(new, 0, .planned, [i])
+        try ctx.save()
+        let vm = SessionScreenViewModel(session: s)
+        vm.swapExercise(at: 0, with: try XCTUnwrap(ExerciseCatalog.all.first { $0.id == row }), context: ctx)
+        vm.persist(using: ctx)
+        XCTAssertEqual(i.sizedRecord?.exerciseId, row)
+        XCTAssertEqual(i.sizedRecord?.backOff?.load, i.suggestedLoad)
+        XCTAssertEqual(i.sizedRecord?.backOff?.sourceLoad, 100)
+        vm.swapExercise(at: 0, with: try XCTUnwrap(ExerciseCatalog.all.first { $0.id == "hanging_knee_raise" }), context: ctx)
+        vm.persist(using: ctx)
+        XCTAssertNil(i.sizedRecord)
+    }
+
+    /// A hand edit of the load and a coach write after a finished session move the load; what was sized stays.
+    func test_aLaterHandEditOrCoachWrite_leavesTheRecord() throws {
+        let old = try history()
+        let new = meso("New", .active, start: -2)
+        let first = item(1, bench), second = item(1, bench)
+        let done = session(new, -1, .planned, [first])
+        session(new, 6, .planned, [second])
+        PreparedProgramSeeder.sizeOpeningLoads(of: new, previous: old, context: ctx)
+        let sized = try XCTUnwrap(second.sizedRecordData)
+        second.suggestedLoad += 25
+        second.plannedLoadsBySet = [second.suggestedLoad, second.suggestedLoad, second.suggestedLoad]
+        second.planEdited = false
+        let heavier = first.suggestedLoad + 40
+        first.actualLoads = [heavier, heavier, heavier]; first.actualReps = [8, 8, 8]; first.actualRIRs = [3, 3, 3]; first.isCompleted = true
+        done.status = .completed
+        try ctx.save()
+        let before = second.suggestedLoad
+        PlanMemoryEngine(context: ctx).carryForwardPlans(from: done)
+        XCTAssertNotEqual(second.suggestedLoad, before, "the coach write must have landed for this to prove anything")
+        XCTAssertEqual(second.sizedRecordData, sized)
+    }
+
+    /// One back-off at `load` x 8 and one top set at `top` x 5, in the row order the roles give.
+    private func loggedWithTop(_ order: Int, _ id: String, load: Double, top: Double) -> SessionItem {
+        let i = item(order, id, load: load)
+        i.setRolesBySet = SessionItem.roles(backOffs: 3, tops: 1)
+        i.topRepMin = 5; i.topRepMax = 5; i.topRIR = 1
+        i.plannedRepsBySet = [8, 8, 8, 5]; i.plannedLoadsBySet = [load, load, load, top]; i.plannedRIRsBySet = [2, 2, 2, 1]
+        i.actualLoads = [load, load, load, top]; i.actualReps = [8, 8, 8, 5]; i.actualRIRs = [2, 2, 2, 1]; i.isCompleted = true
+        return i
+    }
+
+    private func assertTop(_ i: SessionItem, from load: Double, file: StaticString = #filePath, line: UInt = #line) throws {
+        let top = try XCTUnwrap(i.sizedRecord?.top, "no top row", file: file, line: line)
+        XCTAssertEqual(top.load, i.plannedLoadsBySet.last, file: file, line: line)
+        XCTAssertEqual(top.sourceLoad, load, file: file, line: line)
+        XCTAssertEqual(top.sourceReps, 5, file: file, line: line)
+        XCTAssertEqual(top.sourceDate, day(-5), file: file, line: line)
+    }
+
+    func test_startNextMeso_storesTheTopRowToo() throws {
+        let old = meso("Old", .active, start: -14)
+        session(old, -5, .completed, [loggedWithTop(1, bench, load: 150, top: 175)])
+        try ctx.save()
+        let plan = Service.planNextMeso(meso: old, name: "Next", startDate: day(2), endOldMesoNow: true, context: ctx, now: day(0))
+        let items = try Service.startNextMeso(plan, in: ctx).meso.sessions.flatMap(\.items)
+        XCTAssertFalse(items.isEmpty)
+        for i in items { try assertTop(i, from: 175) }
+    }
+
+    func test_replace_storesTheTopRowToo() throws {
+        let old = meso("Old", .archived, start: -30)
+        session(old, -5, .completed, [loggedWithTop(1, row, load: 100, top: 120)])
+        let new = meso("New", .active, start: 1)
+        let i = loggedWithTop(1, bench, load: 140, top: 160)
+        i.actualLoads = []; i.actualReps = []; i.actualRIRs = []; i.isCompleted = false
+        session(new, 1, .planned, [i])
+        try ctx.save()
+        _ = try Service.apply(Service.planReplace(meso: new, dayLabel: "Upper", from: bench, to: row, scope: .allRemaining, context: ctx, now: day(0)), in: ctx)
+        try assertTop(i, from: 120)
+    }
+
+    func test_aFailedReplace_putsTheOldRecordBack() throws {
+        try history()
+        let new = meso("New", .active, start: 1)
+        let i = item(1, bench, load: 140)
+        i.sizedRecord = SizedRecord(exerciseId: bench, backOff: SizedRecord.Row(load: 140, rule: "peak"))
+        session(new, 1, .planned, [i])
+        try ctx.save()
+        let before = try XCTUnwrap(i.sizedRecordData)
+        let plan = Service.planReplace(meso: new, dayLabel: "Upper", from: bench, to: row, scope: .allRemaining, context: ctx, now: day(0))
+        XCTAssertThrowsError(try Service.apply(plan, in: ctx, hooks: Service.ApplyHooks(forceSaveFailure: true)))
+        XCTAssertEqual(i.exerciseId, bench)
+        XCTAssertEqual(i.sizedRecordData, before)
+    }
+
+    func test_aFailedActivation_leavesNoRecordBehind() throws {
+        try history()
+        let draft = meso("Draft", .draft, start: 0)
+        let i = item(1, bench)
+        session(draft, 0, .planned, [i])
+        try ctx.save()
+        struct Failed: Error {}
+        let save = ScheduledBlockService.saveContext
+        defer { ScheduledBlockService.saveContext = save }
+        var sizedBeforeTheFailure = false
+        ScheduledBlockService.saveContext = { c in
+            if draft.status == .active { sizedBeforeTheFailure = i.sizedRecordData != nil; throw Failed() }
+            try c.save()
+        }
+        XCTAssertEqual(ScheduledBlockService.activateIfDue(context: ctx, now: day(0)).outcome, .failed)
+        XCTAssertTrue(sizedBeforeTheFailure, "activation must have written a record for this to prove anything")
+        XCTAssertNil(i.sizedRecordData)
+        XCTAssertEqual(i.suggestedLoad, 0)
+    }
+
+    func test_theMaintenanceSeedersAnchor_storesWhatItSizedFrom() throws {
+        try history()
+        let template = ProgramTemplate.waveless(name: "Own", totalWeeks: 4, deloadFinalWeek: false,
+                                                days: [WavelessDay(title: "Upper", slots: [.defaults(exerciseId: bench, isCompound: true)])])
+        try MaintenanceProgramSeeder.seedFromNewProgram(template: template, totalWeeks: 4, startDate: day(1), context: ctx)
+        let items = try ctx.fetch(FetchDescriptor<MesoBlock>()).filter(\.isMaintenance).flatMap(\.sessions).flatMap(\.items)
+        XCTAssertFalse(items.isEmpty)
+        for i in items { try assertSized(i, bench, rule: "anchor", from: 150) }
+    }
+
+    func test_replaceInAMaintenanceBlock_storesTheRuleItUsed() throws {
+        try history()
+        let new = meso("Maintenance", .active, start: 1)
+        new.isMaintenance = true
+        let i = item(1, bench, load: 120)
+        session(new, 1, .planned, [i])
+        try ctx.save()
+        _ = try Service.apply(Service.planReplace(meso: new, dayLabel: "Upper", from: bench, to: row, scope: .allRemaining, context: ctx, now: day(0)), in: ctx)
+        let backOff = try XCTUnwrap(i.sizedRecord?.backOff)
+        XCTAssertEqual(i.sizedRecord?.exerciseId, row)
+        XCTAssertEqual(backOff.rule, "maintenance")
+        XCTAssertEqual(backOff.load, i.suggestedLoad)
+        XCTAssertEqual(backOff.sourceDate, day(-5))
+        XCTAssertEqual(backOff.sourceLoad, 100)
+    }
+
+    func test_backup_carriesTheRecord_leavesItOutWhenUnset_andRoundTripsIdentically() throws {
+        let old = try history()
+        let new = meso("New", .active, start: 1)
+        let sized = item(1, bench), unsized = item(2, "hanging_knee_raise")
+        session(new, 1, .planned, [sized, unsized])
+        PreparedProgramSeeder.sizeOpeningLoads(of: new, previous: old, context: ctx)
+        func export(_ c: ModelContext) throws -> (URL, [[String: Any]]) {
+            let url = try BackupTestSupport.exportFile(c)
+            var root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+            root["exportedAt"] = nil; root["metadata"] = nil
+            let sessions = try XCTUnwrap(root["sessions"] as? [[String: Any]])
+            return (url, sessions.flatMap { $0["items"] as? [[String: Any]] ?? [] })
+        }
+        let (url, items) = try export(ctx)
+        defer { try? FileManager.default.removeItem(at: url) }
+        XCTAssertEqual(items.filter { $0["sized"] != nil }.count, 1)
+        let restored = try BackupTestSupport.makeContainer()
+        _ = try BackupSnapshotImporter.importFullBackupJSON(from: url, modelContainer: restored)
+        let again = ModelContext(restored)
+        let back = try again.fetch(FetchDescriptor<SessionItem>()).compactMap(\.sizedRecord)
+        XCTAssertEqual(back.map(\.exerciseId), [bench])
+        XCTAssertEqual(back.first?.backOff?.sourceDate, day(-5))
+        let (second, itemsAgain) = try export(again)
+        defer { try? FileManager.default.removeItem(at: second) }
+        func text(_ rows: [[String: Any]]) throws -> [String] {
+            try rows.map { String(decoding: try JSONSerialization.data(withJSONObject: $0, options: .sortedKeys), as: UTF8.self) }.sorted()
+        }
+        XCTAssertEqual(try text(items), try text(itemsAgain))
+    }
+}

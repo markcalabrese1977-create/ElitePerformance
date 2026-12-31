@@ -311,6 +311,9 @@ nonisolated struct SessionItemBackupDTO: Codable {
     // Added (1.4): the lift the session screen's Swap replaced on this item. Absent when unset, and in old backups; older builds
     // ignore the key.
     var replacedExerciseId: String? = nil
+
+    // Added (1.4): what the opening load was sized to and from. Absent when unset, and in old backups; older builds ignore the key.
+    var sized: SizedRecord? = nil
 }
 
 // MARK: - SetLog

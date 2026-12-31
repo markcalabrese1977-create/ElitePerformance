@@ -19,6 +19,7 @@ enum BackupSchemaMap {
     static let renames: [String: String] = [
         "Session.status": "statusRaw",
         "Session.meso": "mesoBlockId",
+        "SessionItem.sizedRecordData": "sized",
         "MesoBlock.status": "statusRaw",
         "UserProfile.exemptExerciseIdsStored": "exemptExerciseIds",
         "UserProfile.maxLoadByExerciseStored": "maxLoadByExercise",
@@ -236,6 +237,13 @@ enum PopulatedStoreBuilder {
         )
         item.planEdited = true
         item.replacedExerciseId = "machine_row"
+        item.sizedRecord = SizedRecord(
+            exerciseId: "barbell_row",
+            backOff: SizedRecord.Row(load: 135, rule: "peak", sourceDate: Date(timeIntervalSince1970: 1_780_000_000), sourceLoad: 145,
+                                     sourceReps: 8, sourceRIR: 2, verdictFactor: 0.95, timeFactor: 0.9),
+            top: SizedRecord.Row(load: 155, rule: "history", sourceDate: Date(timeIntervalSince1970: 1_779_000_000), sourceLoad: 160,
+                                 sourceReps: 5, sourceRIR: 1, verdictFactor: 1, timeFactor: 0.95),
+            build: "1.4 (1) abcdef0")
         item.loadEverWritten = true
         item.loadSizedAt = day(4)
         item.sessionNote = "felt the left shoulder here"

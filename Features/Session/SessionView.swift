@@ -2688,11 +2688,13 @@ final class SessionScreenViewModel: ObservableObject {
         exercise.intensifierNotes = nil
 
         var sizedAt: Date?
+        var sized: SizedRecord?
         // The new lift's loads (`ReLift`): the slot's reps, RIR, roles and bands stay. A row with nothing to size it stays empty.
         // persist() writes them to the item's planned arrays, and the base follows the rows (`syncBase`).
         if let item = Self.sessionItem(for: exercise, in: session) {
             let loads = ReLift.loads(to: catalogExercise.id, for: item, in: session, context: context, now: Self.clock())
             if loads.backOff != nil { sizedAt = Self.clock() }
+            sized = SizedRecord(exerciseId: catalogExercise.id, backOff: loads.backOffFrom, top: loads.topFrom)
             for i in exercise.sets.indices {
                 let load = loads.load(isTop: exercise.sets[i].isTop)
                 guard load > 0 else { continue }
@@ -2725,6 +2727,7 @@ final class SessionScreenViewModel: ObservableObject {
             item.suggestedLoad = 0
             item.plannedLoadsBySet = Array(repeating: 0, count: item.plannedLoadsBySet.count)
             item.clearLoggedRows()
+            item.sizedRecord = sized      // the new lift's; the old lift's goes with its loads
             sizedByASwap[item.persistentModelID] = sizedAt
         }
     }

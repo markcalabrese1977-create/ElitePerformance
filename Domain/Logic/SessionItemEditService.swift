@@ -57,6 +57,8 @@ enum SessionItemEditService {
         let seedLoad: Double?
         /// Top-row load (`ReLift`). Nil: no top set, or nothing to size it from.
         let topLoad: Double?
+        /// What the two were sized from, stored on the item.
+        var sized: SizedRecord? = nil
     }
 
     struct ReplacePlan {
@@ -154,7 +156,8 @@ enum SessionItemEditService {
             let loads = ReLift.loads(to: to, for: item, in: session, context: context, now: now, memo: memo)
             targets.append(Target(
                 session: session, item: item, date: session.date, weekIndex: session.weekIndex,
-                waveRaw: item.waveRaw, prescription: prescriptionSummary(item), seedLoad: loads.backOff, topLoad: loads.top
+                waveRaw: item.waveRaw, prescription: prescriptionSummary(item), seedLoad: loads.backOff, topLoad: loads.top,
+                sized: SizedRecord(exerciseId: to, backOff: loads.backOffFrom, top: loads.topFrom)
             ))
         }
         return plan(targets, refusals)
@@ -271,6 +274,7 @@ enum SessionItemEditService {
             let rows = sets + item.topCount
             let seed = target.seedLoad ?? 0
             item.suggestedLoad = seed
+            item.sizedRecord = target.sized
             item.plannedLoadsBySet = Array(repeating: seed, count: sets) + Array(repeating: target.topLoad ?? 0, count: item.topCount)
 
             item.actualLoads = Array(repeating: 0.0, count: rows)
@@ -416,6 +420,7 @@ enum SessionItemEditService {
         }
 
         let replacedExerciseId: String?
+        let sized: Data?
         init(_ i: SessionItem) {
             item = i
             prescribedSets = i.prescribedSets
@@ -426,6 +431,7 @@ enum SessionItemEditService {
             plannedReps = i.plannedRepsBySet; plannedRIRs = i.plannedRIRsBySet
             order = i.order; waveRaw = i.waveRaw; priorityRaw = i.priorityRaw; intensifierRaw = i.intensifierRaw
             exerciseId = i.exerciseId; name = i.exerciseNameSnapshot; replacedExerciseId = i.replacedExerciseId
+            sized = i.sizedRecordData
             suggestedLoad = i.suggestedLoad; plannedLoads = i.plannedLoadsBySet
             actualLoads = i.actualLoads; actualReps = i.actualReps; actualRIRs = i.actualRIRs
             restPauseFlags = i.usedRestPauseFlags; restPausePatterns = i.restPausePatternsBySet
@@ -454,6 +460,7 @@ enum SessionItemEditService {
             item.plannedRepsBySet = plannedReps; item.plannedRIRsBySet = plannedRIRs
             item.setRolesBySet = roles; item.topRepMin = topRepMin; item.topRepMax = topRepMax; item.topRIR = topRIR
             item.prescribedSets = prescribedSets
+            item.sizedRecordData = sized
         }
     }
 

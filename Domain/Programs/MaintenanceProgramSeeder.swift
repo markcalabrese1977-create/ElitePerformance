@@ -481,7 +481,7 @@ enum MaintenanceProgramSeeder {
             for item in session.items {
                 let canonicalId = ExerciseCatalog.canonicalExerciseId(for: item.exerciseId)
 
-                let candidates = historicalSessions.compactMap { s -> (e1rm: Double, date: Date)? in
+                let candidates = historicalSessions.compactMap { s -> (e1rm: Double, date: Date, load: Double, reps: Int)? in
                     guard let match = s.items.first(where: {
                         ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) == canonicalId
                     }) else { return nil }
@@ -489,16 +489,16 @@ enum MaintenanceProgramSeeder {
                     let setCount = min(match.actualLoads.count, match.actualReps.count)
                     guard setCount > 0 else { return nil }
 
-                    var bestE1RM = 0.0
+                    var bestE1RM = 0.0, bestLoad = 0.0, bestReps = 0
                     for idx in 0..<setCount {
                         let load = match.actualLoads[idx]
                         let reps = match.actualReps[idx]
                         guard load > 0, reps > 0 else { continue }
                         let e1rm = E1RMCalculator.e1RM(load: load, reps: reps)
-                        bestE1RM = max(bestE1RM, e1rm)
+                        if e1rm > bestE1RM { bestE1RM = e1rm; bestLoad = load; bestReps = reps }
                     }
                     guard bestE1RM > 0 else { return nil }
-                    return (e1rm: bestE1RM, date: s.date)
+                    return (e1rm: bestE1RM, date: s.date, load: bestLoad, reps: bestReps)
                 }
 
                 guard !candidates.isEmpty else { continue }
@@ -515,6 +515,9 @@ enum MaintenanceProgramSeeder {
                                                       exerciseId: item.exerciseId, profile: profile)
                 guard rounded > 0 else { continue }
 
+                let newest = candidates.max { $0.date < $1.date }
+                item.sizedRecord = SizedRecord(exerciseId: item.exerciseId, backOff: SizedRecord.Row(
+                    load: rounded, rule: "anchor", sourceDate: newest?.date, sourceLoad: newest?.load, sourceReps: newest?.reps))
                 item.suggestedLoad = rounded
                 let setCount = max(0, item.targetSets)
                 item.plannedLoadsBySet = Array(repeating: rounded, count: setCount)

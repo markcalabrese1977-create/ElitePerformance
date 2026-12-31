@@ -299,6 +299,7 @@ enum BackupSnapshotImporter {
                 // Top-set fields: absent in old backups -> nil -> an ordinary item.
                 item.setRolesBySet = itemDTO.setRolesBySet
                 item.replacedExerciseId = itemDTO.replacedExerciseId
+                item.sizedRecord = itemDTO.sized
                 item.topRepMin = itemDTO.topRepMin
                 item.topRepMax = itemDTO.topRepMax
                 item.topRIR = itemDTO.topRIR
