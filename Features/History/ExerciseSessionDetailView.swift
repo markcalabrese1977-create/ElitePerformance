@@ -15,14 +15,16 @@ struct ExerciseSessionDetailView: View {
         )
     }
 
-    private var matchedItem: SessionItem? {
-        session.items.first(where: {
+    /// Every row of the lift in the session, in screen order.
+    static func items(of canonicalExerciseId: String, in session: Session) -> [SessionItem] {
+        session.items.filter {
             ExerciseCatalog.resolvedExerciseId(
                 rawId: $0.exerciseId,
                 snapshotName: $0.exerciseNameSnapshot,
                 fallbackName: nil
             ) == canonicalExerciseId
-        })
+        }
+        .sorted { ($0.order, $0.id?.uuidString ?? "") < ($1.order, $1.id?.uuidString ?? "") }
     }
 
     var body: some View {
@@ -36,8 +38,9 @@ struct ExerciseSessionDetailView: View {
                 }
             }
 
-            if let item = matchedItem {
-                Section("Sets") {
+            let matched = Self.items(of: canonicalExerciseId, in: session)
+            ForEach(Array(matched.enumerated()), id: \.element.persistentModelID) { position, item in
+                Section(matched.count > 1 ? "Sets · \(position + 1) of \(matched.count)" : "Sets") {
                     let setCount = max(
                         item.plannedRepsBySet.count,
                         item.plannedLoadsBySet.count,
@@ -59,7 +62,8 @@ struct ExerciseSessionDetailView: View {
                         }
                     }
                 }
-            } else {
+            }
+            if matched.isEmpty {
                 Section {
                     Text("This exercise wasn’t found in this session.")
                         .foregroundStyle(.secondary)

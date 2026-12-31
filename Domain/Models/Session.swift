@@ -1225,3 +1225,19 @@ enum WorkCounter {
     nonisolated(unsafe) static var liftIndexings = 0
 #endif
 }
+
+// MARK: - A lift listed more than once
+
+extension Session {
+    /// The rows of one lift (canonical id) in the order the screen lists them.
+    func rows(of exerciseId: String) -> [SessionItem] {
+        let lift = ExerciseCatalog.canonicalExerciseId(for: exerciseId)
+        return items.filter { ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) == lift }
+            .sorted { ($0.order, $0.id?.uuidString ?? "") < ($1.order, $1.id?.uuidString ?? "") }
+    }
+
+    /// Which of its lift's rows `item` is: 0 for the first, and for a row this session does not hold.
+    func position(of item: SessionItem) -> Int {
+        rows(of: item.exerciseId).firstIndex { $0 === item } ?? 0
+    }
+}

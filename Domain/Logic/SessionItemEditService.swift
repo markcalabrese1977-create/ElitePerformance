@@ -74,6 +74,8 @@ enum SessionItemEditService {
         let seedLoadByWave: [String: Double?]
         /// The replacement carries no load: the preview says so instead of asking for one.
         let isBodyweight: Bool
+        /// Which row of the outgoing lift in each session: 0 the first, 1 the second.
+        var occurrence = 0
 
         var isApplicable: Bool { !targets.isEmpty }
     }
@@ -115,7 +117,8 @@ enum SessionItemEditService {
         to toExerciseId: String,
         scope: ReplaceScope,
         context: ModelContext,
-        now: Date = Date()
+        now: Date = Date(),
+        occurrence: Int = 0
     ) -> ReplacePlan {
         let from = ExerciseCatalog.canonicalExerciseId(for: fromExerciseId)
         let to = ExerciseCatalog.canonicalExerciseId(for: toExerciseId)
@@ -130,12 +133,13 @@ enum SessionItemEditService {
                 if seeds[key] == nil { seeds[key] = .some(t.seedLoad) }
             }
             return ReplacePlan(meso: meso, dayLabel: dayLabel, fromExerciseId: from, toExerciseId: to,
-                               scope: scope, now: now, targets: targets, refusals: refusals, seedLoadByWave: seeds, isBodyweight: bodyweight)
+                               scope: scope, now: now, targets: targets, refusals: refusals, seedLoadByWave: seeds, isBodyweight: bodyweight,
+                               occurrence: occurrence)
         }
 
         // Sessions of this day type that carry the outgoing exercise.
         let selected = selectCandidates(
-            meso: meso, dayLabel: dayLabel, exercise: from, scope: scope, startOfToday: startOfToday
+            meso: meso, dayLabel: dayLabel, exercise: from, scope: scope, startOfToday: startOfToday, occurrence: occurrence
         )
         let candidates = selected.candidates
         var refusals = selected.refusals
@@ -173,14 +177,16 @@ enum SessionItemEditService {
         dayLabel: String?,
         exercise: String,
         scope: ReplaceScope,
-        startOfToday: Date
+        startOfToday: Date,
+        occurrence: Int = 0
     ) -> (candidates: [(session: Session, item: SessionItem)], refusals: [Refusal]) {
         var candidates: [(session: Session, item: SessionItem)] = []
         var refusals: [Refusal] = []
 
+        // A lift listed more than once: only the row at the chosen position, and no row where a session lists it fewer times.
         func item(in s: Session) -> SessionItem? {
-            s.items.sorted { $0.order < $1.order }
-                .first { ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) == exercise }
+            let rows = s.rows(of: exercise)
+            return occurrence < rows.count ? rows[occurrence] : nil
         }
 
         switch scope {
@@ -232,7 +238,7 @@ enum SessionItemEditService {
         // The plan is a preview; trust only live state. Same inputs, same `now`.
         let live = planReplace(
             meso: plan.meso, dayLabel: plan.dayLabel, from: plan.fromExerciseId, to: plan.toExerciseId,
-            scope: plan.scope, context: context, now: plan.now
+            scope: plan.scope, context: context, now: plan.now, occurrence: plan.occurrence
         )
         let plannedIDs = plan.targets.map { $0.session.persistentModelID }
         let liveIDs = live.targets.map { $0.session.persistentModelID }
@@ -3360,6 +3366,8 @@ struct RepeatedSwap: Equatable {
     /// The names the two cards show.
     var fromName = ""
     var toName = ""
+    /// Which row of the planned lift was swapped out: 0 the first, 1 the second.
+    var occurrence = 0
 
     static func == (a: RepeatedSwap, b: RepeatedSwap) -> Bool { a.key == b.key }
 
@@ -3399,8 +3407,11 @@ struct RepeatedSwap: Equatable {
                 from = x
             }
             guard from != to, let planItem = toDo.first(where: { id($0) == from }) else { return nil }
+            // The swapped row's place among the rows the plan has as X.
+            let asPlanned = session.items.filter { (record($0) ?? id($0)) == from }.sorted { $0.order < $1.order }
             let offer = RepeatedSwap(day: session.dayLabel, from: from, to: to,
-                                     fromName: ExerciseCatalog.name(of: planItem), toName: ExerciseCatalog.name(of: item))
+                                     fromName: ExerciseCatalog.name(of: planItem), toName: ExerciseCatalog.name(of: item),
+                                     occurrence: asPlanned.firstIndex { $0 === item } ?? 0)
             guard meso.declinedSwaps?.contains(offer.key) != true,
                   offer.plan(in: meso, context: context, now: now).isApplicable else { return nil }
             return offer
@@ -3409,7 +3420,8 @@ struct RepeatedSwap: Equatable {
 
     /// Replace, for every remaining session of the day.
     func plan(in meso: MesoBlock, context: ModelContext, now: Date = Date()) -> SessionItemEditService.ReplacePlan {
-        SessionItemEditService.planReplace(meso: meso, dayLabel: day, from: from, to: to, scope: .allRemaining, context: context, now: now)
+        SessionItemEditService.planReplace(meso: meso, dayLabel: day, from: from, to: to, scope: .allRemaining, context: context, now: now,
+                                           occurrence: occurrence)
     }
 
     func decline(in meso: MesoBlock, context: ModelContext) throws {

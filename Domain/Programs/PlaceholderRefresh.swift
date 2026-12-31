@@ -235,7 +235,10 @@ enum PlaceholderRefresh {
                         // A skipped session is looked past, not read as missed: its load was handed on. A pain mark on it still holds.
                         && (s.skippedAt == nil || s.items.filter(sameSlot).contains(where: hasPain))
                 }
-                let predItem = predecessor?.items.first(where: sameSlot)
+                // A lift listed more than once: the row at the same position, else (that day listed it fewer times) its first.
+                let held = predecessor?.rows(of: canonical).filter(sameSlot) ?? []
+                let position = target.position(of: item)
+                let predItem = position < held.count ? held[position] : held.first
 
                 var outcome: Outcome = .leave
                 if let predecessor, let predItem {
