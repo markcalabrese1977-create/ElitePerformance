@@ -1084,6 +1084,8 @@ struct SessionRecapComparison: Equatable {
 
     struct Line: Equatable, Identifiable {
         let exerciseId: String
+        /// The row the line is about: a lift listed twice has a line for each.
+        var itemID: UUID? = nil
         let name: String
         /// Today: "315 × 5·6·5·5", or "skipped (soreness)", or "5·5·5 reps" for a bodyweight lift.
         let today: String
@@ -1091,7 +1093,7 @@ struct SessionRecapComparison: Equatable {
         let last: String?
         /// One plain phrase: "10 lb heavier", "1 more set", "2 fewer reps", "same", "new", "skipped (pain)".
         let delta: String
-        var id: String { exerciseId }
+        var id: String { itemID?.uuidString ?? exerciseId }
     }
 
     /// "vs Legs · Nov 22 (last A week)"; waveless: "vs Legs · Nov 22".
@@ -1137,7 +1139,7 @@ struct SessionRecapComparison: Equatable {
         guard let (last, wave) = LastSameLetterPerformance.lastSession(for: session, allSessions: allSessions) else { return nil }
 
         var lines: [Line] = []
-        var seen = Set<String>()
+        var seen: [String: Int] = [:]      // rows of each lift met so far, in screen order
         let fmt = LoadFormatter(unit: unit)
         // Totals: only lifts logged in BOTH sessions, so a skipped or new lift cannot swing them.
         var todaySets = 0, lastSets = 0, matchedToday = 0, matchedLast = 0, extra = 0
@@ -1145,15 +1147,20 @@ struct SessionRecapComparison: Equatable {
 
         for item in session.items.sorted(by: { $0.order < $1.order }) {
             let canonical = ExerciseCatalog.canonicalExerciseId(for: item.exerciseId)
-            guard seen.insert(canonical).inserted else { continue }
+            let position = seen[canonical, default: 0]
+            seen[canonical] = position + 1
             let isBW = ExerciseCatalog.isBodyweight(exerciseId: item.exerciseId, customExercises: customExercises)
             let name = item.exerciseNameSnapshot ?? ExerciseCatalog.displayName(for: item.exerciseId)
             let today = LastSameLetterPerformance.workingSets(of: item, isBodyweight: isBW)
 
             // Last time's item: the same lift, on the wave the card line uses (its OWN wave), with logged sets.
             var lastSetsForLift: [LastLetterPerformance.SetEntry]?
-            for c in last.items where ExerciseCatalog.canonicalExerciseId(for: c.exerciseId) == canonical {
-                if let wave, c.waveRaw?.trimmingCharacters(in: .whitespaces).lowercased() != wave { continue }
+            let lastRows = last.rows(of: canonical).filter {
+                wave == nil || $0.waveRaw?.trimmingCharacters(in: .whitespaces).lowercased() == wave
+            }
+            // Listed once today: last time's first row with a logged set. Listed more than once: the row at the same position.
+            let candidates = session.rows(of: canonical).count > 1 ? Array(lastRows.dropFirst(position).prefix(1)) : lastRows
+            for c in candidates {
                 let s = LastSameLetterPerformance.workingSets(of: c, isBodyweight: isBW)
                 if !s.isEmpty { lastSetsForLift = s; break }
             }
@@ -1162,7 +1169,7 @@ struct SessionRecapComparison: Equatable {
                 // Never logged: not part of the recap. Skipped: shown with its reason.
                 guard let reason = skipReason(of: item) else { continue }
                 let text = "skipped (\(reason))"
-                lines.append(Line(exerciseId: item.exerciseId, name: name, today: text,
+                lines.append(Line(exerciseId: item.exerciseId, itemID: item.id, name: name, today: text,
                                   last: lastSetsForLift.map { setsText(of: $0, isBW: isBW, unit: unit) }, delta: text))
                 left.append("\(name) — skipped")
                 continue
@@ -1171,7 +1178,7 @@ struct SessionRecapComparison: Equatable {
             let todayText = setsText(of: today, isBW: isBW, unit: unit)
 
             guard let lastForLift = lastSetsForLift else {
-                lines.append(Line(exerciseId: item.exerciseId, name: name, today: todayText, last: nil, delta: "new"))
+                lines.append(Line(exerciseId: item.exerciseId, itemID: item.id, name: name, today: todayText, last: nil, delta: "new"))
                 left.append("\(name) — new")
                 continue
             }
@@ -1194,7 +1201,7 @@ struct SessionRecapComparison: Equatable {
             let setDiff = today.count - lastForLift.count
             if !isBW, setDiff != 0 { deltas.append("\(abs(setDiff)) \(setDiff > 0 ? "more" : "fewer") set\(abs(setDiff) == 1 ? "" : "s")") }
             let delta = deltas.prefix(2).joined(separator: " · ")
-            lines.append(Line(exerciseId: item.exerciseId, name: name, today: todayText,
+            lines.append(Line(exerciseId: item.exerciseId, itemID: item.id, name: name, today: todayText,
                               last: setsText(of: lastForLift, isBW: isBW, unit: unit), delta: delta))
         }
 

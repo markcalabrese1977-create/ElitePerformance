@@ -2238,7 +2238,7 @@ final class SessionScreenViewModel: ObservableObject {
             exercise.sets[setIdx] = set
 
             // 2) Sync fresh data into matching SessionItem before coaching
-            if let matchingItem = session.items.first(where: { $0.exerciseId == exercise.exerciseId }) {
+            if let matchingItem = Self.sessionItem(for: exercise, in: session) {
                 let idx = setIndex - 1
 
                 if idx >= 0 {
@@ -2913,10 +2913,7 @@ final class SessionScreenViewModel: ObservableObject {
         // This save stores every row's drafts.
         draftSave?.cancel(); draftSave = nil; unsavedDrafts = []
         for uiExercise in exercises {
-                    guard let item = Self.sessionItem(for: uiExercise, in: session)
-                    ?? session.items.first(where: { $0.exerciseId == uiExercise.exerciseId }) else {
-                        continue
-                    }
+            guard let item = Self.sessionItem(for: uiExercise, in: session) else { continue }
 
             let fingerprint = item.writeFingerprint()
             // Declared first so it runs after the stamp, which would clear it: the swap's own write is what the date records.
@@ -3060,7 +3057,7 @@ final class SessionScreenViewModel: ObservableObject {
         let all = (try? context.fetch(FetchDescriptor<Session>())) ?? []
         for i in exercises.indices {
             guard exercises[i].shortItemNote != nil,
-                  let item = Self.sessionItem(for: exercises[i], in: session) ?? session.items.first(where: { $0.exerciseId == exercises[i].exerciseId }) else { continue }
+                  let item = Self.sessionItem(for: exercises[i], in: session) else { continue }
             var ending: String?
             if !session.countsAsPerformance {
                 ending = CoachingEngine.shortItemReducedEnding
@@ -3219,7 +3216,7 @@ final class SessionScreenViewModel: ObservableObject {
                 }
             }
 
-            let matchingItem = session.items.first { $0.exerciseId == exercise.exerciseId }
+            let matchingItem = Self.sessionItem(for: exercise, in: session)
             // The one e1RM definition (Domain/Analytics): best WORKING-set Epley at the effective load; warm-ups,
             // rest-pause, drop and skipped rows are not working sets. The items are already persisted with every set change.
             let topE1RM: Double? = matchingItem.flatMap { item in
@@ -3864,9 +3861,9 @@ struct UISessionExercise: Identifiable {
     ) {
         self.topRepMin = topRepMin
         self.topRepMax = topRepMax
-        // Derive a stable UUID from exerciseId so ForEach identity is consistent
-        // across republishes of viewModel.exercises.
-        self.id = UUID(uuidString: exerciseId) ?? {
+        // The card's identity is its item's: two rows of one lift are two cards. A row with no item
+        // derives a stable UUID from exerciseId, so ForEach identity is consistent across republishes.
+        self.id = itemID ?? UUID(uuidString: exerciseId) ?? {
             let hash = exerciseId.utf8.reduce(UInt64(14695981039346656037)) { acc, byte in
                 (acc ^ UInt64(byte)) &* 1099511628211
             }
