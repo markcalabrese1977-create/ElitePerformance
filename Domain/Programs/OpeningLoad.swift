@@ -27,7 +27,7 @@ nonisolated struct SizedRecord: Codable, Equatable {
 
     init?(exerciseId: String, backOff: Row?, top: Row? = nil, build: String = SizedRecord.currentBuild) {
         guard backOff != nil || top != nil else { return nil }
-        self.exerciseId = ExerciseCatalog.canonicalExerciseId(for: exerciseId)
+        self.exerciseId = exerciseId
         self.backOff = backOff
         self.top = top
         self.build = build

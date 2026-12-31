@@ -430,7 +430,13 @@ final class SessionItem {
 
     var sizedRecord: SizedRecord? {
         get { sizedRecordData.flatMap { try? JSONDecoder().decode(SizedRecord.self, from: $0) } }
-        set { sizedRecordData = newValue.flatMap { try? JSONEncoder().encode($0) } }
+        set {
+            sizedRecordData = newValue.flatMap { record in
+                var record = record
+                record.exerciseId = ExerciseCatalog.canonicalExerciseId(for: record.exerciseId)
+                return try? JSONEncoder().encode(record)
+            }
+        }
     }
 
     /// An optional free-text note for THIS exercise in THIS session (1.4). Not carried forward: no copy path (carry-forward, next meso,

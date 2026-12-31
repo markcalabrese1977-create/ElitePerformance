@@ -1226,6 +1226,46 @@ final class SizedRecordTests: XCTestCase {
         XCTAssertEqual(second.sizedRecordData, sized)
     }
 
+    /// One back-off at `load` x 8 and one top set at `top` x 5, in the row order the roles give.
+    private func loggedWithTop(_ order: Int, _ id: String, load: Double, top: Double) -> SessionItem {
+        let i = item(order, id, load: load)
+        i.setRolesBySet = SessionItem.roles(backOffs: 3, tops: 1)
+        i.topRepMin = 5; i.topRepMax = 5; i.topRIR = 1
+        i.plannedRepsBySet = [8, 8, 8, 5]; i.plannedLoadsBySet = [load, load, load, top]; i.plannedRIRsBySet = [2, 2, 2, 1]
+        i.actualLoads = [load, load, load, top]; i.actualReps = [8, 8, 8, 5]; i.actualRIRs = [2, 2, 2, 1]; i.isCompleted = true
+        return i
+    }
+
+    private func assertTop(_ i: SessionItem, from load: Double, file: StaticString = #filePath, line: UInt = #line) throws {
+        let top = try XCTUnwrap(i.sizedRecord?.top, "no top row", file: file, line: line)
+        XCTAssertEqual(top.load, i.plannedLoadsBySet.last, file: file, line: line)
+        XCTAssertEqual(top.sourceLoad, load, file: file, line: line)
+        XCTAssertEqual(top.sourceReps, 5, file: file, line: line)
+        XCTAssertEqual(top.sourceDate, day(-5), file: file, line: line)
+    }
+
+    func test_startNextMeso_storesTheTopRowToo() throws {
+        let old = meso("Old", .active, start: -14)
+        session(old, -5, .completed, [loggedWithTop(1, bench, load: 150, top: 175)])
+        try ctx.save()
+        let plan = Service.planNextMeso(meso: old, name: "Next", startDate: day(2), endOldMesoNow: true, context: ctx, now: day(0))
+        let items = try Service.startNextMeso(plan, in: ctx).meso.sessions.flatMap(\.items)
+        XCTAssertFalse(items.isEmpty)
+        for i in items { try assertTop(i, from: 175) }
+    }
+
+    func test_replace_storesTheTopRowToo() throws {
+        let old = meso("Old", .archived, start: -30)
+        session(old, -5, .completed, [loggedWithTop(1, row, load: 100, top: 120)])
+        let new = meso("New", .active, start: 1)
+        let i = loggedWithTop(1, bench, load: 140, top: 160)
+        i.actualLoads = []; i.actualReps = []; i.actualRIRs = []; i.isCompleted = false
+        session(new, 1, .planned, [i])
+        try ctx.save()
+        _ = try Service.apply(Service.planReplace(meso: new, dayLabel: "Upper", from: bench, to: row, scope: .allRemaining, context: ctx, now: day(0)), in: ctx)
+        try assertTop(i, from: 120)
+    }
+
     func test_aFailedReplace_putsTheOldRecordBack() throws {
         try history()
         let new = meso("New", .active, start: 1)
