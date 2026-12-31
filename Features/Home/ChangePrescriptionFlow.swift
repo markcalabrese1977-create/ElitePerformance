@@ -297,7 +297,7 @@ struct ChangePrescriptionModel {
         return typed
     }
 
-    func plan(scope override: PrescriptionScope? = nil) -> SessionItemEditService.ChangePlan? {
+    func plan(scope override: PrescriptionScope? = nil, includeEdited: Bool = false) -> SessionItemEditService.ChangePlan? {
         guard let meso = session.meso else { return nil }
         let chosen = override ?? scope
         let serviceScope: SessionItemEditService.ReplaceScope = chosen == .thisSession ? .thisSession(session) : .allRemaining
@@ -305,7 +305,7 @@ struct ChangePrescriptionModel {
         let letters: Set<String>? = (showsLetters && chosen == .weekType) ? Set(letter.map { [$0] } ?? []) : nil
         return SessionItemEditService.planChangePrescription(
             meso: meso, dayLabel: session.dayLabel, exerciseId: item.exerciseId, letters: letters,
-            includeDeload: false, scope: serviceScope, change: change, now: now
+            includeDeload: false, scope: serviceScope, change: change, includeEdited: includeEdited, now: now
         )
     }
 
@@ -372,11 +372,20 @@ struct ChangePrescriptionModel {
         let name = ExerciseCatalog.displayName(for: plan.exerciseId)
         let n = plan.targets.count
         let scope = MultiSessionCopy.scopeSummary(waves: plan.targets.map(\.waveRaw), weeks: plan.targets.map(\.weekIndex))
-        return "\(name): \(changeSummary(plan)) in \(n) sessions (\(scope)). Change?"
+        let skipped = SkippedSessions.lines(plan.refusals.map { ($0.session.date, skipReason($0.reason)) })
+        let asked = n == 0 ? "\(name): no other session would change." : "\(name): \(changeSummary(plan)) in \(n) sessions (\(scope)). Change?"
+        return ([asked] + skipped).joined(separator: "\n")
+    }
+
+    static func skipReason(_ reason: SessionItemEditService.RefusalReason) -> String {
+        reason == .planEdited ? SkippedSessions.editedByYou : ReplaceExerciseModel.reasonText(reason)
     }
 
     /// True when the apply reaches more than one session: it needs the confirmation, the backup and the undo.
     static func isMultiSession(_ plan: SessionItemEditService.ChangePlan) -> Bool { plan.targets.count > 1 }
+
+    /// Asked before applying: more than one session changes, or a hand-edited one is being left out.
+    static func needsConfirmation(_ plan: SessionItemEditService.ChangePlan) -> Bool { isMultiSession(plan) || plan.editedSkipped > 0 }
 
     static func confirmTitle(count: Int) -> String { "Apply to \(count)" }
 
@@ -637,10 +646,15 @@ private struct ChangePrescriptionForm: View {
                 Section { } footer: { Text(ChangePrescriptionModel.unchangedFooter) }
             }
             .seedBackupGuard(seedGuard)
-            .alert("Change \(pendingConfirm?.targets.count ?? 0) sessions?", isPresented: Binding(
+            .alert(pendingConfirm.map { $0.targets.count == 1 ? "Change 1 session?" : "Change \($0.targets.count) sessions?" } ?? "", isPresented: Binding(
                 get: { pendingConfirm != nil }, set: { if !$0 { pendingConfirm = nil } }
             ), presenting: pendingConfirm) { pending in
-                Button("Change") { applyMulti(pending) }
+                if !pending.targets.isEmpty { Button("Change") { applyMulti(pending) } }
+                if pending.editedSkipped > 0 {
+                    Button(pending.editedSkipped == 1 ? SkippedSessions.include : SkippedSessions.includeSeveral) {
+                        if let all = model.plan(includeEdited: true) { applyMulti(all) }
+                    }
+                }
                 Button("Cancel", role: .cancel) { }
             } message: { pending in
                 Text(ChangePrescriptionModel.confirmationMessage(pending))
@@ -659,7 +673,7 @@ private struct ChangePrescriptionForm: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
-                .disabled(!(plan?.isApplicable ?? false))
+                .disabled(!(plan.map { $0.isApplicable || $0.editedSkipped > 0 } ?? false))
                 .padding()
                 .background(.bar)
             }
@@ -669,7 +683,7 @@ private struct ChangePrescriptionForm: View {
     private func confirm() {
         guard let plan else { return }
         errorMessage = nil
-        guard ChangePrescriptionModel.isMultiSession(plan) else {
+        guard ChangePrescriptionModel.needsConfirmation(plan) else {
             switch model.apply(plan) {
             case .success: onFinish()
             case .failure(let failure): errorMessage = failure.message

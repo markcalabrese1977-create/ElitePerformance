@@ -1332,3 +1332,71 @@ final class RepeatedSwapTests: SkipSessionTestCase {
         XCTAssertTrue(offers(m).isEmpty)
     }
 }
+
+// MARK: - What a change leaves out
+
+/// Three "Upper A" sessions still ahead; the middle one was edited by hand.
+@MainActor
+final class LeftOutSessionTests: SkipSessionTestCase {
+    private func make() throws -> (ctx: ModelContext, block: MesoBlock, source: Session, later: [Session]) {
+        let ctx = try context(), b = block(ctx)
+        let source = session(ctx, b, at(12, 18, 5), item(100))
+        let later = [at(12, 25, 5), at(12, 32, 5)].enumerated().map { session(ctx, b, $1, week: 2 + $0, item(100)) }
+        for (n, s) in ([source] + later).enumerated() { s.programIndex = n }
+        later[0].items[0].planEdited = true
+        later[0].items[0].plannedLoadsBySet = [135, 135, 135]
+        try ctx.save()
+        pin(at(12, 18, 18))
+        return (ctx, b, source, later)
+    }
+
+    private func change(_ b: MesoBlock, includeEdited: Bool = false) -> SessionItemEditService.ChangePlan {
+        SessionItemEditService.planChangePrescription(meso: b, dayLabel: "Upper A", exerciseId: "bench_press",
+                                                      change: PrescriptionChange(repRange: 10...12), includeEdited: includeEdited, now: at(12, 18, 18))
+    }
+
+    func test_changePrescription_namesTheEditedSession() throws {
+        let m = try make()
+        let plan = change(m.block)
+        XCTAssertEqual(plan.targets.count, 2)
+        XCTAssertTrue(ChangePrescriptionModel.needsConfirmation(plan))
+        let day = at(12, 25).formatted(.dateTime.month(.abbreviated).day())
+        XCTAssertTrue(ChangePrescriptionModel.confirmationMessage(plan).contains("Skipped 1: \(day), edited by you"))
+    }
+
+    func test_changePrescription_includeIt_changesTheEditedSessionToo() throws {
+        let m = try make()
+        let plan = change(m.block, includeEdited: true)
+        XCTAssertEqual(plan.targets.count, 3)
+        XCTAssertEqual(try SessionItemEditService.applyChange(plan, in: m.ctx).sessionsChanged, 3)
+        XCTAssertEqual(m.later[0].items[0].repMin, 10)
+        XCTAssertEqual(m.later[0].items[0].plannedLoadsBySet, [135, 135, 135], "the hand-set load stays")
+        XCTAssertTrue(m.later[0].items[0].planEdited, "and so does its protection from carry-forward")
+    }
+
+    func test_changePrescription_aStartedEditedSession_isNotOfferedForInclusion() throws {
+        let m = try make()
+        m.later[0].items[0].actualReps = [8, 0, 0]
+        XCTAssertEqual(change(m.block).editedSkipped, 0)
+        XCTAssertEqual(change(m.block, includeEdited: true).targets.count, 2)
+    }
+
+    func test_applyForward_namesTheEditedSession_andIncludeItChangesIt() throws {
+        let m = try make()
+        m.source.items[0].repMin = 10; m.source.items[0].repMax = 12
+        let skips = ProgramPlanPropagationService.skips(from: m.source, in: m.ctx, now: at(12, 18, 18))
+        XCTAssertEqual(skips.map(\.reason), [SkippedSessions.editedByYou])
+        XCTAssertEqual(skips.map(\.date), [m.later[0].date])
+
+        ProgramPlanPropagationService.applyPlanEditsForward(from: m.source, in: m.ctx, now: at(12, 18, 18))
+        XCTAssertEqual(m.later.map { $0.items[0].repMin }, [6, 10], "control: left as it is")
+        ProgramPlanPropagationService.applyPlanEditsForward(from: m.source, in: m.ctx, includeEdited: true, now: at(12, 18, 18))
+        XCTAssertEqual(m.later.map { $0.items[0].repMin }, [10, 10])
+    }
+
+    func test_otherReasons_areNamed_oneLineEach_theEditedOnesFirst() {
+        let day = { self.at(12, $0).formatted(.dateTime.month(.abbreviated).day()) }
+        XCTAssertEqual(SkippedSessions.lines([(at(12, 20), "deload week"), (at(12, 27), "edited by you"), (at(12, 13), "edited by you")]),
+                       ["Skipped 2: \(day(13)), \(day(27)), edited by you", "Skipped 1: \(day(20)), deload week"])
+    }
+}

@@ -720,6 +720,9 @@ extension SessionItemEditService {
         let targets: [PrescriptionTarget]
         let refusals: [Refusal]
 
+        /// "Include it" was chosen: hand-edited sessions are changed like the others.
+        var includeEdited = false
+
         var isApplicable: Bool { !targets.isEmpty }
         /// Sessions skipped because the lifter edited their plan by hand.
         var editedSkipped: Int { refusals.filter { $0.reason == .planEdited }.count }
@@ -752,6 +755,7 @@ extension SessionItemEditService {
         includeDeload: Bool = false,
         scope: ReplaceScope = .allRemaining,
         change: PrescriptionChange,
+        includeEdited: Bool = false,
         now: Date = Date()
     ) -> ChangePlan {
         let exercise = ExerciseCatalog.canonicalExerciseId(for: exerciseId)
@@ -770,13 +774,14 @@ extension SessionItemEditService {
             if key == "deload", !includeDeload, !meso.isMaintenance, !change.isNoteOnly {
                 refusals.append(Refusal(session: session, reason: .deload)); continue
             }
-            // A hand-edited plan is the lifter's: "all remaining" leaves it and says so (this-session is an explicit edit).
-            // A note is not part of the plan the lifter edited: a change that carries ONLY a note still reaches it.
-            if case .allRemaining = scope, item.planEdited, !change.isNoteOnly {
-                refusals.append(Refusal(session: session, reason: .planEdited)); continue
-            }
+            // Safety first: a session that cannot be changed at all is never offered as "edited by you, include it".
             if let reason = safetyRefusal(meso: meso, session: session) {
                 refusals.append(Refusal(session: session, reason: reason)); continue
+            }
+            // A hand-edited plan is the lifter's: "all remaining" leaves it and says so (this-session is an explicit edit).
+            // A note is not part of the plan the lifter edited: a change that carries ONLY a note still reaches it.
+            if case .allRemaining = scope, item.planEdited, !change.isNoteOnly, !includeEdited {
+                refusals.append(Refusal(session: session, reason: .planEdited)); continue
             }
             let before = PrescriptionValues(item)
             let after = before.applying(change)
@@ -794,7 +799,7 @@ extension SessionItemEditService {
         }
         return ChangePlan(meso: meso, dayLabel: dayLabel, exerciseId: exercise, letters: normalizedLetters,
                           includeDeload: includeDeload, scope: scope, change: change, now: now,
-                          targets: targets, refusals: refusals)
+                          targets: targets, refusals: refusals, includeEdited: includeEdited)
     }
 
     /// The number of sessions a prescription change in this scope would reach, independent of any particular change:
@@ -842,7 +847,7 @@ extension SessionItemEditService {
 
         let live = planChangePrescription(
             meso: plan.meso, dayLabel: plan.dayLabel, exerciseId: plan.exerciseId, letters: plan.letters,
-            includeDeload: plan.includeDeload, scope: plan.scope, change: plan.change, now: plan.now
+            includeDeload: plan.includeDeload, scope: plan.scope, change: plan.change, includeEdited: plan.includeEdited, now: plan.now
         )
         let plannedIDs = plan.targets.map { $0.session.persistentModelID }
         let liveIDs = live.targets.map { $0.session.persistentModelID }
@@ -3381,5 +3386,24 @@ struct RepeatedSwap: Equatable {
         guard meso.declinedSwaps?.contains(key) != true else { return }
         meso.declinedSwaps = (meso.declinedSwaps ?? []) + [key]
         try context.save()
+    }
+}
+
+// MARK: - Naming what a change leaves out
+
+/// "Skipped 1: Jan 5, edited by you". One line per reason; only the hand-edited ones can be included.
+enum SkippedSessions {
+    static let editedByYou = "edited by you"
+    static let include = "Include it"
+    static let includeSeveral = "Include them"
+
+    static func lines(_ entries: [(date: Date, reason: String)]) -> [String] {
+        var reasons: [String] = []
+        for e in entries where !reasons.contains(e.reason) { reasons.append(e.reason) }
+        if let at = reasons.firstIndex(of: editedByYou) { reasons.insert(reasons.remove(at: at), at: 0) }
+        return reasons.map { reason in
+            let dates = entries.filter { $0.reason == reason }.map(\.date).sorted()
+            return "Skipped \(dates.count): \(dates.map { $0.formatted(.dateTime.month(.abbreviated).day()) }.joined(separator: ", ")), \(reason)"
+        }
     }
 }

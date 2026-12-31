@@ -69,6 +69,30 @@ struct ProgramPlanPropagationService {
         return out.sorted { ($0.date, $0.programIndex ?? 0) < ($1.date, $1.programIndex ?? 0) }
     }
 
+    /// The later sessions of the source's place that a propagation does not fully reach, with why. Only `edited` ones can be included.
+    static func skips(from source: Session, in context: ModelContext, now: Date = Date()) -> [(date: Date, reason: String)] {
+        guard !WavePrescriptionGuard.isWaveBasedBlock(source), let slot = source.daySlot, let meso = source.meso else { return [] }
+        let reached = Set(targets(from: source, in: context, now: now).map(\.persistentModelID))
+        let waves = waveLetters(source), ids = Set(source.items.map(\.exerciseId))
+        var out: [(date: Date, reason: String)] = []
+        for (week, sessions) in Dictionary(grouping: meso.sessions, by: { $0.weekIndex }) where week > source.weekIndex {
+            let slots = DaySlot.slots(ofWeek: sessions)
+            for s in sessions where slots[s.persistentModelID] == slot && waveLetters(s) == waves {
+                if !reached.contains(s.persistentModelID) {
+                    if s.status == .inProgress { out.append((s.date, "in progress")) }
+                    continue
+                }
+                // A hand-edited lift is left when the source has it (its plan) or no longer has it (its removal).
+                if s.items.contains(where: { $0.planEdited && (!isDeloadSession(s) || !ids.contains($0.exerciseId)) }) {
+                    out.append((s.date, SkippedSessions.editedByYou))
+                } else if isDeloadSession(s) {
+                    out.append((s.date, "deload week, keeps its own sets and reps"))
+                }
+            }
+        }
+        return out.sorted { $0.date < $1.date }
+    }
+
     static func preview(from source: Session, in context: ModelContext, now: Date = Date()) -> Preview {
         var skipped = 0, sessionsSkipping = 0
         let targets = targets(from: source, in: context, now: now)
@@ -96,6 +120,7 @@ struct ProgramPlanPropagationService {
     static func applyPlanEditsForward(
         from programSession: Session,
         in context: ModelContext,
+        includeEdited: Bool = false,
         now: Date = Date()
     ) -> Preview {
         // Wave-based blocks are never valid targets: the copy below rewrites
@@ -117,14 +142,14 @@ struct ProgramPlanPropagationService {
             for future in futurePlannedSameDay {
 
                 // 1) Delete future items not present in source
-                let toDelete = future.items.filter { !sourceIds.contains($0.exerciseId) && !$0.planEdited }
+                let toDelete = future.items.filter { !sourceIds.contains($0.exerciseId) && (includeEdited || !$0.planEdited) }
                 for item in toDelete {
                     context.delete(item)
                 }
 
                 // 2) Update matched items — plan fields only, never exerciseId. A deload week keeps its own prescription.
                 for src in sourceItems where !isDeloadSession(future) {
-                    if let dst = future.items.first(where: { $0.exerciseId == src.exerciseId }), !dst.planEdited {
+                    if let dst = future.items.first(where: { $0.exerciseId == src.exerciseId }), includeEdited || !dst.planEdited {
                         let fingerprint = dst.writeFingerprint()
                         defer { dst.stampIfChanged(since: fingerprint) }
                         dst.order = src.order
