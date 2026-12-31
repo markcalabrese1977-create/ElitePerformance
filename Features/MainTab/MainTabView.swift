@@ -122,86 +122,10 @@ struct TodayTabView: View {
     var body: some View {
         NavigationStack {
             List {
-                if showBackupBanner {
-                    Section {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Label(autoBackup.iCloudAvailability == .available ? "No verified iCloud backup in the last 7 days" : "iCloud backups are unavailable",
-                                  systemImage: "exclamationmark.icloud")
-                                .font(.subheadline.bold())
-                            Text(autoBackup.iCloudAvailability.explanation.map { $0 + " Your training history lives only on this device until a backup reaches iCloud." }
-                                 ?? "Your training history lives only on this device until a backup reaches iCloud. Check Settings → Backup.")
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                            // The buttons sit in a row when they fit, one under the other when they do not (iPhone SE width,
-                            // accessibility text sizes: a row squeezed "Use local backups only" into a column of single letters).
-                            ViewThatFits(in: .horizontal) {
-                                HStack { bannerButtons }
-                                VStack(alignment: .leading) { bannerButtons }
-                            }
-                            .buttonStyle(.bordered)
-                        }
-                        .padding(.vertical, 4)
-                    }
-                }
-
-                // Closing the welcome sheet (or a failed setup) leaves no program: Today offers the way back in.
-                if data.value != nil && sessions.isEmpty {
-                    Section {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("No program yet")
-                                .font(.headline)
-                            Text("Answer a few questions and get a program built for your schedule and equipment.")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                            Button("Set up your program") { AppRoute.shared.openOnboarding() }
-                                .buttonStyle(.borderedProminent)
-                        }
-                        .padding(.vertical, 4)
-                    }
-                }
-
-                if !unfinishedSessions.isEmpty {
-                    Section(header: Text("Unfinished")) {
-                        ForEach(unfinishedSessions) { session in
-                            NavigationLink {
-                                SessionView(session: session)
-                            } label: {
-                                SessionSummaryRow(session: session, scheduled: false)
-                            }
-                            .accessibilityIdentifier("unfinishedCard")
-                        }
-                    }
-                }
-
-                if !recentlyMissed.isEmpty {
-                    Section(header: Text("Missed")) {
-                        ForEach(recentlyMissed) { session in
-                            OverdueSessionCard(session: session, onPlace: { placing = $0 }, onSkip: { skipping = $0 })
-                        }
-                    }
-                }
-
-                if let line = data.value?.scheduledLine {
-                    Section {
-                        Text(line).font(.footnote).foregroundStyle(.orange)
-                    }
-                }
-
-                Section {
-                    headerCard
-                }
-
-                if !upcomingSessions.isEmpty {
-                    Section(header: Text("Upcoming")) {
-                        ForEach(upcomingSessions) { session in
-                            NavigationLink {
-                                SessionView(session: session)
-                            } label: {
-                                SessionSummaryRow(session: session, scheduled: TodaySessions.isScheduled(session))
-                            }
-                        }
-                    }
-                }
+                ForEach(TodaySessions.cards(unfinished: !unfinishedSessions.isEmpty, backupBanner: showBackupBanner,
+                                            noProgram: data.value != nil && sessions.isEmpty, missed: !recentlyMissed.isEmpty,
+                                            scheduledLine: data.value?.scheduledLine != nil, upcoming: !upcomingSessions.isEmpty),
+                        id: \.self) { card($0) }
             }
             .listStyle(.insetGrouped)
             .clearsFloatingTabBar()
@@ -243,6 +167,83 @@ struct TodayTabView: View {
                 Button("Cancel", role: .cancel) { skipping = nil }
             } message: {
                 Text(NothingLoggedText.message)
+            }
+        }
+    }
+
+    /// One card of Today. Which are shown, and in what order, is `TodaySessions.cards`.
+    @ViewBuilder private func card(_ card: TodaySessions.Card) -> some View {
+        switch card {
+        case .unfinished:
+            Section(header: Text("Unfinished")) {
+                ForEach(unfinishedSessions) { session in
+                    NavigationLink {
+                        SessionView(session: session)
+                    } label: {
+                        SessionSummaryRow(session: session, scheduled: false)
+                    }
+                    .accessibilityIdentifier("unfinishedCard")
+                }
+            }
+        case .backupBanner:
+            Section {
+                VStack(alignment: .leading, spacing: 8) {
+                    Label(autoBackup.iCloudAvailability == .available ? "No verified iCloud backup in the last 7 days" : "iCloud backups are unavailable",
+                          systemImage: "exclamationmark.icloud")
+                        .font(.subheadline.bold())
+                    Text(autoBackup.iCloudAvailability.explanation.map { $0 + " Your training history lives only on this device until a backup reaches iCloud." }
+                         ?? "Your training history lives only on this device until a backup reaches iCloud. Check Settings → Backup.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    // The buttons sit in a row when they fit, one under the other when they do not (iPhone SE width,
+                    // accessibility text sizes: a row squeezed "Use local backups only" into a column of single letters).
+                    ViewThatFits(in: .horizontal) {
+                        HStack { bannerButtons }
+                        VStack(alignment: .leading) { bannerButtons }
+                    }
+                    .buttonStyle(.bordered)
+                }
+                .padding(.vertical, 4)
+            }
+        // Closing the welcome sheet (or a failed setup) leaves no program: Today offers the way back in.
+        case .noProgram:
+            Section {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("No program yet")
+                        .font(.headline)
+                    Text("Answer a few questions and get a program built for your schedule and equipment.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Button("Set up your program") { AppRoute.shared.openOnboarding() }
+                        .buttonStyle(.borderedProminent)
+                }
+                .padding(.vertical, 4)
+            }
+        case .missed:
+            Section(header: Text("Missed")) {
+                ForEach(recentlyMissed) { session in
+                    OverdueSessionCard(session: session, onPlace: { placing = $0 }, onSkip: { skipping = $0 })
+                }
+            }
+        case .scheduledLine:
+            if let line = data.value?.scheduledLine {
+                Section {
+                    Text(line).font(.footnote).foregroundStyle(.orange)
+                }
+            }
+        case .session:
+            Section {
+                headerCard
+            }
+        case .upcoming:
+            Section(header: Text("Upcoming")) {
+                ForEach(upcomingSessions) { session in
+                    NavigationLink {
+                        SessionView(session: session)
+                    } label: {
+                        SessionSummaryRow(session: session, scheduled: TodaySessions.isScheduled(session))
+                    }
+                }
             }
         }
     }
@@ -726,6 +727,16 @@ enum TodaySessions {
         return (visible(sessions, now: now, calendar: calendar) + scheduled(sessions))
             .filter { $0.date >= tomorrowStart }
             .sorted { $0.date < $1.date }
+    }
+
+    /// The cards of Today. `session` is the one with today's (or the next) session.
+    enum Card: CaseIterable { case unfinished, backupBanner, noProgram, missed, scheduledLine, session, upcoming }
+
+    /// The cards shown, top to bottom, on Fixed and Flexible alike: an unfinished session comes before everything, the warnings included.
+    static func cards(unfinished: Bool, backupBanner: Bool, noProgram: Bool, missed: Bool, scheduledLine: Bool, upcoming: Bool) -> [Card] {
+        let shown: [Card: Bool] = [.unfinished: unfinished, .backupBanner: backupBanner, .noProgram: noProgram, .missed: missed,
+                                   .scheduledLine: scheduledLine, .session: true, .upcoming: upcoming]
+        return Card.allCases.filter { shown[$0] == true }
     }
 
     /// Sessions of any block that was started (not a scheduled one) left unfinished on an earlier day, oldest first.

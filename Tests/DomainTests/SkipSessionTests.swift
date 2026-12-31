@@ -1172,6 +1172,27 @@ final class UnfinishedSessionTests: SkipSessionTestCase {
         XCTAssertFalse(TodaySessions.upcoming(rest, now: now).contains { $0 === open })
     }
 
+    /// Everything else Today can show is showing too, the backup warning included.
+    private func cards(_ sessions: [Session]) -> [TodaySessions.Card] {
+        let now = at(12, 21, 9), rest = TodaySessions.withoutUnfinished(sessions, now: now)
+        return TodaySessions.cards(unfinished: !TodaySessions.unfinished(sessions, now: now).isEmpty, backupBanner: true,
+                                   noProgram: false, missed: true, scheduledLine: true,
+                                   upcoming: !TodaySessions.upcoming(rest, now: now).isEmpty)
+    }
+
+    func test_today_theUnfinishedCardIsFirst_onAFixedBlock() throws {
+        let (_, open, next, _) = try leftOpen()
+        XCTAssertEqual(cards([open, next]), [.unfinished, .backupBanner, .missed, .scheduledLine, .session, .upcoming])
+    }
+
+    func test_today_theUnfinishedCardIsFirst_onAFlexibleBlock() throws {
+        let (ctx, open, next, b) = try leftOpen()
+        b.scheduleStyle = ScheduleStyle.flexible.rawValue
+        let later = session(ctx, b, at(12, 28, 5), week: 3, item(0))
+        open.programIndex = 0; next.programIndex = 1; later.programIndex = 2
+        XCTAssertEqual(cards([open, next, later]), [.unfinished, .backupBanner, .missed, .scheduledLine, .session, .upcoming])
+    }
+
     func test_today_nothingLogged_orFinished_orSkipped_isNotUnfinished() throws {
         let ctx = try context(), b = block(ctx)
         let untouched = session(ctx, b, at(12, 11, 5), item())
