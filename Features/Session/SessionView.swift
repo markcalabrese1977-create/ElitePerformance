@@ -43,6 +43,8 @@ struct SessionView: View {
     @State private var finishReadinessContinues = false
     /// Finish with no set logged: "Nothing was logged. Skip this session?"
     @State private var showNothingLogged = false
+    /// "Skip remaining sets and finish", asked first.
+    @State private var showSkipRemaining = false
     /// A swap picked for an exercise with logged sets, held until the lifter agrees to lose them.
     @State private var pendingSwap: (index: Int, replacement: CatalogExercise, question: String)?
 
@@ -329,6 +331,8 @@ struct SessionView: View {
                     isEnabled: true,
                     onComplete: { requestFinish() }
                 )
+            } else if viewModel.canSkipRemaining {
+                skipRemainingBar
             }
         }
         .onAppear {
@@ -385,6 +389,15 @@ struct SessionView: View {
             Button("OK", role: .cancel) { }
         } message: { reason in
             Text(reason)
+        }
+        .alert(UnfinishedText.title, isPresented: $showSkipRemaining) {
+            Button(UnfinishedText.confirm) {
+                viewModel.skipRemainingSets(context: modelContext)
+                requestFinish()
+            }
+            Button("Cancel", role: .cancel) { }
+        } message: {
+            Text(UnfinishedText.message(open: viewModel.openSetCount))
         }
         .alert(NothingLoggedText.title, isPresented: $showNothingLogged) {
             Button(NothingLoggedText.skip, role: .destructive) {
@@ -592,6 +605,24 @@ struct SessionView: View {
         return formatter.string(from: viewModel.sessionDate)
     }
     
+    /// A session left unfinished on an earlier day: close it without opening every card.
+    private var skipRemainingBar: some View {
+        VStack(spacing: 10) {
+            Divider()
+            Button { showSkipRemaining = true } label: {
+                Text(UnfinishedText.button)
+                    .fontWeight(.semibold)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 4)
+            }
+            .buttonStyle(.borderedProminent)
+            .accessibilityIdentifier("skipRemainingAndFinish")
+        }
+        .padding(.horizontal, 16)
+        .padding(.bottom, 10)
+        .background(.ultraThinMaterial)
+    }
+
     private var completionBanner: some View {
         HStack(spacing: 8) {
             Image(systemName: "checkmark.circle.fill")
@@ -1715,6 +1746,16 @@ enum NothingLoggedText {
     static let message = "It's marked as skipped, and the rest of your plan doesn't change. Skipped sessions aren't listed in History."
     static let skip = "Skip session"
     static let goBack = "Go back"
+}
+
+/// A session with logged sets, left unfinished on an earlier day.
+enum UnfinishedText {
+    static let button = "Skip remaining sets and finish"
+    static let title = "Skip the remaining sets?"
+    static let confirm = "Skip and finish"
+    static func message(open: Int) -> String {
+        "\(open) \(open == 1 ? "set" : "sets") not done will be marked skipped, and the session finished on its own date."
+    }
 }
 
 // MARK: - View Model
@@ -2907,11 +2948,7 @@ final class SessionScreenViewModel: ObservableObject {
 
         // When the work ended: the moment the last planned row was logged or skipped, stamped once. `finish` keeps it, so the session's
         // date and length are those of the work, whenever Finish is tapped (or the launch pass finishes it).
-        if everyRowDone, !exercises.isEmpty, session.completedAt == nil {
-            let now = Self.clock()
-            session.completedAt = now
-            session.date = now
-        }
+        if everyRowDone, !exercises.isEmpty { stampWorkEnded() }
 
         // A finished session saved again (an edited set, a note): it is history. Carry-forward reads it, and never writes a baseline
         // into it or moves a set count for it again.
@@ -3143,6 +3180,44 @@ final class SessionScreenViewModel: ObservableObject {
         CoachingEngine.lifterNoteDue(asOf: session, allSessions: (try? context.fetch(FetchDescriptor<Session>())) ?? [], policy: .shipped)
     }
 
+    /// Stamps when the work ended, once, and with it the session's date: now.
+    ///
+    /// A session begun on an earlier day keeps its own date: closing it later does not move the workout to that day. Its work ended
+    /// when it was left, and nothing recorded when that was, so its start stands for it; still under way past midnight, it is now.
+    private func stampWorkEnded(calendar: Calendar = .current) {
+        guard session.completedAt == nil else { return }
+        let now = Self.clock()
+        let started = session.startedAt ?? session.date
+        guard session.hasLoggedSet, session.date < calendar.startOfDay(for: now), started < calendar.startOfDay(for: now) else {
+            session.completedAt = now
+            session.date = now
+            return
+        }
+        session.completedAt = now.timeIntervalSince(started) < Self.stillUnderWay ? now : started
+    }
+
+    private static let stillUnderWay: TimeInterval = 6 * 3600
+
+    // MARK: Closing a session left unfinished
+
+    /// The planned rows neither logged nor skipped.
+    var openSetCount: Int {
+        exercises.reduce(0) { sum, e in sum + e.sets.filter { e.isPlannedRow($0) && $0.status != .completed && !$0.status.isAnySkip }.count }
+    }
+
+    /// "Skip remaining sets and finish" is offered for a session left unfinished on an earlier day that still has open rows.
+    var canSkipRemaining: Bool { openSetCount > 0 && session.isUnfinished(asOf: Self.clock()) }
+
+    /// Every open planned row becomes a plain skip, with no reason: nothing about the next session's loads is held by it, and a
+    /// reason already chosen on a row stays. Finish follows, as for any session.
+    func skipRemainingSets(context: ModelContext) {
+        for exercise in exercises {
+            for set in exercise.sets where exercise.isPlannedRow(set) && set.status != .completed && !set.status.isAnySkip {
+                skipSet(exerciseID: exercise.id, setIndex: set.index, reason: .none, context: context)
+            }
+        }
+    }
+
     /// Every planned row was skipped and no set was logged, on a session that was never finished: Finish skips it instead of completing it
     /// (the screen asks first). A session finished before keeps its history: finishing it again updates that row, as it always did.
     func finishWouldSkip(using context: ModelContext) -> Bool {
@@ -3194,11 +3269,7 @@ final class SessionScreenViewModel: ObservableObject {
         let firstFinish = !wasCompleted && existing.isEmpty
 
         // `persist` stamped when the work ended (the last planned row). Only a session that reached this point without that stamp takes "now".
-        if session.completedAt == nil {
-            let now = Self.clock()
-            session.completedAt = now
-            session.date = now
-        }
+        stampWorkEnded()
         session.status = .completed
         markReadinessFinished()       // the last answer before this point is the answer
         // What was typed and never logged (an extra row) is dropped, on screen too, so a later save cannot put it back.

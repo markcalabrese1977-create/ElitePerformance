@@ -175,6 +175,12 @@ final class Session {
         return items.contains { $0.actualReps.contains { $0 > 0 } }
     }
 
+    /// Sets were logged, it was never finished (or skipped), and it is dated before today: Today shows it as "Unfinished", and
+    /// closing it keeps its own date.
+    func isUnfinished(asOf now: Date, calendar: Calendar = .current) -> Bool {
+        status != .completed && skippedAt == nil && date < calendar.startOfDay(for: now) && hasLoggedSet
+    }
+
     /// Completed with at least one logged set: the ONE test for counting sessions and for comparing with an earlier one. A session
     /// completed with every set skipped (stored by earlier versions; Finish skips it now) is history, not a workout.
     /// `SessionRecord.isPerformed` (analytics) and `SessionBackupDTO.isPerformed` (a backup file) are the same test.

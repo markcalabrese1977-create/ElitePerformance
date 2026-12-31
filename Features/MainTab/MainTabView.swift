@@ -88,6 +88,7 @@ struct TodayTabView: View {
         let upcoming: [Session]
         let today: Session?
         let missed: [Session]
+        let unfinished: [Session]
         let scheduledLine: String?
         let next: Session?
     }
@@ -96,10 +97,11 @@ struct TodayTabView: View {
         RecomputeCounter.count("today", context)
         let sessions = (try? context.fetch(FetchDescriptor<Session>(sortBy: [SortDescriptor(\Session.date)]))) ?? []
         RecomputeCounter.count("recentlyMissed", context)
+        let rest = TodaySessions.withoutUnfinished(sessions)
         return TodayData(sessions: sessions, hasCompleted: sessions.contains { $0.status == .completed },
-                         upcoming: TodaySessions.upcoming(sessions), today: TodaySessions.today(sessions),
-                         missed: SessionItemEditService.recentlyMissed(in: sessions),
-                         scheduledLine: ScheduledBlockService.todayLine(in: sessions), next: TodaySessions.next(sessions))
+                         upcoming: TodaySessions.upcoming(rest), today: TodaySessions.today(rest),
+                         missed: SessionItemEditService.recentlyMissed(in: sessions), unfinished: TodaySessions.unfinished(sessions),
+                         scheduledLine: ScheduledBlockService.todayLine(in: sessions), next: TodaySessions.next(rest))
     }
 
     // A session deleted since the last read is left out, never touched.
@@ -107,6 +109,7 @@ struct TodayTabView: View {
     private var upcomingSessions: [Session] { data.value?.upcoming.filter(\.isLive) ?? [] }
     private var todaySession: Session? { data.value?.today.flatMap { $0.isLive ? $0 : nil } }
     private var recentlyMissed: [Session] { data.value?.missed.filter(\.isLive) ?? [] }
+    private var unfinishedSessions: [Session] { data.value?.unfinished.filter(\.isLive) ?? [] }
     private var nextSession: Session? { data.value?.next.flatMap { $0.isLive ? $0 : nil } }
 
     /// True when today has a planned (not started) session that can be pushed.
@@ -154,6 +157,19 @@ struct TodayTabView: View {
                                 .buttonStyle(.borderedProminent)
                         }
                         .padding(.vertical, 4)
+                    }
+                }
+
+                if !unfinishedSessions.isEmpty {
+                    Section(header: Text("Unfinished")) {
+                        ForEach(unfinishedSessions) { session in
+                            NavigationLink {
+                                SessionView(session: session)
+                            } label: {
+                                SessionSummaryRow(session: session, scheduled: false)
+                            }
+                            .accessibilityIdentifier("unfinishedCard")
+                        }
                     }
                 }
 
@@ -710,6 +726,17 @@ enum TodaySessions {
         return (visible(sessions, now: now, calendar: calendar) + scheduled(sessions))
             .filter { $0.date >= tomorrowStart }
             .sorted { $0.date < $1.date }
+    }
+
+    /// Sessions of any block that was started (not a scheduled one) left unfinished on an earlier day, oldest first.
+    static func unfinished(_ sessions: [Session], now: Date = Date(), calendar: Calendar = .current) -> [Session] {
+        sessions.filter { $0.meso?.status != .draft && $0.isUnfinished(asOf: now, calendar: calendar) }.sorted { $0.date < $1.date }
+    }
+
+    /// What the rest of Today is worked out from: an unfinished session has its own card, so it is not also today's or upcoming.
+    static func withoutUnfinished(_ sessions: [Session], now: Date = Date(), calendar: Calendar = .current) -> [Session] {
+        let open = Set(unfinished(sessions, now: now, calendar: calendar).map(\.persistentModelID))
+        return open.isEmpty ? sessions : sessions.filter { !open.contains($0.persistentModelID) }
     }
 
     static func today(_ sessions: [Session], now: Date = Date(), calendar: Calendar = .current) -> Session? {

@@ -1132,3 +1132,135 @@ final class OldBackupWithoutTwoFieldsTests: SkipSessionTestCase {
         XCTAssertEqual(try ModelContext(into.container).fetch(FetchDescriptor<CustomExercise>()).count, 0)
     }
 }
+
+// MARK: - A session left unfinished
+
+/// A session with logged sets that was never finished: Today's card for it, and closing it on a later day.
+@MainActor
+final class UnfinishedSessionTests: SkipSessionTestCase {
+    /// Fri Dec 18: one of three sets logged at 17:00. It is now Mon Dec 21, 09:00.
+    private func leftOpen(reason: SetFeedback? = nil) throws -> (ctx: ModelContext, open: Session, next: Session, block: MesoBlock) {
+        let ctx = try context(), b = block(ctx)
+        let open = session(ctx, b, at(12, 18, 5), item())
+        let next = session(ctx, b, at(12, 25, 5), week: 2, item(0))
+        try ctx.save()
+        pin(at(12, 18, 17))
+        let vm = SessionScreenViewModel(session: open)
+        vm.handleSetLogged(exerciseID: vm.exercises[0].id, setIndex: 1, context: ctx)
+        if let reason { vm.skipSet(exerciseID: vm.exercises[0].id, setIndex: 2, reason: reason, context: ctx) }
+        pin(at(12, 21, 9))
+        return (ctx, open, next, b)
+    }
+
+    func test_today_showsItAsUnfinished_andNotAsTodaysOrUpcoming() throws {
+        let (_, open, next, _) = try leftOpen()
+        let all = [open, next], now = at(12, 21, 9)
+        XCTAssertEqual(TodaySessions.unfinished(all, now: now).map(\.date), [open.date])
+        XCTAssertEqual(TodaySessions.withoutUnfinished(all, now: now).map(\.date), [next.date])
+        XCTAssertTrue(TodaySessions.unfinished(all, now: at(12, 18, 23)).isEmpty, "the same day it is today's session")
+    }
+
+    func test_today_aFlexibleBlock_showsItOnce() throws {
+        let (_, open, next, b) = try leftOpen()
+        b.scheduleStyle = ScheduleStyle.flexible.rawValue
+        open.programIndex = 0; next.programIndex = 1
+        let all = [open, next], now = at(12, 21, 9)
+        XCTAssertTrue(TodaySessions.today(all, now: now) === open, "control: without the card Flexible leads with it")
+        XCTAssertEqual(TodaySessions.unfinished(all, now: now).count, 1)
+        let rest = TodaySessions.withoutUnfinished(all, now: now)
+        XCTAssertTrue(TodaySessions.today(rest, now: now) === next)
+        XCTAssertFalse(TodaySessions.upcoming(rest, now: now).contains { $0 === open })
+    }
+
+    func test_today_nothingLogged_orFinished_orSkipped_isNotUnfinished() throws {
+        let ctx = try context(), b = block(ctx)
+        let untouched = session(ctx, b, at(12, 11, 5), item())
+        let finished = session(ctx, b, at(12, 14, 5), item(), status: .completed)
+        done(finished.items[0], reps: 8)
+        let onlySkips = session(ctx, b, at(12, 15, 5), item(), status: .inProgress)
+        done(onlySkips.items[0], reps: nil)
+        XCTAssertTrue(TodaySessions.unfinished([untouched, finished, onlySkips], now: at(12, 21, 9)).isEmpty)
+    }
+
+    func test_skipRemaining_marksPlainSkips_keepsAChosenReason_andFinishesOnItsOwnDate() throws {
+        let (ctx, open, next, _) = try leftOpen(reason: .pain)
+        let started = open.startedAt
+        let vm = SessionScreenViewModel(session: open)
+        XCTAssertTrue(vm.canSkipRemaining)
+        XCTAssertEqual(vm.openSetCount, 1)
+        vm.skipRemainingSets(context: ctx)
+        XCTAssertTrue(vm.isSessionComplete)
+        XCTAssertFalse(vm.canSkipRemaining)
+        let recap = vm.buildRecap(using: ctx)
+        try vm.finish(using: ctx, recap: recap)
+
+        XCTAssertEqual(open.status, .completed)
+        XCTAssertEqual(open.date, at(12, 18, 5), "its own date")
+        XCTAssertEqual(open.completedAt, started, "the work ended when it was left")
+        XCTAssertNil(open.isReduced, "not marked short on time")
+        XCTAssertEqual(open.items[0].restPausePatternsBySet.prefix(3), ["", "SKIP", "SKIP"])
+        XCTAssertEqual(open.items[0].setFeedbackBySet.prefix(3), ["", "pain", ""])
+        XCTAssertEqual(open.items[0].actualReps.prefix(3).filter { $0 > 0 }.count, 1)
+        XCTAssertEqual(try history(ctx), 1)
+        XCTAssertGreaterThan(next.items[0].suggestedLoad, 0, "carried forward")
+    }
+
+    func test_skipRemaining_carriesForwardOnce() throws {
+        let (ctx, open, next, _) = try leftOpen()
+        let vm = SessionScreenViewModel(session: open)
+        vm.skipRemainingSets(context: ctx)
+        try vm.finish(using: ctx, recap: vm.buildRecap(using: ctx))
+        next.items[0].suggestedLoad = 55
+        try vm.finish(using: ctx, recap: vm.buildRecap(using: ctx))
+        XCTAssertEqual(next.items[0].suggestedLoad, 55, "finishing again carries nothing")
+        XCTAssertEqual(try history(ctx), 1)
+    }
+
+    /// The same rule when the last open set is logged the ordinary way on a later day.
+    func test_loggingTheRestOnALaterDay_keepsItsOwnDate() throws {
+        let (ctx, open, _, _) = try leftOpen()
+        let vm = SessionScreenViewModel(session: open)
+        for n in 2...3 { vm.handleSetLogged(exerciseID: vm.exercises[0].id, setIndex: n, context: ctx) }
+        XCTAssertEqual(open.date, at(12, 18, 5))
+        try vm.finish(using: ctx, recap: vm.buildRecap(using: ctx))
+        XCTAssertEqual(open.date, at(12, 18, 5))
+        XCTAssertEqual(open.completedAt, open.startedAt)
+    }
+
+    /// Controls: a session finished the day it was begun, or just past midnight, ends now.
+    func test_underWayPastMidnight_endsNow_butKeepsItsDate() throws {
+        let ctx = try context(), b = block(ctx)
+        let s = session(ctx, b, at(12, 18, 23), item())
+        try ctx.save()
+        pin(at(12, 18, 23))
+        let vm = SessionScreenViewModel(session: s)
+        vm.handleSetLogged(exerciseID: vm.exercises[0].id, setIndex: 1, context: ctx)
+        pin(at(12, 19, 0).addingTimeInterval(20 * 60))
+        for n in 2...3 { vm.handleSetLogged(exerciseID: vm.exercises[0].id, setIndex: n, context: ctx) }
+        XCTAssertEqual(s.completedAt, at(12, 19, 0).addingTimeInterval(20 * 60))
+        XCTAssertEqual(s.date, at(12, 18, 23))
+    }
+
+    func test_aPastDatedSessionBegunToday_isDatedToday_asBefore() throws {
+        let ctx = try context(), b = block(ctx)
+        let s = session(ctx, b, at(12, 18, 5), item())
+        try ctx.save()
+        pin(at(12, 21, 9))
+        let vm = SessionScreenViewModel(session: s)
+        for n in 1...3 { vm.handleSetLogged(exerciseID: vm.exercises[0].id, setIndex: n, context: ctx) }
+        XCTAssertEqual(s.date, at(12, 21, 9))
+    }
+
+    func test_onceClosed_blockEditsAreNoLongerRefused() throws {
+        let (ctx, open, _, b) = try leftOpen()
+        let plan = { SessionItemEditService.planReplace(meso: b, dayLabel: "Upper A", from: "bench_press", to: "incline_db_press",
+                                                        scope: .allRemaining, context: ctx, now: self.at(12, 21, 9)) }
+        XCTAssertThrowsError(try SessionItemEditService.apply(plan(), in: ctx), "control: refused while it is open") {
+            XCTAssertEqual($0 as? SessionItemEditService.ReplaceError, .sessionInProgress)
+        }
+        let vm = SessionScreenViewModel(session: open)
+        vm.skipRemainingSets(context: ctx)
+        try vm.finish(using: ctx, recap: vm.buildRecap(using: ctx))
+        XCTAssertEqual(try SessionItemEditService.apply(plan(), in: ctx).sessionsChanged, 1)
+    }
+}
