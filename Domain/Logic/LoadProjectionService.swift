@@ -708,12 +708,21 @@ enum LastSameLetterPerformance {
     /// What `last(for:)` found.
     enum LastFound {
         /// This block, this program day. `letter` names it on the card: the item's own, or nil for a lift with no letter.
-        case thisDay(letter: String?, sets: [LastLetterPerformance.SetEntry])
+        case thisDay(letter: String?, entries: [SessionItem])
         /// The item's own letter, on the same day name in an earlier block.
-        case earlierBlock(Session, letter: String, sets: [LastLetterPerformance.SetEntry])
+        case earlierBlock(Session, letter: String, entries: [SessionItem])
         /// The item's letter has never been done: what this day of this block did instead. `letter` nil = none on it.
-        case otherLetter(own: String, letter: String?, sets: [LastLetterPerformance.SetEntry])
-        case elsewhere(Session, sets: [LastLetterPerformance.SetEntry])
+        case otherLetter(own: String, letter: String?, entries: [SessionItem])
+        case elsewhere(Session, entries: [SessionItem])
+    }
+
+    /// Every entry of one lift in a session that has counted sets and passes `matching` on its letter, in row order: a session can
+    /// list a lift more than once, and the database returns them in no set order.
+    static func entries(of canonicalId: String, in session: Session, isBodyweight: Bool, matching: (String) -> Bool) -> [SessionItem] {
+        session.items
+            .filter { ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) == canonicalId && matching(letter(of: $0))
+                && !workingSets(of: $0, isBodyweight: isBodyweight).isEmpty }
+            .sorted { ($0.order, $0.id?.uuidString ?? "") < ($1.order, $1.id?.uuidString ?? "") }
     }
 
     /// The one "last time" lookup, for the card's line and the bodyweight coach line: the first of these that finds anything.
@@ -737,16 +746,17 @@ enum LastSameLetterPerformance {
         guard wave != "deload", session.meso?.isMaintenance != true else { return nil }
         let isBodyweight = ExerciseCatalog.isBodyweight(exerciseId: item.exerciseId, customExercises: customExercises)
         let before = nearestFirst ?? earlier(than: session, in: allSessions)
+        let canonicalId = ExerciseCatalog.canonicalExerciseId(for: item.exerciseId)
         if !wave.isEmpty, let last = lastExposure(for: item, in: session, allSessions: allSessions, customExercises: customExercises,
                                                   nearestFirst: before) {
-            return .thisDay(letter: wave.uppercased(), sets: last.sets)
+            return .thisDay(letter: wave.uppercased(),
+                            entries: entries(of: canonicalId, in: last.session, isBodyweight: isBodyweight) { $0 == wave })
         }
 
-        let canonicalId = ExerciseCatalog.canonicalExerciseId(for: item.exerciseId)
         let day = (session.dayLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let mesoID = session.meso?.persistentModelID
         var letterEverDone = false
-        var onThisDay: (letter: String, sets: [LastLetterPerformance.SetEntry])?
+        var onThisDay: [SessionItem]?
         var anywhere: LastFound?
         for candidate in before where candidate.countsAsPerformance {
             let sameDay = !day.isEmpty && isSameSlot(candidate, as: session, mesoID: mesoID, day: day)
@@ -757,26 +767,25 @@ enum LastSameLetterPerformance {
             if wave.isEmpty, !sameDay, anywhere != nil { continue }
             if !wave.isEmpty, !sameNameEarlier, anywhere != nil, letterEverDone { continue }
             guard candidate.isPerformed else { continue }
-            let done = candidate.items
-                .filter { ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) == canonicalId && letter(of: $0) != "deload" }
-                .map { (letter: letter(of: $0), sets: workingSets(of: $0, isBodyweight: isBodyweight)) }
-                .filter { !$0.sets.isEmpty }
-            guard let first = done.first else { continue }
+            let done = entries(of: canonicalId, in: candidate, isBodyweight: isBodyweight) { $0 != "deload" }
+            guard !done.isEmpty else { continue }
 
             if wave.isEmpty {
-                if sameDay { return .thisDay(letter: nil, sets: first.sets) }
+                if sameDay { return .thisDay(letter: nil, entries: done) }
             } else {
-                if let own = done.first(where: { $0.letter == wave }) {
-                    if sameNameEarlier { return .earlierBlock(candidate, letter: wave.uppercased(), sets: own.sets) }
+                let own = done.filter { letter(of: $0) == wave }
+                if !own.isEmpty {
+                    if sameNameEarlier { return .earlierBlock(candidate, letter: wave.uppercased(), entries: own) }
                     letterEverDone = true
                 }
                 if likeForLike { continue }
-                if sameDay, onThisDay == nil { onThisDay = first }
+                if sameDay, onThisDay == nil { onThisDay = done }
             }
-            if anywhere == nil { anywhere = .elsewhere(candidate, sets: first.sets) }
+            if anywhere == nil { anywhere = .elsewhere(candidate, entries: done) }
         }
         if !wave.isEmpty, !letterEverDone, let other = onThisDay {
-            return .otherLetter(own: wave.uppercased(), letter: other.letter.isEmpty ? nil : other.letter.uppercased(), sets: other.sets)
+            let named = other.map { letter(of: $0) }.first { !$0.isEmpty }
+            return .otherLetter(own: wave.uppercased(), letter: named?.uppercased(), entries: other)
         }
         return anywhere
     }
@@ -794,8 +803,16 @@ enum LastSameLetterPerformance {
         guard let found = last(for: item, in: session, allSessions: allSessions, customExercises: customExercises,
                                nearestFirst: nearestFirst, likeForLike: false) else { return nil }
         let isBodyweight = ExerciseCatalog.isBodyweight(exerciseId: item.exerciseId, customExercises: customExercises)
-        func text(_ sets: [LastLetterPerformance.SetEntry]) -> String {
-            LastLetterPerformance.body(sets: sets, isBodyweight: isBodyweight, unit: unit, repSeparator: ", ")
+        /// Each entry in its own format, joined with "; ". One of several entries of a bodyweight lift shows the load it was
+        /// recorded with.
+        func text(_ entries: [SessionItem]) -> String {
+            entries.map { entry in
+                let sets = workingSets(of: entry, isBodyweight: isBodyweight)
+                let weighted = workingSets(of: entry, isBodyweight: false)
+                let showsLoad = !isBodyweight || (entries.count > 1 && weighted.count == sets.count)
+                return LastLetterPerformance.body(sets: showsLoad ? weighted : sets, isBodyweight: !showsLoad, unit: unit,
+                                                  repSeparator: ", ")
+            }.joined(separator: "; ")
         }
         func day(_ other: Session) -> String {
             let date = DateFormatter(); date.locale = Locale(identifier: "en_US_POSIX"); date.dateFormat = "MMM d"
@@ -803,16 +820,16 @@ enum LastSameLetterPerformance {
         }
         func named(_ letter: String?) -> String { letter.map { " " + $0 } ?? "" }
         switch found {
-        case .thisDay(let letter, let sets):
-            return "Last\(named(letter)): \(text(sets))"
-        case .earlierBlock(let other, let letter, let sets):
-            return "Last \(letter) (\(day(other))): \(text(sets))"
-        case .otherLetter(let own, let letter, let sets):
-            return "No \(own) week yet. Last\(named(letter)): \(text(sets))"
-        case .elsewhere(let other, let sets):
+        case .thisDay(let letter, let entries):
+            return "Last\(named(letter)): \(text(entries))"
+        case .earlierBlock(let other, let letter, let entries):
+            return "Last \(letter) (\(day(other))): \(text(entries))"
+        case .otherLetter(let own, let letter, let entries):
+            return "No \(own) week yet. Last\(named(letter)): \(text(entries))"
+        case .elsewhere(let other, let entries):
             let name = (other.dayLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let place = [name, day(other)].filter { !$0.isEmpty }.joined(separator: ", ")
-            return "Last (\(place)): \(text(sets))"
+            return "Last (\(place)): \(text(entries))"
         }
     }
 
@@ -826,7 +843,8 @@ enum LastSameLetterPerformance {
     ) -> [String: String] {
         var out: [String: String] = [:]
         let before = earlier(than: session, in: allSessions)      // put in order once for all the items
-        for item in session.items where out[item.exerciseId] == nil {
+        for item in session.items.sorted(by: { ($0.order, $0.id?.uuidString ?? "") < ($1.order, $1.id?.uuidString ?? "") })
+        where out[item.exerciseId] == nil {
             out[item.exerciseId] = line(for: item, in: session, allSessions: allSessions, customExercises: customExercises,
                                         unit: unit, nearestFirst: before)
         }
@@ -1233,13 +1251,17 @@ enum BodyweightCoachLine {
         let today = LastSameLetterPerformance.workingSets(of: item, isBodyweight: true)
         guard !today.isEmpty, today.count >= max(1, item.targetSets) else { return nil }
         let total = today.reduce(0) { $0 + $1.reps }
-        let sets: [LastLetterPerformance.SetEntry]
+        /// The last session can list the lift more than once: every entry of it counts.
+        func reps(_ entries: [SessionItem]) -> Int {
+            entries.reduce(0) { $0 + LastSameLetterPerformance.workingSets(of: $1, isBodyweight: true).reduce(0) { $0 + $1.reps } }
+        }
+        let previous: [SessionItem]
         switch LastSameLetterPerformance.last(for: item, in: session, allSessions: allSessions, customExercises: customExercises,
                                               likeForLike: true) {
-        case .thisDay(_, let done), .earlierBlock(_, _, let done): sets = done
+        case .thisDay(_, let entries), .earlierBlock(_, _, let entries): previous = entries
         default: return "\(total) reps."
         }
-        let before = sets.reduce(0) { $0 + $1.reps }
+        let before = reps(previous)
         if total > before { return "\(total) reps, up from \(before)." }
         if total < before { return "\(total) reps, down from \(before)." }
         return "\(total) reps, the same as last time."

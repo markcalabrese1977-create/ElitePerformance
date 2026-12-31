@@ -1852,6 +1852,55 @@ final class LastLineTests: XCTestCase {
         XCTAssertEqual(try coach(ctx, today), "40 reps, up from 36.")
     }
 
+    // MARK: A session that lists a lift twice: every entry, in row order, whatever order they come back in
+
+    /// Rows 5 and 6 of one session, handed to the session in the given order.
+    private func twice(_ first: SessionItem, _ second: SessionItem, reversed: Bool) -> [SessionItem] {
+        first.order = 5; second.order = 6
+        return reversed ? [second, first] : [first, second]
+    }
+
+    func test_aLiftListedTwice_showsBothEntries_inRowOrder() throws {
+        for reversed in [false, true] {
+            let (ctx, b) = try block()
+            session(ctx, b, "Lower A", date(2, 24), index: 1,
+                    twice(item("pull_up", [(15, 45)]), item("pull_up", [(20, 0), (20, 0), (15, 0), (15, 0)]), reversed: reversed))
+            let today = session(ctx, b, "Lower B", date(3, 3), index: 3, done: false, [item("pull_up")])
+            XCTAssertEqual(try line(ctx, today), "Last (Lower A, Feb 24): 45 x 15; 20, 20, 15, 15 reps", "reversed \(reversed)")
+        }
+    }
+
+    func test_aLetteredLiftListedTwice_showsBothEntriesOfItsLetter() throws {
+        for reversed in [false, true] {
+            let (ctx, b) = try block(nil)
+            session(ctx, b, "Lower B", date(12, 23), index: 1,
+                    twice(item("romanian_deadlift", [(5, 100)], wave: "a"), item("romanian_deadlift", [(8, 90)], wave: "a"), reversed: reversed))
+            let today = session(ctx, b, "Lower B", date(12, 31), index: 3, done: false, [item(wave: "a")])
+            XCTAssertEqual(try line(ctx, today), "Last A: 100 x 5; 90 x 8", "reversed \(reversed)")
+        }
+    }
+
+    func test_bodyweightCoach_countsEveryEntryOfTheLastSession() throws {
+        for reversed in [false, true] {
+            let (ctx, b) = try block()
+            session(ctx, b, "Lower B", date(12, 23), index: 1,
+                    twice(item("pull_up", [(15, 45)]), item("pull_up", [(20, 0), (20, 0), (15, 0), (15, 0)]), reversed: reversed))
+            let today = session(ctx, b, "Lower B", date(12, 31), index: 3, done: false, [pullUps(25)])
+            XCTAssertEqual(try coach(ctx, today), "100 reps, up from 85.", "reversed \(reversed)")
+        }
+    }
+
+    func test_aLiftListedTwiceToday_takesItsCardLineFromTheLowerRow() throws {
+        for reversed in [false, true] {
+            let (ctx, b) = try block(nil)
+            session(ctx, b, "Lower B", date(12, 9), index: 1, [item("romanian_deadlift", [(5, 100)], wave: "a")])
+            session(ctx, b, "Lower B", date(12, 23), index: 2, [item("romanian_deadlift", [(8, 90)], wave: "b")])
+            let today = session(ctx, b, "Lower B", date(12, 31), index: 3, done: false,
+                                twice(item(wave: "a"), item(wave: "b"), reversed: reversed))
+            XCTAssertEqual(try line(ctx, today), "Last A: 100 x 5", "reversed \(reversed)")
+        }
+    }
+
     func test_neverPerformed_hasNoLine() throws {
         let (ctx, b) = try block()
         session(ctx, b, "Lower B", date(12, 23), index: 1, [item("leg_extension", four)])
