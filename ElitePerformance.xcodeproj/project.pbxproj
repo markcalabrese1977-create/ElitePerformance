@@ -74,6 +74,7 @@
 		D5F10C022FA1000100AA0001 /* FinishOnceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5F10C012FA1000100AA0001 /* FinishOnceTests.swift */; };
 		A7E20C022FA2000100BB0001 /* LogRefusalTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7E20C012FA2000100BB0001 /* LogRefusalTests.swift */; };
 		D5F1D1022FC5000100AA0001 /* SkipSessionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5F1D1012FC5000100AA0001 /* SkipSessionTests.swift */; };
+		D7E100042FD0000100AB0001 /* ReorderForwardTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D7E100032FD0000100AB0001 /* ReorderForwardTests.swift */; };
 		D7E100022FD0000100AB0001 /* ListedTwiceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D7E100012FD0000100AB0001 /* ListedTwiceTests.swift */; };
 		D5F1D2022FC5000100AA0001 /* RepeatSessionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5F1D2012FC5000100AA0001 /* RepeatSessionTests.swift */; };
 		D5F1D4022FC5000100AA0001 /* TrainingDayGapsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5F1D4012FC5000100AA0001 /* TrainingDayGapsTests.swift */; };
@@ -238,6 +239,7 @@
 		D5F10C012FA1000100AA0001 /* FinishOnceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FinishOnceTests.swift; sourceTree = "<group>"; };
 		A7E20C012FA2000100BB0001 /* LogRefusalTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LogRefusalTests.swift; sourceTree = "<group>"; };
 		D5F1D1012FC5000100AA0001 /* SkipSessionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SkipSessionTests.swift; sourceTree = "<group>"; };
+		D7E100032FD0000100AB0001 /* ReorderForwardTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReorderForwardTests.swift; sourceTree = "<group>"; };
 		D7E100012FD0000100AB0001 /* ListedTwiceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ListedTwiceTests.swift; sourceTree = "<group>"; };
 		D5F1D2012FC5000100AA0001 /* RepeatSessionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RepeatSessionTests.swift; sourceTree = "<group>"; };
 		D5F1D4012FC5000100AA0001 /* TrainingDayGapsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TrainingDayGapsTests.swift; sourceTree = "<group>"; };
@@ -657,6 +659,7 @@
 				D5F10C012FA1000100AA0001 /* FinishOnceTests.swift */,
 				A7E20C012FA2000100BB0001 /* LogRefusalTests.swift */,
 				D5F1D1012FC5000100AA0001 /* SkipSessionTests.swift */,
+				D7E100032FD0000100AB0001 /* ReorderForwardTests.swift */,
 				D7E100012FD0000100AB0001 /* ListedTwiceTests.swift */,
 				D5F1D2012FC5000100AA0001 /* RepeatSessionTests.swift */,
 				D5F1D4012FC5000100AA0001 /* TrainingDayGapsTests.swift */,
@@ -986,6 +989,7 @@
 				D5F10C022FA1000100AA0001 /* FinishOnceTests.swift in Sources */,
 				A7E20C022FA2000100BB0001 /* LogRefusalTests.swift in Sources */,
 				D5F1D1022FC5000100AA0001 /* SkipSessionTests.swift in Sources */,
+				D7E100042FD0000100AB0001 /* ReorderForwardTests.swift in Sources */,
 				D7E100022FD0000100AB0001 /* ListedTwiceTests.swift in Sources */,
 				D5F1D2022FC5000100AA0001 /* RepeatSessionTests.swift in Sources */,
 				D5F1D4022FC5000100AA0001 /* TrainingDayGapsTests.swift in Sources */,

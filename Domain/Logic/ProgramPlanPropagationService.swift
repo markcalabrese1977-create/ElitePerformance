@@ -275,19 +275,65 @@ extension ProgramPlanPropagationService {
                 dst.takePlan(from: src, bodyweight: ExerciseCatalog.isBodyweight(exerciseId: src.exerciseId, customExercises: customExercises))
             }
             // Order: the paired lifts take the places the paired lifts held, in the source's order; every other item keeps its place.
-            let pairedIDs = Set(pairs.map { $0.dst.persistentModelID })
-            var inSourceOrder = pairs.map { $0.dst }[...]
-            var arranged: [SessionItem] = []
-            for t in targetItems {
-                if pairedIDs.contains(t.persistentModelID), let next = inSourceOrder.popFirst() { arranged.append(next) } else { arranged.append(t) }
-            }
-            var place = 0
-            for item in arranged {
-                place += 1
-                if item.order != place { item.order = place }
-            }
+            arrange(other, like: sourceItems) { !$0.planEdited }
         }
         return result
+    }
+}
+
+// MARK: - A reorder carried forward
+
+/// A reorder on one session, applied to the rest of that program day: the lifts' order and nothing else.
+extension ProgramPlanPropagationService {
+    /// The later unstarted sessions of the source's program day: same block, same (trimmed) dayLabel, whatever their wave letter,
+    /// deload weeks included. Later by program order where the block is followed that way, by date otherwise.
+    static func orderTargets(from source: Session, calendar: Calendar = .current) -> [Session] {
+        guard let meso = source.meso else { return [] }
+        let label = source.dayLabel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !label.isEmpty else { return [] }
+        let day = calendar.startOfDay(for: source.date)
+        return meso.sessions.filter { other in
+            guard other.persistentModelID != source.persistentModelID, other.status == .planned, BlockReschedule.isUnstarted(other),
+                  (other.dayLabel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "") == label else { return false }
+            if ProgramOrder.applies(to: source), ProgramOrder.applies(to: other) { return ProgramOrder.precedes(source, other) }
+            return calendar.startOfDay(for: other.date) > day
+        }
+    }
+
+    /// Puts each later session's lifts in the source's order (`arrange`). Returns how many sessions changed. Callers save.
+    @discardableResult
+    static func applyOrderForward(from source: Session, calendar: Calendar = .current) -> Int {
+        let sourceItems = source.items.sorted { $0.order < $1.order }
+        return orderTargets(from: source, calendar: calendar).filter { arrange($0, like: sourceItems) }.count
+    }
+
+    /// Reorders `session`'s items to follow `sourceItems`, writing `order` only. Lifts pair by canonical exercise, one listed twice by
+    /// position. The paired items take the places the paired items held; an item with no pair (or not `movable`) keeps its place, and a
+    /// source lift the session lacks is skipped. True when the order changed; a session already in order is not renumbered.
+    @discardableResult
+    static func arrange(_ session: Session, like sourceItems: [SessionItem], movable: (SessionItem) -> Bool = { _ in true }) -> Bool {
+        let items = session.items.sorted { $0.order < $1.order }
+        var available: [String: [SessionItem]] = [:]
+        for item in items where movable(item) {
+            available[ExerciseCatalog.canonicalExerciseId(for: item.exerciseId), default: []].append(item)
+        }
+        var inSourceOrder: [SessionItem] = []
+        for source in sourceItems {
+            let key = ExerciseCatalog.canonicalExerciseId(for: source.exerciseId)
+            guard var queue = available[key], !queue.isEmpty else { continue }
+            inSourceOrder.append(queue.removeFirst())
+            available[key] = queue
+        }
+        let paired = Set(inSourceOrder.map(ObjectIdentifier.init))
+        var next = inSourceOrder[...]
+        let arranged = items.map { paired.contains(ObjectIdentifier($0)) ? next.removeFirst() : $0 }
+        guard arranged.map(ObjectIdentifier.init) != items.map(ObjectIdentifier.init) else { return false }
+        var place = 0
+        for item in arranged {
+            place += 1
+            if item.order != place { item.order = place }
+        }
+        return true
     }
 }
 
