@@ -25,6 +25,8 @@ struct ProgramDayDetailView: View {
     @State private var editMode: EditMode = .inactive
     @State private var orderWhenEditingBegan: [PersistentIdentifier] = []
     @State private var askingOrderForward = false
+    /// False once the screen has closed (popped, or its tab left): a question then goes to `OrderForwardQuestion`.
+    @State private var isOnScreen = false
     /// What the pending propagation leaves out, named in its alert.
     @State private var pendingSkips: [(date: Date, reason: String)] = []
     private var editedSkips: Int { pendingSkips.filter { $0.reason == SkippedSessions.editedByYou }.count }
@@ -111,11 +113,14 @@ struct ProgramDayDetailView: View {
             let now = orderedItems.map(\.persistentModelID)
             if editing {
                 orderWhenEditingBegan = now
-            } else if orderWhenEditingBegan.filter(now.contains) != now.filter(orderWhenEditingBegan.contains) {
+            } else if isOnScreen, reorderedSinceEditBegan {
                 askOrderForward()
             }
         }
-        .alert("Use this order for all remaining \(sessionDayLabel ?? "") sessions?", isPresented: $askingOrderForward) {
+        // Closed by any route (Back, swipe, another tab, the tab again) with a change not asked about: asked once, afterwards.
+        .onAppear { isOnScreen = true }
+        .onDisappear { isOnScreen = false; askAfterClosing() }
+        .alert(OrderForwardQuestion.title(sessionDayLabel ?? ""), isPresented: $askingOrderForward) {
             Button("Yes") { applyOrderForward() }
             Button("No", role: .cancel) { }
         }
@@ -513,6 +518,18 @@ struct ProgramDayDetailView: View {
             print("⚠️ Failed to re-order items: \(error)")
         }
         if !editMode.isEditing { askOrderForward() }
+    }
+
+    private var reorderedSinceEditBegan: Bool {
+        let now = orderedItems.map(\.persistentModelID)
+        return orderWhenEditingBegan.filter(now.contains) != now.filter(orderWhenEditingBegan.contains)
+    }
+
+    private func askAfterClosing() {
+        guard editMode.isEditing, session.isLive, reorderedSinceEditBegan else { return }
+        orderWhenEditingBegan = orderedItems.map(\.persistentModelID)   // asked: never again for this change
+        guard !ProgramPlanPropagationService.orderTargets(from: session).isEmpty else { return }
+        OrderForwardQuestion.shared.ask(about: session, dayLabel: sessionDayLabel ?? "", in: modelContext)
     }
 
     /// Asks only when there is a later session of this day to carry the order to.
