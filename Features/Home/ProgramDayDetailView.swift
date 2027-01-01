@@ -22,7 +22,9 @@ struct ProgramDayDetailView: View {
     /// Items waiting for the lifter to confirm their removal from this session's plan.
     @State private var pendingDelete: PendingDelete?
     @State private var pendingPropagation: ProgramPlanPropagationService.Preview?
-    @State private var pendingBlockApply: ProgramPlanPropagationService.Preview?
+    @State private var editMode: EditMode = .inactive
+    @State private var orderWhenEditingBegan: [PersistentIdentifier] = []
+    @State private var askingOrderForward = false
     /// What the pending propagation leaves out, named in its alert.
     @State private var pendingSkips: [(date: Date, reason: String)] = []
     private var editedSkips: Int { pendingSkips.filter { $0.reason == SkippedSessions.editedByYou }.count }
@@ -103,6 +105,20 @@ struct ProgramDayDetailView: View {
         .navigationTitle(session.date.formatted(date: .abbreviated, time: .omitted))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { ToolbarItem(placement: .topBarTrailing) { EditButton() } }   // drag to reorder
+        .environment(\.editMode, $editMode)
+        // Several drags make one question, asked at Done. A drag outside Edit asks at once (`moveItems`).
+        .onChange(of: editMode.isEditing) { editing in
+            let now = orderedItems.map(\.persistentModelID)
+            if editing {
+                orderWhenEditingBegan = now
+            } else if orderWhenEditingBegan.filter(now.contains) != now.filter(orderWhenEditingBegan.contains) {
+                askOrderForward()
+            }
+        }
+        .alert("Use this order for all remaining \(sessionDayLabel ?? "") sessions?", isPresented: $askingOrderForward) {
+            Button("Yes") { applyOrderForward() }
+            Button("No", role: .cancel) { }
+        }
         .confirmationDialog(
             "Remove exercise?",
             isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }),
@@ -156,12 +172,6 @@ struct ProgramDayDetailView: View {
         .animation(.default, value: undoChange?.id)
         
         
-        .alert("Apply to this block?", isPresented: Binding(get: { pendingBlockApply != nil }, set: { if !$0 { pendingBlockApply = nil } })) {
-            Button("Apply") { confirmBlockApply() }
-            Button("Not now", role: .cancel) { pendingBlockApply = nil }
-        } message: {
-            Text(Self.propagationMessage(pendingBlockApply))
-        }
         .alert("Rename this day?", isPresented: Binding(get: { pendingRename != nil }, set: { if !$0 { pendingRename = nil } })) {
             Button("Rename") { confirmRename() }
             Button("Cancel", role: .cancel) { pendingRename = nil }
@@ -278,7 +288,7 @@ struct ProgramDayDetailView: View {
                                     .foregroundStyle(.secondary)
 
                                 if isWaveBasedBlock {
-                                    Text("Changes apply to this session only for wave-based programs.")
+                                    Text("Plan changes apply to this session only for wave-based programs.")
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
                                 }
@@ -502,36 +512,19 @@ struct ProgramDayDetailView: View {
         } catch {
             print("⚠️ Failed to re-order items: \(error)")
         }
+        if !editMode.isEditing { askOrderForward() }
     }
 
-    // MARK: - Apply to Block
-
-    /// Copies this day's plan onto the other future planned sessions of the same day type IN THIS BLOCK, after a confirmation
-    /// that shows the count and how many hand-edited exercises are left alone. (No button calls this yet.)
-    private func applyPlanChangesToBlock() {
-        guard !isWaveBasedBlock else {
-            presentFeedback("Changes apply to this session only for wave-based programs.")
-            return
-        }
-        let preview = ProgramPlanPropagationService.blockPreview(from: session, in: modelContext)
-        guard preview.sessionsToChange > 0 else {
-            presentFeedback("No future planned sessions of this day in this block.")
-            return
-        }
-        pendingBlockApply = preview
+    /// Asks only when there is a later session of this day to carry the order to.
+    private func askOrderForward() {
+        askingOrderForward = !ProgramPlanPropagationService.orderTargets(from: session).isEmpty
     }
 
-    private func confirmBlockApply() {
-        pendingBlockApply = nil
-        let result = ProgramPlanPropagationService.applyToBlock(from: session, in: modelContext)
-        do {
-            try modelContext.save()
-            var text = "Applied plan changes to \(result.sessionsToChange) future session\(result.sessionsToChange == 1 ? "" : "s")."
-            if result.editedItemsSkipped > 0 { text += " \(result.editedItemsSkipped) exercise\(result.editedItemsSkipped == 1 ? "" : "s") you edited by hand were left as they are." }
-            presentFeedback(text)
-        } catch {
-            modelContext.rollback()
-            presentFeedback("Couldn’t apply changes: \(error.localizedDescription)")
+    /// Order only, behind the same verified backup apply-forward takes: nothing is written until it exists.
+    private func applyOrderForward() {
+        seedGuard.run(container: modelContext.container) {
+            ProgramPlanPropagationService.applyOrderForward(from: session)
+            do { try modelContext.save() } catch { print("⚠️ Failed to apply the order to future sessions: \(error)") }
         }
     }
 }
