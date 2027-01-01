@@ -1110,3 +1110,107 @@ private struct PushedSession: View {
 }
 
 private final class SaveCount { var n = 0 }
+
+// MARK: - The session note is saved like a typed set
+
+private final class NoteSessionPath: ObservableObject { @Published var path: [Int] = [] }
+
+private struct NotePushedSession: View {
+    @ObservedObject var nav: NoteSessionPath
+    let vm: SessionScreenViewModel
+    var body: some View {
+        NavigationStack(path: $nav.path) {
+            Text("Today").navigationDestination(for: Int.self) { _ in SessionView(viewModel: vm) }
+        }
+    }
+}
+
+extension DraftFlushTests {
+    /// The note as saved, read by a context of its own.
+    private func stored(_ w: World, _ id: UUID?) throws -> String? {
+        try ModelContext(w.ctx.container).fetch(FetchDescriptor<SessionItem>()).first { $0.id == id }?.sessionNote
+    }
+
+    private func typed(_ w: World, _ text: String = "sore knee") -> SessionScreenViewModel {
+        let vm = SessionScreenViewModel(session: w.session)
+        vm.noteTyped(exerciseID: vm.exercises[0].id, text: text)
+        return vm
+    }
+
+    func test_note_isSavedAfterTheTypingPause() async throws {
+        SessionScreenViewModel.draftPause = 0.3
+        let w = try world()
+        _ = typed(w)
+        XCTAssertNil(try stored(w, w.bench.id), "not on the keystroke")
+        try await wait(0.8)
+        XCTAssertEqual(try stored(w, w.bench.id), "sore knee")
+    }
+
+    func test_note_isSavedWhenLogIsTapped() throws {
+        let w = try world()
+        let vm = typed(w)
+        _ = vm.startQuestion(exerciseID: vm.exercises[1].id, setIndex: 1, context: w.ctx)
+        XCTAssertEqual(try stored(w, w.bench.id), "sore knee")
+    }
+
+    func test_note_isSavedBeforeTheScreenIsReadBack() throws {
+        let w = try world()
+        let vm = typed(w)
+        vm.refreshFromSession()
+        XCTAssertEqual(try stored(w, w.bench.id), "sore knee")
+        XCTAssertEqual(vm.exercises[0].sessionNote, "sore knee")
+    }
+
+    func test_note_isSavedWhenASetIsAdded() throws {
+        let w = try world()
+        let vm = typed(w)
+        vm.addSet(toExerciseID: vm.exercises[1].id, context: w.ctx)
+        XCTAssertEqual(try stored(w, w.bench.id), "sore knee")
+    }
+
+    /// The screen's rows still hold the note as it was before typing: another save must not put that back.
+    func test_note_savedByThePause_isNotOverwrittenByALaterSave() async throws {
+        SessionScreenViewModel.draftPause = 0.3
+        let w = try world()
+        let vm = typed(w)
+        try await wait(0.8)
+        vm.setPumpRating(exerciseID: vm.exercises[1].id, setIndex: 1, rating: .none, context: w.ctx)
+        XCTAssertEqual(try stored(w, w.bench.id), "sore knee")
+    }
+
+    /// Other screens are not told while the field is being typed in, and are told once it is left.
+    func test_note_savedByThePause_isAnnouncedWhenTheFieldIsLeft() async throws {
+        SessionScreenViewModel.draftPause = 0.3
+        let w = try world()
+        let vm = SessionScreenViewModel(session: w.session)
+        vm.persist(using: w.ctx)          // settled: a later save has only the note to tell of
+        try await wait(0.2)
+        let before = DataChanges.shared.generation(of: w.ctx.container)
+        vm.noteTyped(exerciseID: vm.exercises[0].id, text: "sore knee")
+        try await wait(0.8)
+        XCTAssertEqual(DataChanges.shared.generation(of: w.ctx.container), before, "quiet while typing")
+        vm.setSessionNote(exerciseID: vm.exercises[0].id, text: "sore knee", context: w.ctx)
+        XCTAssertGreaterThan(DataChanges.shared.generation(of: w.ctx.container), before)
+    }
+
+    func test_note_isSavedWhenTheSessionIsLeft() async throws {
+        let w = try world()
+        w.bench.sessionNote = "a"
+        try w.ctx.save()
+        let vm = SessionScreenViewModel(session: w.session)
+        let nav = NoteSessionPath()
+        window = try show(NotePushedSession(nav: nav, vm: vm).modelContext(w.ctx))
+        nav.path = [1]
+        try await wait(1)
+        func views(_ v: UIView) -> [UIView] { [v] + v.subviews.flatMap(views) }
+        let note = try XCTUnwrap(views(window!).compactMap { $0 as? UITextView }.first, "the first card's note")
+        XCTAssertTrue(note.becomeFirstResponder())
+        try await wait(0.5)
+        note.selectedRange = NSRange(location: note.text.count, length: 0)
+        note.insertText("bc")
+        try await wait(0.5)
+        nav.path = []
+        try await wait(1.5)
+        XCTAssertEqual(try stored(w, w.bench.id), "abc")
+    }
+}

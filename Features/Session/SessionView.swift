@@ -2404,7 +2404,19 @@ final class SessionScreenViewModel: ObservableObject {
     /// A note still being typed (the field has the cursor), by exercise row. Not published: a keystroke redraws nothing.
     private var typedNotes: [UUID: String] = [:]
 
-    func noteTyped(exerciseID: UUID, text: String) { typedNotes[exerciseID] = text }
+    /// Stored with the set drafts: after the same pause in typing, and on every action and exit that stores them.
+    func noteTyped(exerciseID: UUID, text: String) {
+        // A field filling itself with the stored note is not typing.
+        guard typedNotes[exerciseID] != nil || exercises.contains(where: { $0.id == exerciseID && $0.sessionNote != text }) else { return }
+        typedNotes[exerciseID] = text
+        saveAfterThePause()
+    }
+
+    /// A note as the store holds it: trimmed, and nothing when blank.
+    private static func storedNote(_ text: String) -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
 
     /// The app is leaving the foreground: a note still being typed is stored, as if the field had been left.
     func commitTypedNotes(context: ModelContext) {
@@ -2868,12 +2880,19 @@ final class SessionScreenViewModel: ObservableObject {
         draftSave = nil
         let pending = unsavedDrafts
         unsavedDrafts = []
-        guard !pending.isEmpty, session.isLive, let context = session.modelContext else { return }
-        for exercise in exercises where pending.contains(exercise.id) {
-            if let item = Self.sessionItem(for: exercise, in: session) { storeDrafts(of: exercise, on: item) }
+        guard !pending.isEmpty || !typedNotes.isEmpty, session.isLive, let context = session.modelContext else { return }
+        for exercise in exercises {
+            guard pending.contains(exercise.id) || typedNotes[exercise.id] != nil,
+                  let item = Self.sessionItem(for: exercise, in: session) else { continue }
+            if pending.contains(exercise.id) { storeDrafts(of: exercise, on: item) }
+            // Written to the row only: publishing it would redraw the screen in the middle of typing.
+            if let text = typedNotes[exercise.id], item.sessionNote != Self.storedNote(text) {
+                item.sessionNote = Self.storedNote(text)
+            }
         }
         guard context.hasChanges else { return }
-        // Only this screen reads a draft: a save of drafts alone changes nothing another screen shows.
+        // Only this screen reads a draft: a save of drafts alone changes nothing another screen shows. A note is read elsewhere, but
+        // other screens need not hear of it mid-typing: the save made when its field is left tells them.
         let draftsAlone = context.insertedModelsArray.isEmpty && context.deletedModelsArray.isEmpty
             && context.changedModelsArray.allSatisfy { $0 is SessionItem }
         do {
@@ -2900,6 +2919,10 @@ final class SessionScreenViewModel: ObservableObject {
         exercises[exerciseIdx].sets[setIdx] = set
         guard set.isOpen, Self.sessionItem(for: exercises[exerciseIdx], in: session) != nil else { return }
         unsavedDrafts.insert(exerciseID)
+        saveAfterThePause()
+    }
+
+    private func saveAfterThePause() {
         draftSave?.cancel()
         let save = DispatchWorkItem { [self] in flushDrafts() }
         draftSave = save
@@ -3006,8 +3029,8 @@ final class SessionScreenViewModel: ObservableObject {
 
             item.isCompleted = uiExercise.isComplete
             item.coachNote = uiExercise.coachMessage.isEmpty ? nil : uiExercise.coachMessage
-            let trimmedNote = uiExercise.sessionNote.trimmingCharacters(in: .whitespacesAndNewlines)
-            item.sessionNote = trimmedNote.isEmpty ? nil : trimmedNote
+            // A note still being typed is newer than the row's copy.
+            item.sessionNote = Self.storedNote(typedNotes[uiExercise.id] ?? uiExercise.sessionNote)
             storeDrafts(of: uiExercise, on: item)
         }
 
@@ -4764,6 +4787,8 @@ private struct SessionNoteField: View {
         }
         .padding(.top, 6)
         .onAppear { draft = text }
+        // The screen can be left with the field still focused: focus never reports as lost then.
+        .onDisappear { if draft != text { onCommit(draft) } }
     }
 }
 
