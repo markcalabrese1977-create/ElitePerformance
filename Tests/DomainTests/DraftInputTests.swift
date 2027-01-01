@@ -1110,3 +1110,45 @@ private struct PushedSession: View {
 }
 
 private final class SaveCount { var n = 0 }
+
+// MARK: - The session note is saved like a typed set
+
+private final class NoteSessionPath: ObservableObject { @Published var path: [Int] = [] }
+
+private struct NotePushedSession: View {
+    @ObservedObject var nav: NoteSessionPath
+    let vm: SessionScreenViewModel
+    var body: some View {
+        NavigationStack(path: $nav.path) {
+            Text("Today").navigationDestination(for: Int.self) { _ in SessionView(viewModel: vm) }
+        }
+    }
+}
+
+extension DraftFlushTests {
+    /// The note as saved, read by a context of its own.
+    private func stored(_ w: World, _ id: UUID?) throws -> String? {
+        try ModelContext(w.ctx.container).fetch(FetchDescriptor<SessionItem>()).first { $0.id == id }?.sessionNote
+    }
+
+    func test_note_isSavedWhenTheSessionIsLeft() async throws {
+        let w = try world()
+        w.bench.sessionNote = "a"
+        try w.ctx.save()
+        let vm = SessionScreenViewModel(session: w.session)
+        let nav = NoteSessionPath()
+        window = try show(NotePushedSession(nav: nav, vm: vm).modelContext(w.ctx))
+        nav.path = [1]
+        try await wait(1)
+        func views(_ v: UIView) -> [UIView] { [v] + v.subviews.flatMap(views) }
+        let note = try XCTUnwrap(views(window!).compactMap { $0 as? UITextView }.first, "the first card's note")
+        XCTAssertTrue(note.becomeFirstResponder())
+        try await wait(0.5)
+        note.selectedRange = NSRange(location: note.text.count, length: 0)
+        note.insertText("bc")
+        try await wait(0.5)
+        nav.path = []
+        try await wait(1.5)
+        XCTAssertEqual(try stored(w, w.bench.id), "abc")
+    }
+}

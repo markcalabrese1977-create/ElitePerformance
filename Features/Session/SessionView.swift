@@ -4764,6 +4764,8 @@ private struct SessionNoteField: View {
         }
         .padding(.top, 6)
         .onAppear { draft = text }
+        // The screen can be left with the field still focused: focus never reports as lost then.
+        .onDisappear { if draft != text { onCommit(draft) } }
     }
 }
 
