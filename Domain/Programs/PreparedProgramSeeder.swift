@@ -307,6 +307,21 @@ enum PreparedProgramSeeder {
 
     // MARK: - Opening loads
 
+    /// The items of one day that stand in for a template lift. Lifts pair with the template by exercise, never by position, so a reordered
+    /// lift is not a swap; one listed twice pairs by position within that exercise. Of the items with no template lift to pair with, as many
+    /// as there are template lifts missing are swaps, the earliest first (an added lift sits at the end); the rest were added.
+    /// A template lift with no id (`""`) is never counted as missing.
+    static func swappedItems(_ items: [SessionItem], template: [String]) -> Set<ObjectIdentifier> {
+        var unpaired: [String: Int] = [:]
+        for id in template where !id.isEmpty { unpaired[ExerciseCatalog.canonicalExerciseId(for: id), default: 0] += 1 }
+        var others: [SessionItem] = []
+        for item in items.sorted(by: { $0.order < $1.order }) {
+            let id = ExerciseCatalog.canonicalExerciseId(for: item.exerciseId)
+            if let n = unpaired[id], n > 0 { unpaired[id] = n - 1 } else { others.append(item) }
+        }
+        return Set(others.prefix(unpaired.values.reduce(0, +)).map(ObjectIdentifier.init))
+    }
+
     /// The per-set plan with the working sets set to `load`. Slots beyond the item's sets (a spare slot the session screen keeps) are
     /// left as they are; a fresh seed has none, so it is `load` for every set as before.
     static func resized(_ old: [Double], to load: Double, sets: Int) -> [Double] {
@@ -331,8 +346,8 @@ enum PreparedProgramSeeder {
         var cache: [String: (load: Double, row: SizedRecord.Row?)] = [:]
         var sources: [LoadSource] = []
         var summary = LoadSummary()
-        // The exercise each slot of each day has in the template: an item holding another exercise was swapped by the lifter, which is a
-        // hand edit of the plan (the swap carries its own load), so it is left as it is.
+        // The lifts each day has in the template: an item holding another exercise in place of one of them was swapped by the lifter,
+        // which is a hand edit of the plan (the swap carries its own load), so it is left as it is. See `swappedItems`.
         let catalog = ExerciseCatalog.builtIn + ExerciseCatalog.customExercises(in: context)
         var templateIDs: [String: [String]] = [:]
         if fresh.name == PreparedWaveProgram.name {
@@ -342,13 +357,9 @@ enum PreparedProgramSeeder {
                 }
             }
         }
-        func isSwapped(_ item: SessionItem, in session: Session) -> Bool {
-            guard let ids = templateIDs[session.dayLabel ?? ""], item.order >= 1, item.order <= ids.count else { return false }
-            let expected = ids[item.order - 1]
-            return !expected.isEmpty && ExerciseCatalog.canonicalExerciseId(for: item.exerciseId) != ExerciseCatalog.canonicalExerciseId(for: expected)
-        }
         for session in fresh.sessions.sorted(by: { $0.date < $1.date }) {
-            for item in session.items where !item.planEdited && item.actualLoads.allSatisfy({ $0 == 0 }) && !isSwapped(item, in: session) {
+            let swapped = templateIDs[session.dayLabel ?? ""].map { swappedItems(session.items, template: $0) } ?? []
+            for item in session.items where !item.planEdited && item.actualLoads.allSatisfy({ $0 == 0 }) && !swapped.contains(ObjectIdentifier(item)) {
                 // A bodyweight lift (pull-up) carries no planned load: 0 shows "BW" and logs bodyweight. A number here would show as an
                 // added load, and the session screen writes 0 back on save anyway.
                 if ExerciseCatalog.isBodyweight(exerciseId: item.exerciseId, customExercises: custom) {

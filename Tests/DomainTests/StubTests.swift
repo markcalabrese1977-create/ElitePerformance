@@ -6585,3 +6585,102 @@ final class PlanRowTests: XCTestCase {
         return records.sorted { ($0["id"] as! String) < ($1["id"] as! String) }
     }
 }
+
+// MARK: - A reordered lift on a scheduled block is not a swapped one
+
+extension PreparedWaveProgramTests {
+
+    /// A draft block scheduled with no history, so every load waits for activation. Then the lifts in `lifts` are trained, before the start.
+    private func draftThenTrained(_ lifts: [String]) throws -> (ctx: ModelContext, draft: MesoBlock, at: Date) {
+        let ctx = try makeContext()
+        let cal = Calendar.current
+        let start = friday(after: Date(), weeks: 2)
+        try PreparedProgramSeeder.schedule(startDate: start, deloadFirst: false, context: ctx)
+        let items = lifts.enumerated().map { n, id in
+            SessionItem(order: n + 1, exerciseId: id, exerciseNameSnapshot: ExerciseCatalog.displayName(for: id), targetReps: 10, targetSets: 3,
+                        targetRIR: 2, suggestedLoad: 50, actualReps: [10, 10, 10], actualLoads: [50, 50, 50], actualRIRs: [2, 2, 2])
+        }
+        ctx.insert(Session(date: cal.date(byAdding: .day, value: -3, to: Date())!, status: .completed, readinessStars: 0, weekIndex: 1,
+                           dayLabel: "Earlier", items: items))
+        try ctx.save()
+        return (ctx, try XCTUnwrap(ScheduledBlockService.draft(in: ctx)), cal.date(byAdding: .hour, value: 8, to: start)!)
+    }
+
+    private func pushA(_ block: MesoBlock) -> [Session] {
+        block.sessions.filter { $0.dayLabel == "Push A" }.sorted { $0.date < $1.date }
+    }
+    private func lift(_ id: String, _ session: Session) throws -> SessionItem {
+        try XCTUnwrap(session.items.first { ExerciseCatalog.canonicalExerciseId(for: $0.exerciseId) == ExerciseCatalog.canonicalExerciseId(for: id) }, id)
+    }
+    private func activate(_ w: (ctx: ModelContext, draft: MesoBlock, at: Date)) {
+        XCTAssertEqual(ScheduledBlockService.activateIfDue(context: w.ctx, now: w.at).outcome, .activated)
+        ScheduledBlockService.dismissNotice()
+    }
+
+    func test_activation_sizesLiftsTheLifterReordered() throws {
+        let w = try draftThenTrained(["seated_cable_fly", "ez_bar_skull_crusher", "incline_rear_delt_fly"])
+        for s in pushA(w.draft) {
+            let a = try lift("seated_cable_fly", s), b = try lift("ez_bar_skull_crusher", s)
+            (a.order, b.order) = (b.order, a.order)
+        }
+        activate(w)
+        for s in pushA(w.draft) {
+            XCTAssertGreaterThan(try lift("incline_rear_delt_fly", s).suggestedLoad, 0, "the lift left in place")
+            XCTAssertGreaterThan(try lift("seated_cable_fly", s).suggestedLoad, 0, "moved")
+            XCTAssertGreaterThan(try lift("ez_bar_skull_crusher", s).suggestedLoad, 0, "moved")
+        }
+    }
+
+    func test_activation_sizesTheLiftsThatMovedUpAfterOneWasRemoved() throws {
+        let w = try draftThenTrained(["ez_bar_skull_crusher", "incline_rear_delt_fly"])
+        for s in pushA(w.draft) {
+            let gone = try lift("seated_cable_fly", s)
+            for other in s.items where other.order > gone.order { other.order -= 1 }
+            s.items.removeAll { $0.persistentModelID == gone.persistentModelID }
+            w.ctx.delete(gone)
+        }
+        activate(w)
+        for s in pushA(w.draft) {
+            XCTAssertGreaterThan(try lift("ez_bar_skull_crusher", s).suggestedLoad, 0)
+            XCTAssertGreaterThan(try lift("incline_rear_delt_fly", s).suggestedLoad, 0)
+        }
+    }
+
+    func test_activation_stillLeavesASwappedLiftAlone_evenAfterAReorder() throws {
+        let w = try draftThenTrained(["t_bar_row", "ez_bar_skull_crusher"])
+        for s in pushA(w.draft) {
+            let swapped = try lift("seated_cable_fly", s), other = try lift("ez_bar_skull_crusher", s)
+            swapped.exerciseId = "t_bar_row"; swapped.suggestedLoad = 0
+            (swapped.order, other.order) = (other.order, swapped.order)
+        }
+        activate(w)
+        for s in pushA(w.draft) {
+            XCTAssertEqual(try lift("t_bar_row", s).suggestedLoad, 0, "the swap's own load is kept")
+            XCTAssertGreaterThan(try lift("ez_bar_skull_crusher", s).suggestedLoad, 0)
+        }
+    }
+
+    func test_activation_sizesAnAddedLift_wherever_itSits() throws {
+        let w = try draftThenTrained(["t_bar_row", "ez_bar_skull_crusher"])
+        for s in pushA(w.draft) {
+            for other in s.items { other.order += 1 }
+            let added = SessionItem(order: 1, exerciseId: "t_bar_row", exerciseNameSnapshot: "T-Bar Row", targetReps: 10, targetSets: 3,
+                                    targetRIR: 2, suggestedLoad: 0)
+            w.ctx.insert(added); s.items.append(added)
+        }
+        activate(w)
+        for s in pushA(w.draft) { XCTAssertGreaterThan(try lift("t_bar_row", s).suggestedLoad, 0) }
+    }
+
+    /// The same lift twice: the first by position is the template's, the second is the extra one.
+    func test_swappedItems_pairsALiftListedTwiceByPosition() throws {
+        func item(_ order: Int, _ id: String) -> SessionItem {
+            SessionItem(order: order, exerciseId: id, exerciseNameSnapshot: id, targetReps: 10, targetSets: 3, targetRIR: 2, suggestedLoad: 0)
+        }
+        let first = item(1, "ez_bar_skull_crusher"), second = item(2, "ez_bar_skull_crusher")
+        let template = ["seated_cable_fly", "ez_bar_skull_crusher"]
+        XCTAssertEqual(PreparedProgramSeeder.swappedItems([second, first], template: template), [ObjectIdentifier(second)])
+        XCTAssertEqual(PreparedProgramSeeder.swappedItems([first, second], template: ["ez_bar_skull_crusher", "ez_bar_skull_crusher"]), [])
+        XCTAssertEqual(PreparedProgramSeeder.swappedItems([item(1, "ez_bar_skull_crusher"), item(2, "seated_cable_fly")], template: template), [])
+    }
+}
